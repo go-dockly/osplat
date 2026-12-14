@@ -98,8 +98,14 @@ radius_clamps :: proc(t: ^testing.T) {
 
 @(test)
 depth_keys_back_to_front :: proc(t: ^testing.T) {
-	testing.expect(t, depth_key(100) < depth_key(10), "far sorts first")
-	testing.expect(t, depth_key(10) < depth_key(9.999), "close values keep their order")
-	testing.expect(t, depth_key(0.001) < depth_key(0), "")
-	testing.expect_value(t, depth_key(-1), depth_key(0))
+	near, far := f32(0.05), f32(400)
+	testing.expect(t, depth_key(100, near, far) < depth_key(10, near, far), "far sorts first")
+	testing.expect_value(t, depth_key(far, near, far), 0)
+	testing.expect_value(t, depth_key(near, near, far), u32(DEPTH_KEY_MAX))
+	testing.expect_value(t, depth_key(1000, near, far), 0) // clamped
+	testing.expect_value(t, depth_key(0, near, far), u32(DEPTH_KEY_MAX))
+	// resolution: 1.4 mm apart at 10 m differ, at the scale promised
+	testing.expect(t, depth_key(10, near, far) > depth_key(10.003, near, far), "3 mm at 10 m apart")
+	step := math.ln(far / near) / DEPTH_KEY_MAX // relative depth per key step
+	testing.expect(t, step < 1.5e-4, "0.014% per step")
 }

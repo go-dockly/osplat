@@ -5,7 +5,7 @@ package main
 // reference is cpu/project.odin), culls what cannot be seen, and appends the
 // survivors to compact arrays through an atomic counter:
 //   projected[slot]  centre, conic, radius, colour, depth (cpu.Projected)
-//   keys[slot]       back-to-front depth key (cpu.depth_key)
+//   keys[slot]       back-to-front 16-bit depth key (cpu.depth_key)
 //   values[slot]     slot, the payload the sort will permute
 //   src[slot]        the splat's index, only with --check
 // The sort (step 4) orders keys/values; the draw (draw.odin) reads projected
@@ -137,7 +137,10 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 
 	let slot = atomicAdd(&args.instance_count, 1u);
 	projected[slot] = Projected(ndc, c11 * inv, -c01 * inv, c00 * inv, radius, s.rgba, depth);
-	keys[slot] = ~bitcast<u32>(max(-tz, 0.0));
+	// cpu.depth_key: 16 bits, log scale between the planes, far first
+	let dk = clamp(-tz, P.near, P.far);
+	let tk = log(dk / P.near) / log(P.far / P.near);
+	keys[slot] = u32((1.0 - tk) * 65535.0 + 0.5);
 	values[slot] = slot;
 	if (P.debug != 0u) { src[slot] = i; }
 }
@@ -234,12 +237,7 @@ VISIBLE_OFFSET :: 4
 
 // Records the pass; project_set_camera has reset the count. `timer` may be nil.
 project_encode :: proc(p: ^Project, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
-	ts: wgpu.PassTimestampWrites
-	desc := wgpu.ComputePassDescriptor{label = "project"}
-	if timer != nil && timer.queries != nil {
-		ts = {querySet = timer.queries, beginningOfPassWriteIndex = 0, endOfPassWriteIndex = 1}
-		desc.timestampWrites = &ts
-	}
+	desc := wgpu.ComputePassDescriptor{label = "project", timestampWrites = timer_writes(timer, .Project)}
 	pass := wgpu.CommandEncoderBeginComputePass(enc, &desc)
 	wgpu.ComputePassEncoderSetPipeline(pass, p.pipeline)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, p.group)
@@ -272,41 +270,59 @@ project_destroy :: proc(p: ^Project) {
 }
 
 // ---------------------------------------------------------------------------
-// GPU timing: timestamp queries around each pass, resolved and copied into
-// one of a few small readback buffers with the visible count, mapped a frame
-// or two later. A frame never waits for its own times; when every buffer is
-// still in flight, that frame is simply not timed.
+// GPU timing: a pair of timestamp queries around each pass, resolved and
+// copied into one of a few small readback buffers with the visible count and
+// the tile pairs wanted, mapped a frame or two later. A frame never waits for
+// its own times; when every buffer is still in flight, that frame is simply
+// not timed. Only passes that ran in a frame are read from it, so a pass a
+// mode skips cannot leave a stale time behind.
 // ---------------------------------------------------------------------------
 
-TIMER_QUERIES :: 6 // project begin/end, draw begin/end, sort begin/end
+Timed :: enum {
+	Project,
+	Sort,      // depth sort
+	Bin,       // tiles: count, scan, emit
+	Tile_Sort, // tiles: the pairs by tile
+	Raster,    // tiles: ranges and the per-tile blend
+	Draw,      // the render pass (hardware splats or the blit, and the grid)
+}
+
+TIMED_NAMES := [Timed]string {
+	.Project   = "project",
+	.Sort      = "sort",
+	.Bin       = "bin",
+	.Tile_Sort = "tile sort",
+	.Raster    = "raster",
+	.Draw      = "draw",
+}
+
+TIMER_QUERIES :: 2 * len(Timed)
 TIMER_RING :: 4
+READBACK_BYTES :: (TIMER_QUERIES * 8 + 8 + 15) / 16 * 16 // ticks, visible count, pairs wanted
 
 Timer_Slot :: struct {
-	buffer:  wgpu.Buffer, // MapRead: TIMER_QUERIES × u64 ticks, then the visible count
+	buffer:  wgpu.Buffer,
 	pending: bool,
+	ran:     bit_set[Timed],
 	timer:   ^Gpu_Timer,
 }
 
 Gpu_Timer :: struct {
-	queries:     wgpu.QuerySet,
-	resolve:     wgpu.Buffer,
-	slots:       [TIMER_RING]Timer_Slot,
-	period_ns:   f32,
-	use_slot:    int, // -1: this frame is not timed
-	invalid_project, invalid_draw, invalid_sort: int, // samples whose end was not after their begin
-	// latest values, and per-pass history for the summary
-	project_ms:  f64,
-	sort_ms:     f64,
-	draw_ms:     f64,
-	visible:     u32,
-	record:      bool, // past the warm-up
-	project_all: [dynamic]f64,
-	draw_all:    [dynamic]f64,
-	sort_all:    [dynamic]f64,
-	recent_project, recent_draw, recent_sort: cpu.Rolling,
+	queries:   wgpu.QuerySet,
+	resolve:   wgpu.Buffer,
+	slots:     [TIMER_RING]Timer_Slot,
+	period_ns: f32,
+	use_slot:  int, // -1: this frame is not timed
+	ran:       bit_set[Timed], // passes encoded this frame
+	writes:    [Timed]wgpu.PassTimestampWrites,
+	record:    bool, // past the warm-up
+	ms:        [Timed]f64,
+	all:       [Timed][dynamic]f64,
+	recent:    [Timed]cpu.Rolling,
+	invalid:   [Timed]int, // samples whose end was not after their begin
+	visible:   u32,
+	pairs:     u32, // tile pairs wanted in the last timed frame
 }
-
-READBACK_BYTES :: 64 // 6 × 8 bytes of ticks, the count, padding
 
 timer_init :: proc(g: ^Gpu, t: ^Gpu_Timer) {
 	t.use_slot = -1
@@ -320,9 +336,22 @@ timer_init :: proc(g: ^Gpu, t: ^Gpu_Timer) {
 	t.period_ns = wgpu.QueueGetTimestampPeriod(g.queue)
 }
 
-// After the passes: resolve the queries and copy them, with the counter, to
+// The timestampWrites for a pass about to be encoded, or nil without
+// timestamps. Marks the pass as run this frame.
+timer_writes :: proc(t: ^Gpu_Timer, which: Timed) -> ^wgpu.PassTimestampWrites {
+	if t == nil || t.queries == nil do return nil
+	t.ran += {which}
+	t.writes[which] = {querySet = t.queries, beginningOfPassWriteIndex = u32(2 * int(which)), endOfPassWriteIndex = u32(2 * int(which) + 1)}
+	return &t.writes[which]
+}
+
+timer_begin_frame :: proc(t: ^Gpu_Timer) {
+	t.ran = {}
+}
+
+// After the passes: resolve the queries and copy them, with the counts, to
 // a free readback buffer.
-timer_encode :: proc(t: ^Gpu_Timer, enc: wgpu.CommandEncoder, args: wgpu.Buffer) {
+timer_encode :: proc(t: ^Gpu_Timer, enc: wgpu.CommandEncoder, args: wgpu.Buffer, pair_args: wgpu.Buffer = nil) {
 	t.use_slot = -1
 	if t.queries == nil do return
 	for s, i in t.slots do if !s.pending {
@@ -334,6 +363,8 @@ timer_encode :: proc(t: ^Gpu_Timer, enc: wgpu.CommandEncoder, args: wgpu.Buffer)
 	dst := t.slots[t.use_slot].buffer
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, t.resolve, 0, dst, 0, TIMER_QUERIES * 8)
 	if args != nil do wgpu.CommandEncoderCopyBufferToBuffer(enc, args, VISIBLE_OFFSET, dst, TIMER_QUERIES * 8, 4)
+	if pair_args != nil do wgpu.CommandEncoderCopyBufferToBuffer(enc, pair_args, 8, dst, TIMER_QUERIES * 8 + 4, 4)
+	t.slots[t.use_slot].ran = t.ran
 }
 
 // After the submit: ask for the buffer; the callback fills in the times.
@@ -355,47 +386,29 @@ on_timer_mapped :: proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, 
 	ticks: [TIMER_QUERIES]u64
 	for k in 0 ..< TIMER_QUERIES do ticks[k] = u64(data[2 * k]) | u64(data[2 * k + 1]) << 32
 	t.visible = data[2 * TIMER_QUERIES]
+	if .Bin in s.ran do t.pairs = data[2 * TIMER_QUERIES + 1]
 	wgpu.BufferUnmap(s.buffer)
 
 	// On the M4 Pro the render pass's pair came back with end <= begin in
-	// over half the frames; such a pair is not a time. It is counted, not
-	// recorded as 0, which is what made the draw read p50 0.00 ms.
-	if ticks[1] > ticks[0] {
-		t.project_ms = f64(ticks[1] - ticks[0]) * f64(t.period_ns) / 1e6
-		cpu.rolling_push(&t.recent_project, t.project_ms)
-		if t.record do append(&t.project_all, t.project_ms)
-	} else if t.record {
-		t.invalid_project += 1
-	}
-	if ticks[3] > ticks[2] {
-		t.draw_ms = f64(ticks[3] - ticks[2]) * f64(t.period_ns) / 1e6
-		cpu.rolling_push(&t.recent_draw, t.draw_ms)
-		if t.record do append(&t.draw_all, t.draw_ms)
-	} else if t.record {
-		t.invalid_draw += 1
-	}
-	if ticks[5] > ticks[4] {
-		t.sort_ms = f64(ticks[5] - ticks[4]) * f64(t.period_ns) / 1e6
-		cpu.rolling_push(&t.recent_sort, t.sort_ms)
-		if t.record do append(&t.sort_all, t.sort_ms)
-	} else if t.record && ticks[4] != 0 {
-		t.invalid_sort += 1
+	// most frames; such a pair is not a time. It is counted, not recorded
+	// as 0, which is what once made the draw read p50 0.00 ms.
+	for which in s.ran {
+		a, b := ticks[2 * int(which)], ticks[2 * int(which) + 1]
+		if b > a {
+			t.ms[which] = f64(b - a) * f64(t.period_ns) / 1e6
+			cpu.rolling_push(&t.recent[which], t.ms[which])
+			if t.record do append(&t.all[which], t.ms[which])
+		} else if t.record {
+			t.invalid[which] += 1
+		}
 	}
 }
 
 timer_destroy :: proc(t: ^Gpu_Timer) {
-	for &s in t.slots do if s.buffer != nil {
-		wgpu.BufferDestroy(s.buffer)
-		wgpu.BufferRelease(s.buffer)
-	}
-	if t.resolve != nil {
-		wgpu.BufferDestroy(t.resolve)
-		wgpu.BufferRelease(t.resolve)
-	}
+	for &s in t.slots do release_buffer(s.buffer)
+	release_buffer(t.resolve)
 	if t.queries != nil do wgpu.QuerySetRelease(t.queries)
-	delete(t.project_all)
-	delete(t.draw_all)
-	delete(t.sort_all)
+	for &a in t.all do delete(a)
 	t^ = {}
 }
 
@@ -475,7 +488,8 @@ project_check :: proc(g: ^Gpu, p: ^Project, cloud: []cpu.Packed_Splat, cams: []c
 			e.conic = max(e.conic, cr)
 			if w.rgba != want.rgba do e.rgba += 1
 			tv := cam.view * [4]f32{s.pos.x, s.pos.y, s.pos.z, 1}
-			if abs(i64(keys[i]) - i64(cpu.depth_key(-tv.z))) > 8 do e.key += 1
+			// log() may round differently on the GPU: one step apart is the same key
+			if abs(i64(keys[i]) - i64(cpu.depth_key(-tv.z, cam.near, cam.far))) > 1 do e.key += 1
 			if rr > 1e-3 || cr > 1e-3 do e.over += 1
 		}
 		wgpu.BufferUnmap(rb)

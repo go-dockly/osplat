@@ -110,10 +110,17 @@ transpose_3 :: proc(m: matrix[3, 3]f32) -> matrix[3, 3]f32 {
 	}
 }
 
-// Back-to-front sort key: larger view depth first. View depth is positive
-// in front of the camera, so its IEEE bits order like unsigned integers;
-// inverting them makes an ascending sort put the farthest first. The sort
-// pass (step 4) decides how many of these bits it sorts on.
-depth_key :: proc(view_depth: f32) -> u32 {
-	return ~transmute(u32)max(view_depth, 0)
+// Back-to-front sort key, 16 bits: larger view depth first. Depth between
+// the near and far planes is mapped on a log scale, so the key's resolution
+// is relative: with far / near = 8000 (sandtable's perspective planes) one
+// step is 0.014% of the depth, 1.4 mm at 10 m. No min / max pass over the
+// visible splats is needed, unlike sandtable's CPU sort, which quantises
+// over the visible range. The sort sorts on these 16 bits (DEPTH_KEY_BITS).
+DEPTH_KEY_BITS :: 16
+DEPTH_KEY_MAX :: (1 << DEPTH_KEY_BITS) - 1
+
+depth_key :: proc(view_depth, near, far: f32) -> u32 {
+	d := clamp(view_depth, near, far)
+	t := math.ln(d / near) / math.ln(far / near)
+	return u32((1 - t) * DEPTH_KEY_MAX + 0.5)
 }

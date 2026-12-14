@@ -30,7 +30,8 @@ WARM_UP :: time.Second
 // the modes measures the draw when the GPU's own render-pass timestamps
 // cannot be trusted (see project.odin, on_timer_mapped).
 Draw_Mode :: enum {
-	Gaussians, // the real draw: one quad per visible splat
+	Tiles,     // the compute tile rasteriser (tiles.odin), soft only
+	Gaussians, // the hardware draw: one quad per visible splat
 	Points,    // one point per splat, all of them (the step 2 stand-in)
 	None,      // project only
 }
@@ -54,7 +55,7 @@ usage :: proc() {
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
   --seconds S    quit after S seconds and print the frame-time summary
   --check        compare the GPU project pass with the CPU reference for three cameras, then run
-  --draw MODE    gaussians (default), points or none: what is drawn of the splats
+  --draw MODE    tiles (default), gaussians, points or none: what is drawn of the splats
   --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)
   --no-sort      skip the sort: soft splats blend in the wrong order, but the sort's cost shows by difference`)
 }
@@ -82,6 +83,7 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 		case "--draw":
 			v := next(args, &i) or_return
 			switch v {
+			case "tiles":     o.draw = .Tiles
 			case "gaussians": o.draw = .Gaussians
 			case "points":    o.draw = .Points
 			case "none":      o.draw = .None
@@ -209,7 +211,7 @@ main :: proc() {
 	sorter: Sort
 	if project.pipeline != nil && !opts.no_sort {
 		sort_ok: bool
-		sorter, sort_ok = sort_init(&g, &project)
+		sorter, sort_ok = sort_init(&g, "depth sort", project.count, project.keys, project.values, project.args, cpu.DEPTH_KEY_BITS)
 		if !sort_ok do os.exit(1)
 	}
 	defer sort_destroy(&sorter)
@@ -223,8 +225,12 @@ main :: proc() {
 	defer draw_destroy(&draw)
 	depth: Depth
 	defer depth_destroy(&depth)
+	tiles: Tiles
+	defer tiles_destroy(&tiles)
 	mode := opts.draw
 	input.crisp = opts.crisp
+	// with a cloud the grid starts hidden: in tiles mode it is drawn over the image
+	input.grid = splats.count == 0
 
 	timer: Gpu_Timer
 	timer_init(&g, &timer)
@@ -238,6 +244,17 @@ main :: proc() {
 		// orbit: every splat visible; inside: a fraction, so blocks past the count are exercised
 		for c in cams[:2] do if sorter.scatter != nil && !sort_check(&g, &project, &sorter, c) {
 			fmt.eprintln("check: the GPU sort does not match the CPU reference")
+		}
+		if sorter.scatter != nil {
+			// the tiles at the window's size, for the orbit and the inside view
+			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals) do os.exit(1)
+			for c in cams[:2] {
+				cc := c
+				cc.screen = {f32(g.config.width), f32(g.config.height)}
+				if !tiles_check(&g, &project, &sorter, &tiles, cc) {
+					fmt.eprintln("check: the tile rasteriser does not match the CPU reference")
+				}
+			}
 		}
 	}
 	delete(cloud) // the GPU has its copy
@@ -291,7 +308,7 @@ main :: proc() {
 			mode = Draw_Mode((int(mode) + 1) % len(Draw_Mode))
 			// the readout's half-second window would mix two modes
 			cpu.rolling_clear(&recent)
-			cpu.rolling_clear(&timer.recent_draw)
+			for &r in timer.recent do cpu.rolling_clear(&r)
 		}
 		if input.reset {
 			input.reset = false
@@ -303,15 +320,17 @@ main :: proc() {
 			last_readout = now
 			s := cpu.rolling_summary(&recent)
 			cpu.rolling_clear(&recent)
-			gp := cpu.rolling_summary(&timer.recent_project)
-			gd := cpu.rolling_summary(&timer.recent_draw)
-			gs := cpu.rolling_summary(&timer.recent_sort)
-			cpu.rolling_clear(&timer.recent_sort)
-			cpu.rolling_clear(&timer.recent_project)
-			cpu.rolling_clear(&timer.recent_draw)
+			// GPU time of each pass that ran in the last half second
+			gpu_parts := make([dynamic]string, context.temp_allocator)
+			for which in Timed {
+				r := cpu.rolling_summary(&timer.recent[which])
+				if r.frames > 0 do append(&gpu_parts, fmt.tprintf("%s %.2f", TIMED_NAMES[which], r.mean_ms))
+				cpu.rolling_clear(&timer.recent[which])
+			}
 			title := fmt.ctprintf(
-				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %v%s  |  gpu project %.2f  sort %.2f  draw %.2f ms  |  %.2f of %.2f M visible  |  %dx%d %v  %v  |  %d errors",
-				s.mean_fps, s.mean_ms, s.p95_ms, mode, " crisp" if input.crisp && mode == .Gaussians else "", gp.mean_ms, gs.mean_ms, gd.mean_ms, f64(timer.visible) / 1e6, f64(splats.count) / 1e6, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
+				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %v%s  |  gpu ms: %s  |  %.1f M pairs  |  %.2f of %.2f M visible  |  %dx%d %v  %v  |  %d errors",
+				s.mean_fps, s.mean_ms, s.p95_ms, mode, " crisp" if input.crisp && mode == .Gaussians else "", strings.join(gpu_parts[:], "  ", context.temp_allocator),
+				f64(timer.pairs) / 1e6, f64(timer.visible) / 1e6, f64(splats.count) / 1e6, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
 			)
 			glfw.SetWindowTitle(window, title)
 		}
@@ -329,9 +348,11 @@ main :: proc() {
 		if project.pipeline != nil do project_set_camera(&g, &project, pcam, debug = false)
 		if draw.soft != nil do draw_set_frame(&g, &draw, pcam.screen)
 		depth_ensure(&g, &depth)
+		if mode == .Tiles && sorter.scatter != nil && !tiles_ensure(&g, &tiles, &project, sorter.out_vals) do os.exit(1)
 		timer.record = time.tick_diff(start, now) > WARM_UP
+		timer_begin_frame(&timer)
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
-		switch render_frame(&g, &scene, &splats, &project, &sorter, &draw, &depth, &timer, mode, input.crisp, pcam.proj * pcam.view, window, opts.hidpi) {
+		switch render_frame(&g, &scene, &splats, &project, &sorter, &tiles, &draw, &depth, &timer, mode, input.crisp, pcam.proj * pcam.view, window, opts.hidpi) {
 		case .Presented:
 			t := time.tick_now()
 			if last_present != {} {
@@ -358,15 +379,15 @@ main :: proc() {
 		skipped.occluded, skipped.reconfigured,
 	)
 	if timer.queries != nil {
-		sp := cpu.summarize(timer.project_all[:])
-		sd := cpu.summarize(timer.draw_all[:])
-		ss := cpu.summarize(timer.sort_all[:])
-		fmt.printfln(
-			"gpu: project %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  sort %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  draw %v%s at the end: %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  %.2f M visible at the end",
-			sp.frames, timer.invalid_project, sp.mean_ms, sp.p50_ms, sp.p95_ms, sp.max_ms,
-			ss.frames, timer.invalid_sort, ss.mean_ms, ss.p50_ms, ss.p95_ms, ss.max_ms,
-			mode, " crisp" if input.crisp && mode == .Gaussians else "", sd.frames, timer.invalid_draw, sd.mean_ms, sd.p50_ms, sd.p95_ms, sd.max_ms, f64(timer.visible) / 1e6,
-		)
+		fmt.printfln("gpu: %v%s at the end, %.2f M visible, %.2f M tile pairs", mode, " crisp" if input.crisp && mode == .Gaussians else "", f64(timer.visible) / 1e6, f64(timer.pairs) / 1e6)
+		for which in Timed {
+			a := cpu.summarize(timer.all[which][:])
+			if a.frames == 0 && timer.invalid[which] == 0 do continue
+			fmt.printfln(
+				"gpu %-10s %5d timed (%d invalid)  mean %6.2f ms  p50 %6.2f  p95 %6.2f  max %6.2f",
+				TIMED_NAMES[which], a.frames, timer.invalid[which], a.mean_ms, a.p50_ms, a.p95_ms, a.max_ms,
+			)
+		}
 	}
 	if skipped.occluded > 0 {
 		fmt.println("note: the window was hidden or covered for part of the run; macOS gives no frames then, and those times are not in the summary")
@@ -399,7 +420,7 @@ Frame_Result :: enum {
 	Reconfigured,
 }
 
-render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, sorter: ^Sort, draw: ^Draw, depth: ^Depth, timer: ^Gpu_Timer, mode: Draw_Mode, crisp: bool, view_proj: cpu.Mat4, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
+render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, sorter: ^Sort, tiles: ^Tiles, draw: ^Draw, depth: ^Depth, timer: ^Gpu_Timer, mode: Draw_Mode, crisp: bool, view_proj: cpu.Mat4, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
 	st := wgpu.SurfaceGetCurrentTexture(g.surface)
 	switch st.status {
 	case .SuccessOptimal, .SuccessSuboptimal:
@@ -427,12 +448,12 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 
 	if project.pipeline != nil do project_encode(project, enc, timer)
 	// back to front for the blend; points draw every splat and need no order
-	if sorter.scatter != nil && mode == .Gaussians do sort_encode(sorter, enc, timer)
+	if sorter.scatter != nil && (mode == .Gaussians || mode == .Tiles) do sort_encode(sorter, enc, timer)
+	if mode == .Tiles && tiles.raster != nil do tiles_encode(tiles, enc, timer)
 
 	bg := BACKGROUND
-	ts := wgpu.PassTimestampWrites{querySet = timer.queries, beginningOfPassWriteIndex = 2, endOfPassWriteIndex = 3}
 	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
-		timestampWrites = &ts if timer.queries != nil else nil,
+		timestampWrites = timer_writes(timer, .Draw),
 		depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{
 			view = depth.view,
 			depthLoadOp = .Clear,
@@ -448,15 +469,18 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 			clearValue = {f64(bg.r) / 255, f64(bg.g) / 255, f64(bg.b) / 255, 1},
 		},
 	})
+	// the tiles' image first, then the grid over it
+	if mode == .Tiles && tiles.blit != nil do tiles_blit(tiles, pass)
 	if input.grid do grid_draw(scene, pass)
 	switch mode {
+	case .Tiles:
 	case .Gaussians: draw_encode(draw, pass, crisp)
 	case .Points:    splats_draw(splats, pass)
 	case .None:
 	}
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)
-	timer_encode(timer, enc, project.args)
+	timer_encode(timer, enc, project.args, tiles.pair_args if mode == .Tiles else nil)
 
 	cmd := wgpu.CommandEncoderFinish(enc, nil)
 	defer wgpu.CommandBufferRelease(cmd)

@@ -1,17 +1,23 @@
 package main
 
 // GPU radix sort of (key, value) pairs (plan step 4): least significant digit
-// first, 8 bits a pass, stable, so its result equals cpu.radix_sort_pairs
+// first, 4 bits a pass, stable, so its result equals cpu.radix_sort_pairs
 // entry for entry. No subgroup operations (an optional WebGPU feature) and no
-// 64-bit atomics (WGSL has none). Each pass is three kernels over blocks of
-// 256 keys:
-//   histogram  per block, how many of its keys have each digit
+// 64-bit atomics (WGSL has none). Keys are cpu.depth_key's 16 bits: four
+// passes. Each pass is three kernels over blocks of 4096 keys, 16 per thread,
+// each thread's 16 consecutive:
+//   histogram  per block, how many keys have each of the 16 digits
 //              -> hist[digit * blocks + block]
-//   scan       exclusive prefix sum over hist, in levels of 512: now
-//              hist[d * blocks + b] is where block b's keys with digit d start
-//   scatter    each block sorts its 256 keys by digit, stably, with eight
-//              one-bit splits in workgroup memory, then writes each key to
-//              its start + its rank among the block's keys with that digit
+//   scan       exclusive prefix sum over hist: hist[d * blocks + b] is now
+//              where block b's keys with digit d start in the output
+//   scatter    each thread counts its 16 keys per digit into a 16 x 256
+//              table in workgroup memory; one exclusive scan of that table,
+//              digit-major, gives every thread the block-local position of
+//              its first key of each digit, and walking its keys in order
+//              keeps them stable. About 20 barriers per 4096 keys.
+// Version 1 used 8-bit digits and sorted each 256-key block with eight
+// one-bit splits: 64 barriers per 256 keys and a histogram of 8.5 M entries;
+// on the M4 Pro it took 28.5 ms for 8.53 M pairs.
 // The number of pairs is read on the GPU from the draw arguments the project
 // pass counted into, so nothing waits for the CPU; the kernels are dispatched
 // for the most there can be and blocks past the count do nothing.
@@ -23,9 +29,18 @@ import "vendor:wgpu"
 import "cpu"
 
 SORT_WG :: 256
-SCAN_BLOCK :: 512 // elements a scan workgroup handles
+SORT_KPT :: 16                     // keys per thread
+SORT_BLOCK :: SORT_WG * SORT_KPT   // keys per workgroup
+SORT_DIGIT_BITS :: 4
+SORT_BINS :: 1 << SORT_DIGIT_BITS
+SORT_PASSES :: cpu.DEPTH_KEY_BITS / SORT_DIGIT_BITS // 4: even, so the result ends where it started
+#assert(SORT_PASSES % 2 == 0)
 
 SORT_WGSL :: `
+const KPT: u32 = 16u;
+const BLOCK: u32 = 4096u;
+const BINS: u32 = 16u;
+
 struct Sort_Params {
 	shift: u32,
 	blocks: u32,
@@ -40,346 +55,235 @@ struct Sort_Params {
 @group(0) @binding(5) var<storage, read_write> keys_out: array<u32>;
 @group(0) @binding(6) var<storage, read_write> vals_out: array<u32>;
 
-var<workgroup> counts: array<atomic<u32>, 256>;
-var<workgroup> s_key: array<u32, 256>;
-var<workgroup> s_val: array<u32, 256>;
-var<workgroup> s_dig: array<u32, 256>;
-var<workgroup> s_scan: array<u32, 256>;
-var<workgroup> s_start: array<u32, 256>;
+var<workgroup> counts: array<atomic<u32>, 16>;
+var<workgroup> table: array<u32, 4096>; // [digit * 256 + thread]
+var<workgroup> tsum: array<u32, 256>;
+var<workgroup> s_n: u32;
 
 fn block_index(wid: vec3<u32>, nwg: vec3<u32>) -> u32 {
 	return wid.x + wid.y * nwg.x;
+}
+
+fn digit_of(key: u32) -> u32 {
+	return (key >> SP.shift) & (BINS - 1u);
 }
 
 @compute @workgroup_size(256)
 fn histogram(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
 	let b = block_index(wid, nwg);
 	if (b >= SP.blocks) { return; }
-	atomicStore(&counts[t], 0u);
+	if (t < BINS) { atomicStore(&counts[t], 0u); }
 	workgroupBarrier();
-	let i = b * 256u + t;
-	if (i < draw_args[1]) {
-		atomicAdd(&counts[(keys_in[i] >> SP.shift) & 255u], 1u);
+	let n = draw_args[1];
+	var c: array<u32, 16>;
+	let base = b * BLOCK + t * KPT;
+	for (var k = 0u; k < KPT; k++) {
+		let i = base + k;
+		if (i < n) {
+			let d = digit_of(keys_in[i]);
+			c[d] = c[d] + 1u;
+		}
+	}
+	for (var d = 0u; d < BINS; d++) {
+		if (c[d] != 0u) { atomicAdd(&counts[d], c[d]); }
 	}
 	workgroupBarrier();
-	hist[t * SP.blocks + b] = atomicLoad(&counts[t]);
+	if (t < BINS) { hist[t * SP.blocks + b] = atomicLoad(&counts[t]); }
 }
 
 @compute @workgroup_size(256)
 fn scatter(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
 	let b = block_index(wid, nwg);
 	if (b >= SP.blocks) { return; }
-	let n = draw_args[1];
-	let first = b * 256u;
-	let i = first + t;
-	let valid = i < n;
-	var key = 0xffffffffu;
-	var val = 0u;
-	if (valid) {
-		key = keys_in[i];
-		val = vals_in[i];
-	}
-	// Past the count: digit 255. Those slots are the block's last, so after
-	// a stable sort they stay last, behind every real key.
-	s_key[t] = key;
-	s_val[t] = val;
-	s_dig[t] = select(255u, (key >> SP.shift) & 255u, valid);
+	// Blocks past the count have nothing to move: leave before the barriers.
+	// The kernels are dispatched for the most pairs there can be (the tile
+	// pairs' capacity is 2.4x what the orbit view uses), and these blocks
+	// cost as much as full ones otherwise. The count goes through workgroup
+	// memory so the exit is uniform across the workgroup.
+	if (t == 0u) { s_n = draw_args[1]; }
+	let n = workgroupUniformLoad(&s_n);
+	if (b * BLOCK >= n) { return; }
+	let base = b * BLOCK + t * KPT;
 
-	// Stable sort of the block by digit: one split per digit bit, zeros
-	// before ones, each keeping its order.
-	for (var bit = 0u; bit < 8u; bit++) {
-		workgroupBarrier();
-		let k = s_key[t];
-		let v = s_val[t];
-		let d = s_dig[t];
-		let one = (d >> bit) & 1u;
-		s_scan[t] = 1u - one;
-		workgroupBarrier();
-		for (var off = 1u; off < 256u; off = off << 1u) {
-			var x = 0u;
-			if (t >= off) { x = s_scan[t - off]; }
-			workgroupBarrier();
-			s_scan[t] = s_scan[t] + x;
-			workgroupBarrier();
+	// this thread's keys per digit
+	var c: array<u32, 16>;
+	for (var k = 0u; k < KPT; k++) {
+		let i = base + k;
+		if (i < n) {
+			let d = digit_of(keys_in[i]);
+			c[d] = c[d] + 1u;
 		}
-		let zeros_through = s_scan[t];   // inclusive
-		let zeros = s_scan[255];
-		let zeros_before = zeros_through - (1u - one);
-		var dst = zeros_before;
-		if (one == 1u) { dst = zeros + (t - zeros_before); }
-		workgroupBarrier();
-		s_key[dst] = k;
-		s_val[dst] = v;
-		s_dig[dst] = d;
 	}
+	for (var d = 0u; d < BINS; d++) { table[d * 256u + t] = c[d]; }
 	workgroupBarrier();
-	let k = s_key[t];
-	let v = s_val[t];
-	let d = s_dig[t];
-	if (t == 0u || s_dig[t - 1u] != d) { s_start[d] = t; }
+
+	// Exclusive scan of the 4096-entry table, digit-major: thread t scans
+	// entries [16t, 16t + 16) in order, then the 256 thread totals are
+	// scanned, then each thread adds what came before it.
+	var local: array<u32, 16>;
+	var run = 0u;
+	for (var j = 0u; j < 16u; j++) {
+		local[j] = run;
+		run = run + table[t * 16u + j];
+	}
+	tsum[t] = run;
 	workgroupBarrier();
-	var real = 0u;
-	if (n > first) { real = min(256u, n - first); }
-	if (t < real) {
-		let dst = hist[d * SP.blocks + b] + (t - s_start[d]);
-		keys_out[dst] = k;
-		vals_out[dst] = v;
+	for (var off = 1u; off < 256u; off = off << 1u) {
+		var x = 0u;
+		if (t >= off) { x = tsum[t - off]; }
+		workgroupBarrier();
+		tsum[t] = tsum[t] + x;
+		workgroupBarrier();
+	}
+	let before = tsum[t] - run;
+	for (var j = 0u; j < 16u; j++) { table[t * 16u + j] = local[j] + before; }
+	workgroupBarrier();
+
+	// table[d * 256 + t]: block-local position of thread t's first key of
+	// digit d; table[d * 256]: where digit d starts in the block.
+	var next: array<u32, 16>;
+	for (var d = 0u; d < BINS; d++) {
+		next[d] = hist[d * SP.blocks + b] + table[d * 256u + t] - table[d * 256u];
+	}
+	for (var k = 0u; k < KPT; k++) {
+		let i = base + k;
+		if (i < n) {
+			let key = keys_in[i];
+			let d = digit_of(key);
+			let dst = next[d];
+			next[d] = dst + 1u;
+			keys_out[dst] = key;
+			vals_out[dst] = vals_in[i];
+		}
 	}
 }
 `
 
-SCAN_WGSL :: `
-struct Scan_Params {
-	len: u32,
-	_a: u32,
-	_b: u32,
-	_c: u32,
-}
-@group(0) @binding(0) var<uniform> SC: Scan_Params;
-@group(0) @binding(1) var<storage, read_write> data: array<u32>;
-@group(0) @binding(2) var<storage, read_write> sums: array<u32>;
-
-var<workgroup> tmp: array<u32, 512>;
-
-// Exclusive scan of each 512-element block (Blelloch); the block's total
-// goes to sums[block] for the next level.
-@compute @workgroup_size(256)
-fn scan_block(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-	let b = wid.x + wid.y * nwg.x;
-	if (b * 512u >= SC.len) { return; }
-	let i0 = b * 512u + 2u * t;
-	let i1 = i0 + 1u;
-	tmp[2u * t] = select(0u, data[i0], i0 < SC.len);
-	tmp[2u * t + 1u] = select(0u, data[i1], i1 < SC.len);
-	var offset = 1u;
-	for (var d = 256u; d > 0u; d = d >> 1u) {
-		workgroupBarrier();
-		if (t < d) {
-			let ai = offset * (2u * t + 1u) - 1u;
-			let bi = offset * (2u * t + 2u) - 1u;
-			tmp[bi] = tmp[bi] + tmp[ai];
-		}
-		offset = offset * 2u;
-	}
-	workgroupBarrier();
-	if (t == 0u) {
-		sums[b] = tmp[511];
-		tmp[511] = 0u;
-	}
-	for (var d = 1u; d < 512u; d = d * 2u) {
-		offset = offset >> 1u;
-		workgroupBarrier();
-		if (t < d) {
-			let ai = offset * (2u * t + 1u) - 1u;
-			let bi = offset * (2u * t + 2u) - 1u;
-			let x = tmp[ai];
-			tmp[ai] = tmp[bi];
-			tmp[bi] = tmp[bi] + x;
-		}
-	}
-	workgroupBarrier();
-	if (i0 < SC.len) { data[i0] = tmp[2u * t]; }
-	if (i1 < SC.len) { data[i1] = tmp[2u * t + 1u]; }
-}
-
-// Adds each block's offset, from the scanned level above.
-@compute @workgroup_size(256)
-fn scan_add(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-	let b = wid.x + wid.y * nwg.x;
-	if (b * 512u >= SC.len) { return; }
-	let add = sums[b];
-	let i0 = b * 512u + 2u * t;
-	let i1 = i0 + 1u;
-	if (i0 < SC.len) { data[i0] = data[i0] + add; }
-	if (i1 < SC.len) { data[i1] = data[i1] + add; }
-}
-`
-
-SORT_PASSES :: 4 // 32-bit keys, 8 bits a pass; even, so the result ends where it started
-
-Scan_Level :: struct {
-	data:   wgpu.Buffer, // level 0 is the histogram
-	len:    u32,
-	params: wgpu.Buffer,
-	group:  wgpu.BindGroup, // data + the next level's buffer as sums
-}
 
 Sort :: struct {
-	n_max:      u32,
-	blocks:     u32,
-	keys_tmp:   wgpu.Buffer,
-	vals_tmp:   wgpu.Buffer,
-	hist:       wgpu.Buffer,
-	params:     [SORT_PASSES]wgpu.Buffer,
-	sort_mod:   wgpu.ShaderModule,
-	scan_mod:   wgpu.ShaderModule,
-	sort_bgl:   wgpu.BindGroupLayout,
-	scan_bgl:   wgpu.BindGroupLayout,
-	sort_pl:    wgpu.PipelineLayout,
-	scan_pl:    wgpu.PipelineLayout,
-	histogram:  wgpu.ComputePipeline,
-	scatter:    wgpu.ComputePipeline,
-	scan_block: wgpu.ComputePipeline,
-	scan_add:   wgpu.ComputePipeline,
-	groups:     [SORT_PASSES]wgpu.BindGroup,
-	levels:     [dynamic]Scan_Level,
-	top_sums:   wgpu.Buffer, // the last level's single total, unused
+	n_max:     u32,
+	bits:      int,
+	passes:    int,
+	blocks:    u32,
+	keys_tmp:  wgpu.Buffer,
+	vals_tmp:  wgpu.Buffer,
+	hist:      wgpu.Buffer,
+	params:    [dynamic]wgpu.Buffer,
+	module:    wgpu.ShaderModule,
+	bgl:       wgpu.BindGroupLayout,
+	pl:        wgpu.PipelineLayout,
+	histogram: wgpu.ComputePipeline,
+	scatter:   wgpu.ComputePipeline,
+	groups:    [dynamic]wgpu.BindGroup,
+	scan:      Scan,
+	// where the sorted pairs end up: keys / vals for an even number of
+	// passes, the scratch buffers for an odd one
+	out_keys:  wgpu.Buffer,
+	out_vals:  wgpu.Buffer,
 }
 
-// Sorts p.keys / p.values in place, by the count in p.args.
-sort_init :: proc(g: ^Gpu, p: ^Project) -> (s: Sort, ok: bool) {
-	s.n_max = p.count
-	s.blocks = (s.n_max + SORT_WG - 1) / SORT_WG
+// Sorts up to n_max (key, value) pairs on the low `bits` bits of the key (a
+// multiple of SORT_DIGIT_BITS). The number of pairs is read on the GPU from
+// word 1 of `count` (the draw arguments' instance count, or the same layout).
+sort_init :: proc(g: ^Gpu, label: string, n_max: u32, keys, vals, count: wgpu.Buffer, bits: int) -> (s: Sort, ok: bool) {
+	assert(bits % SORT_DIGIT_BITS == 0 && bits > 0 && bits <= 32)
+	s.n_max = n_max
+	s.bits = bits
+	s.passes = bits / SORT_DIGIT_BITS
+	s.blocks = (s.n_max + SORT_BLOCK - 1) / SORT_BLOCK
 	n := u64(s.n_max)
-	s.keys_tmp = wgpu.DeviceCreateBuffer(g.device, &{label = "sort keys tmp", usage = {.Storage}, size = n * 4})
-	s.vals_tmp = wgpu.DeviceCreateBuffer(g.device, &{label = "sort values tmp", usage = {.Storage}, size = n * 4})
-	hist_len := 256 * s.blocks
+	s.keys_tmp = wgpu.DeviceCreateBuffer(g.device, &{label = "sort keys tmp", usage = {.Storage, .CopySrc}, size = n * 4})
+	s.vals_tmp = wgpu.DeviceCreateBuffer(g.device, &{label = "sort values tmp", usage = {.Storage, .CopySrc}, size = n * 4})
+	hist_len := SORT_BINS * s.blocks
 	s.hist = wgpu.DeviceCreateBuffer(g.device, &{label = "sort histogram", usage = {.Storage}, size = u64(hist_len) * 4})
 
-	s.sort_mod = wgpu.DeviceCreateShaderModule(g.device, &{label = "sort.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = SORT_WGSL}})
-	s.scan_mod = wgpu.DeviceCreateShaderModule(g.device, &{label = "scan.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = SCAN_WGSL}})
-
+	s.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "sort.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = SORT_WGSL}})
 	storage :: proc(binding: u32, read_only: bool) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = .ReadOnlyStorage if read_only else .Storage}}
 	}
-	sort_entries := [7]wgpu.BindGroupLayoutEntry{
+	entries := [7]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Compute}, buffer = {type = .Uniform}},
 		storage(1, true), storage(2, true), storage(3, true),
 		storage(4, false), storage(5, false), storage(6, false),
 	}
-	s.sort_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "sort", entryCount = len(sort_entries), entries = &sort_entries[0]})
-	s.sort_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "sort", bindGroupLayoutCount = 1, bindGroupLayouts = &s.sort_bgl})
-	scan_entries := [3]wgpu.BindGroupLayoutEntry{
-		{binding = 0, visibility = {.Compute}, buffer = {type = .Uniform}},
-		storage(1, false), storage(2, false),
-	}
-	s.scan_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "scan", entryCount = len(scan_entries), entries = &scan_entries[0]})
-	s.scan_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "scan", bindGroupLayoutCount = 1, bindGroupLayouts = &s.scan_bgl})
-
-	compute :: proc(g: ^Gpu, layout: wgpu.PipelineLayout, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
-		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = layout, compute = {module = module, entryPoint = entry}})
-	}
-	s.histogram = compute(g, s.sort_pl, s.sort_mod, "histogram")
-	s.scatter = compute(g, s.sort_pl, s.sort_mod, "scatter")
-	s.scan_block = compute(g, s.scan_pl, s.scan_mod, "scan_block")
-	s.scan_add = compute(g, s.scan_pl, s.scan_mod, "scan_add")
-	if s.histogram == nil || s.scatter == nil || s.scan_block == nil || s.scan_add == nil {
+	s.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "sort", entryCount = len(entries), entries = &entries[0]})
+	s.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "sort", bindGroupLayoutCount = 1, bindGroupLayouts = &s.bgl})
+	s.histogram = wgpu.DeviceCreateComputePipeline(g.device, &{label = "histogram", layout = s.pl, compute = {module = s.module, entryPoint = "histogram"}})
+	s.scatter = wgpu.DeviceCreateComputePipeline(g.device, &{label = "scatter", layout = s.pl, compute = {module = s.module, entryPoint = "scatter"}})
+	if s.histogram == nil || s.scatter == nil {
 		fmt.eprintln("sort: no pipeline (the error is printed above)")
 		return s, false
 	}
 
-	// Four passes, ping-ponging: keys -> tmp -> keys -> tmp -> keys.
-	for pass in 0 ..< SORT_PASSES {
-		params := [4]u32{u32(pass * 8), s.blocks, 0, 0}
-		s.params[pass] = wgpu.DeviceCreateBuffer(g.device, &{label = "sort params", usage = {.Uniform, .CopyDst}, size = 16})
-		wgpu.QueueWriteBuffer(g.queue, s.params[pass], 0, &params, 16)
-		ik, iv, ok_, ov := p.keys, p.values, s.keys_tmp, s.vals_tmp
-		if pass % 2 == 1 do ik, iv, ok_, ov = s.keys_tmp, s.vals_tmp, p.keys, p.values
-		entries := [7]wgpu.BindGroupEntry{
-			{binding = 0, buffer = s.params[pass], size = 16},
-			{binding = 1, buffer = p.args, size = 16},
+	// Ping-pong: keys -> tmp -> keys -> ...
+	for pass in 0 ..< s.passes {
+		params := [4]u32{u32(pass * SORT_DIGIT_BITS), s.blocks, 0, 0}
+		pb := wgpu.DeviceCreateBuffer(g.device, &{label = "sort params", usage = {.Uniform, .CopyDst}, size = 16})
+		wgpu.QueueWriteBuffer(g.queue, pb, 0, &params, 16)
+		append(&s.params, pb)
+		ik, iv, ok_, ov := keys, vals, s.keys_tmp, s.vals_tmp
+		if pass % 2 == 1 do ik, iv, ok_, ov = s.keys_tmp, s.vals_tmp, keys, vals
+		be := [7]wgpu.BindGroupEntry{
+			{binding = 0, buffer = pb, size = 16},
+			{binding = 1, buffer = count, size = 16},
 			{binding = 2, buffer = ik, size = n * 4},
 			{binding = 3, buffer = iv, size = n * 4},
 			{binding = 4, buffer = s.hist, size = u64(hist_len) * 4},
 			{binding = 5, buffer = ok_, size = n * 4},
 			{binding = 6, buffer = ov, size = n * 4},
 		}
-		s.groups[pass] = wgpu.DeviceCreateBindGroup(g.device, &{label = "sort pass", layout = s.sort_bgl, entryCount = len(entries), entries = &entries[0]})
+		append(&s.groups, wgpu.DeviceCreateBindGroup(g.device, &{label = label, layout = s.bgl, entryCount = len(be), entries = &be[0]}))
 	}
+	s.out_keys, s.out_vals = keys, vals
+	if s.passes % 2 == 1 do s.out_keys, s.out_vals = s.keys_tmp, s.vals_tmp
 
-	// Scan levels: the histogram, then one total per 512 until one block is left.
-	data, length := s.hist, hist_len
-	for {
-		sums_len := (length + SCAN_BLOCK - 1) / SCAN_BLOCK
-		sums := wgpu.DeviceCreateBuffer(g.device, &{label = "scan sums", usage = {.Storage}, size = u64(max(sums_len, 1)) * 4})
-		lv := Scan_Level{data = data, len = length}
-		lv.params = wgpu.DeviceCreateBuffer(g.device, &{label = "scan params", usage = {.Uniform, .CopyDst}, size = 16})
-		params := [4]u32{length, 0, 0, 0}
-		wgpu.QueueWriteBuffer(g.queue, lv.params, 0, &params, 16)
-		entries := [3]wgpu.BindGroupEntry{
-			{binding = 0, buffer = lv.params, size = 16},
-			{binding = 1, buffer = data, size = u64(length) * 4},
-			{binding = 2, buffer = sums, size = u64(max(sums_len, 1)) * 4},
-		}
-		lv.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "scan level", layout = s.scan_bgl, entryCount = len(entries), entries = &entries[0]})
-		append(&s.levels, lv)
-		if sums_len <= 1 {
-			s.top_sums = sums
-			break
-		}
-		data, length = sums, sums_len
-	}
+	scan_ok: bool
+	s.scan, scan_ok = scan_init(g, s.hist, hist_len)
+	if !scan_ok do return s, false
 	return s, true
 }
 
-// Records the four passes into one compute pass. Each dispatch sees the
-// previous ones' writes (WebGPU synchronises storage between dispatches).
-sort_encode :: proc(s: ^Sort, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
-	ts: wgpu.PassTimestampWrites
-	desc := wgpu.ComputePassDescriptor{label = "sort"}
-	if timer != nil && timer.queries != nil {
-		ts = {querySet = timer.queries, beginningOfPassWriteIndex = 4, endOfPassWriteIndex = 5}
-		desc.timestampWrites = &ts
-	}
-	pass := wgpu.CommandEncoderBeginComputePass(enc, &desc)
+// Records every pass into `pass`. Each dispatch sees the previous ones'
+// writes (WebGPU synchronises storage between dispatches).
+sort_record :: proc(s: ^Sort, pass: wgpu.ComputePassEncoder) {
 	bx, by := dispatch_2d(s.blocks * SORT_WG, SORT_WG)
-	for i in 0 ..< SORT_PASSES {
+	for i in 0 ..< s.passes {
 		wgpu.ComputePassEncoderSetPipeline(pass, s.histogram)
 		wgpu.ComputePassEncoderSetBindGroup(pass, 0, s.groups[i])
 		wgpu.ComputePassEncoderDispatchWorkgroups(pass, bx, by, 1)
-
-		// up the levels scanning each, then down adding the offsets
-		wgpu.ComputePassEncoderSetPipeline(pass, s.scan_block)
-		for &lv in s.levels {
-			wgpu.ComputePassEncoderSetBindGroup(pass, 0, lv.group)
-			x, y := scan_groups(lv.len)
-			wgpu.ComputePassEncoderDispatchWorkgroups(pass, x, y, 1)
-		}
-		wgpu.ComputePassEncoderSetPipeline(pass, s.scan_add)
-		for k := len(s.levels) - 2; k >= 0; k -= 1 {
-			wgpu.ComputePassEncoderSetBindGroup(pass, 0, s.levels[k].group)
-			x, y := scan_groups(s.levels[k].len)
-			wgpu.ComputePassEncoderDispatchWorkgroups(pass, x, y, 1)
-		}
-
+		scan_record(&s.scan, pass)
 		wgpu.ComputePassEncoderSetPipeline(pass, s.scatter)
 		wgpu.ComputePassEncoderSetBindGroup(pass, 0, s.groups[i])
 		wgpu.ComputePassEncoderDispatchWorkgroups(pass, bx, by, 1)
 	}
+}
+
+// The depth sort in a compute pass of its own, timed as "sort".
+sort_encode :: proc(s: ^Sort, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
+	desc := wgpu.ComputePassDescriptor{label = "sort", timestampWrites = timer_writes(timer, .Sort)}
+	pass := wgpu.CommandEncoderBeginComputePass(enc, &desc)
+	sort_record(s, pass)
 	wgpu.ComputePassEncoderEnd(pass)
 	wgpu.ComputePassEncoderRelease(pass)
 }
 
-@(private = "file")
-scan_groups :: proc(length: u32) -> (x, y: u32) {
-	blocks := (length + SCAN_BLOCK - 1) / SCAN_BLOCK
-	return dispatch_2d(blocks * SORT_WG, SORT_WG)
+release_buffer :: proc(b: wgpu.Buffer) {
+	if b == nil do return
+	wgpu.BufferDestroy(b)
+	wgpu.BufferRelease(b)
 }
 
 sort_destroy :: proc(s: ^Sort) {
-	release_buffer :: proc(b: wgpu.Buffer) {
-		if b == nil do return
-		wgpu.BufferDestroy(b)
-		wgpu.BufferRelease(b)
-	}
-	for &lv in s.levels {
-		if lv.group != nil do wgpu.BindGroupRelease(lv.group)
-		release_buffer(lv.params)
-		if lv.data != s.hist do release_buffer(lv.data) // the sums buffers of the levels below
-	}
-	delete(s.levels)
-	release_buffer(s.top_sums)
-	for i in 0 ..< SORT_PASSES {
-		if s.groups[i] != nil do wgpu.BindGroupRelease(s.groups[i])
-		release_buffer(s.params[i])
-	}
-	for p in ([]wgpu.ComputePipeline{s.histogram, s.scatter, s.scan_block, s.scan_add}) do if p != nil do wgpu.ComputePipelineRelease(p)
-	if s.sort_pl != nil do wgpu.PipelineLayoutRelease(s.sort_pl)
-	if s.scan_pl != nil do wgpu.PipelineLayoutRelease(s.scan_pl)
-	if s.sort_bgl != nil do wgpu.BindGroupLayoutRelease(s.sort_bgl)
-	if s.scan_bgl != nil do wgpu.BindGroupLayoutRelease(s.scan_bgl)
-	if s.sort_mod != nil do wgpu.ShaderModuleRelease(s.sort_mod)
-	if s.scan_mod != nil do wgpu.ShaderModuleRelease(s.scan_mod)
+	scan_destroy(&s.scan)
+	for gr in s.groups do wgpu.BindGroupRelease(gr)
+	for pb in s.params do release_buffer(pb)
+	delete(s.groups)
+	delete(s.params)
+	if s.histogram != nil do wgpu.ComputePipelineRelease(s.histogram)
+	if s.scatter != nil do wgpu.ComputePipelineRelease(s.scatter)
+	if s.pl != nil do wgpu.PipelineLayoutRelease(s.pl)
+	if s.bgl != nil do wgpu.BindGroupLayoutRelease(s.bgl)
+	if s.module != nil do wgpu.ShaderModuleRelease(s.module)
 	release_buffer(s.keys_tmp)
 	release_buffer(s.vals_tmp)
 	release_buffer(s.hist)
@@ -404,8 +308,8 @@ sort_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cam: cpu.Project_Camera) -> b
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.keys, 0, rb, 16, n * 4)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.values, 0, rb, 16 + n * 4, n * 4)
 	sort_encode(s, enc, nil)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.keys, 0, rb, 16 + 2 * n * 4, n * 4)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.values, 0, rb, 16 + 3 * n * 4, n * 4)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, s.out_keys, 0, rb, 16 + 2 * n * 4, n * 4)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, s.out_vals, 0, rb, 16 + 3 * n * 4, n * 4)
 	cmd := wgpu.CommandEncoderFinish(enc, nil)
 	wgpu.QueueSubmit(g.queue, {cmd})
 	wgpu.CommandBufferRelease(cmd)
@@ -438,7 +342,7 @@ sort_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cam: cpu.Project_Camera) -> b
 	tv := make([]u32, count)
 	defer delete(tk)
 	defer delete(tv)
-	cpu.radix_sort_pairs(keys_before, vals_before, tk, tv)
+	cpu.radix_sort_pairs(keys_before, vals_before, tk, tv, s.bits)
 
 	wrong, first_wrong := 0, -1
 	for i in 0 ..< count {

@@ -131,7 +131,13 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 		n_features += 1
 		g.has_timestamps = true
 	}
-	fmt.printfln("features: timestamp queries %s", "yes" if g.has_timestamps else "no (benchmark will report frame times only)")
+	// Subgroups (Apple's SIMD-group operations) would let the sort rank keys
+	// with a few votes instead of workgroup barriers; not requested yet.
+	fmt.printfln(
+		"features: timestamp queries %s, subgroups %s",
+		"yes" if g.has_timestamps else "no (benchmark will report frame times only)",
+		"yes" if wgpu.AdapterHasFeature(g.adapter, .Subgroups) else "no",
+	)
 
 	// ---- device ------------------------------------------------------------
 	Device_Reply :: struct {

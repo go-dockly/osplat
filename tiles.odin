@@ -1,0 +1,609 @@
+package main
+
+// The compute tile rasteriser: the soft splat draw without the hardware's
+// triangles, after Brush's approach. Per frame, after the project pass and
+// the depth sort (far to near):
+//   count    each splat, in depth order: how many 16 x 16 tiles its box of
+//            kept pixels touches (cpu.splat_extent, cpu.tile_rect)
+//   scan     prefix sum of those counts: where each splat's pairs start;
+//            the total goes to pair_args, clamped to the capacity
+//   emit     one (tile, slot) pair per tile touched, in depth order
+//   sort     the pairs by tile only, stably, so each tile's list stays far
+//            to near (the same radix sort, on as few bits as the tile
+//            count needs)
+//   ranges   where each tile's list starts and ends
+//   raster   one 16 x 16 workgroup per tile walks its list near to far in
+//            batches of 256 splats held in workgroup memory, blends front to
+//            back with transmittance, and stops once every pixel of the tile
+//            is opaque (T < 1e-4). Each batch is split into sixteen ordered
+//            lists, one per 4 x 4 sub-tile, of the entries whose box
+//            touches it; a thread walks only its own sub-tile's list.
+// The image goes to a storage texture that a full-screen triangle copies to
+// the surface. cpu.raster_reference is the same soft draw, far to near with
+// no tiles; --check compares the two.
+
+import "core:fmt"
+import "core:math/bits"
+
+import "vendor:wgpu"
+
+import "cpu"
+
+// Pairs the buffers hold per projected splat. Splats in the orbit view are
+// mostly a few pixels across and touch 1 to 4 tiles; an overflow is counted
+// and shown rather than written past the end.
+PAIRS_PER_SPLAT :: 4
+
+TILES_WGSL :: `
+struct Projected {
+	ndc: vec2<f32>,
+	conic_a: f32,
+	conic_b: f32,
+	conic_c: f32,
+	radius: f32,
+	rgba: u32,
+	depth: f32,
+}
+
+struct Tile_Params {
+	screen: vec2<f32>,
+	tiles_x: u32,
+	tiles_y: u32,
+	capacity: u32,
+	n_max: u32,
+	_a: u32,
+	_b: u32,
+	background: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> TP: Tile_Params;
+@group(0) @binding(1) var<storage, read> draw_args: array<u32>;   // [1] visible splats
+@group(0) @binding(2) var<storage, read> projected: array<Projected>;
+@group(0) @binding(3) var<storage, read> order: array<u32>;       // slots, far to near
+@group(0) @binding(4) var<storage, read_write> offsets: array<u32>; // tiles per splat, then scanned
+@group(0) @binding(5) var<storage, read> scan_total: array<u32>;
+@group(0) @binding(6) var<storage, read_write> pair_args: array<u32>; // [1] pairs used, [2] pairs wanted
+@group(0) @binding(7) var<storage, read_write> pair_keys: array<u32>;
+@group(0) @binding(8) var<storage, read_write> pair_vals: array<u32>;
+@group(0) @binding(9) var<storage, read_write> ranges: array<u32>;   // [2 tile], [2 tile + 1]
+@group(0) @binding(10) var out_image: texture_storage_2d<rgba8unorm, write>;
+
+fn linear_id(gid: vec3<u32>, nwg: vec3<u32>) -> u32 {
+	return gid.x + gid.y * nwg.x * 256u;
+}
+
+fn centre_px(p: Projected) -> vec2<f32> {
+	return vec2<f32>((p.ndc.x + 1.0) * 0.5 * TP.screen.x, (1.0 - p.ndc.y) * 0.5 * TP.screen.y);
+}
+
+// cpu.splat_extent: half-extents of the box holding every pixel the soft
+// draw keeps (inside the quad, alpha >= 1/255); zero if none.
+fn splat_extent(p: Projected) -> vec2<f32> {
+	let opacity = f32(p.rgba >> 24u) / 255.0;
+	if (opacity * 255.0 <= 1.0) { return vec2<f32>(0.0); }
+	let det = p.conic_a * p.conic_c - p.conic_b * p.conic_b;
+	if (det <= 0.0) { return vec2<f32>(p.radius); }
+	let m = sqrt(2.0 * log(255.0 * opacity));
+	let e = vec2<f32>(m * sqrt(p.conic_c / det), m * sqrt(p.conic_a / det)) * 1.001 + 1e-3;
+	return min(e, vec2<f32>(p.radius));
+}
+
+// cpu.tile_rect
+fn tile_rect(c: vec2<f32>, e: vec2<f32>) -> vec4<i32> {
+	let x0 = max(i32(floor((c.x - e.x) / 16.0)), 0);
+	let y0 = max(i32(floor((c.y - e.y) / 16.0)), 0);
+	let x1 = min(i32(floor((c.x + e.x) / 16.0)), i32(TP.tiles_x) - 1);
+	let y1 = min(i32(floor((c.y + e.y) / 16.0)), i32(TP.tiles_y) - 1);
+	return vec4<i32>(x0, y0, x1, y1);
+}
+
+@compute @workgroup_size(256)
+fn count_tiles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	let i = linear_id(gid, nwg);
+	if (i >= TP.n_max) { return; }
+	var n = 0u;
+	if (i < draw_args[1]) {
+		let p = projected[order[i]];
+		let e = splat_extent(p);
+		let r = tile_rect(centre_px(p), e);
+		if (e.x > 0.0 && r.z >= r.x && r.w >= r.y) { n = u32((r.z - r.x + 1) * (r.w - r.y + 1)); }
+	}
+	offsets[i] = n; // zero past the count, so the scan's total is the pairs wanted
+}
+
+@compute @workgroup_size(1)
+fn finish_count() {
+	let wanted = scan_total[0];
+	pair_args[0] = 0u;
+	pair_args[1] = min(wanted, TP.capacity);
+	pair_args[2] = wanted;
+}
+
+@compute @workgroup_size(256)
+fn emit(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	let i = linear_id(gid, nwg);
+	if (i >= draw_args[1]) { return; }
+	let slot = order[i];
+	let p = projected[slot];
+	let e = splat_extent(p);
+	if (e.x <= 0.0) { return; } // counted as 0
+	let r = tile_rect(centre_px(p), e);
+	var at = offsets[i];
+	for (var y = r.y; y <= r.w; y++) {
+		for (var x = r.x; x <= r.z; x++) {
+			if (at < TP.capacity) {
+				pair_keys[at] = u32(y) * TP.tiles_x + u32(x);
+				pair_vals[at] = slot;
+			}
+			at++;
+		}
+	}
+}
+
+@compute @workgroup_size(256)
+fn find_ranges(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	let j = linear_id(gid, nwg);
+	let m = pair_args[1];
+	if (j >= m) { return; }
+	let tile = pair_keys[j];
+	if (j == 0u || pair_keys[j - 1u] != tile) { ranges[2u * tile] = j; }
+	if (j + 1u == m || pair_keys[j + 1u] != tile) { ranges[2u * tile + 1u] = j + 1u; }
+}
+
+var<workgroup> b_centre: array<vec2<f32>, 256>;
+var<workgroup> b_conic: array<vec4<f32>, 256>; // a, b, c, -
+var<workgroup> b_ext: array<vec2<f32>, 256>;
+var<workgroup> b_rgba: array<u32, 256>;
+// Per batch, sixteen ordered lists of batch indices, one per 4 x 4 sub-tile:
+// list s holds, near to far, the entries whose box touches sub-tile s.
+// An entry's place in list s is how many earlier entries also touch s: a
+// prefix sum over the batch of sixteen counters, packed three to a word
+// (10 bits each; a batch has at most 256 entries). Indices are 8 bits,
+// four to a word.
+var<workgroup> b_cnt: array<u32, 1536>;            // [entry * 6 + lane]
+var<workgroup> b_list: array<atomic<u32>, 1024>;  // [(sub * 256 + i) / 4], byte (i % 4)
+var<workgroup> b_len: array<u32, 16>;
+var<workgroup> r_lo: u32;
+var<workgroup> r_hi: u32;
+var<workgroup> done_now: u32;
+var<workgroup> done_count: atomic<u32>;
+
+fn sub_mask(c: vec2<f32>, e: vec2<f32>, origin: vec2<f32>) -> u32 {
+	// sub-tiles whose pixel centres the box can reach
+	var xm = 0u;
+	var ym = 0u;
+	for (var q = 0u; q < 4u; q++) {
+		let lo = origin + vec2<f32>(f32(q * 4u) + 0.5);
+		let hi = lo + vec2<f32>(3.0);
+		if (c.x + e.x >= lo.x && c.x - e.x <= hi.x) { xm = xm | (1u << q); }
+		if (c.y + e.y >= lo.y && c.y - e.y <= hi.y) { ym = ym | (1u << q); }
+	}
+	var mask = 0u;
+	for (var q = 0u; q < 4u; q++) {
+		if ((ym >> q & 1u) != 0u) { mask = mask | (xm << (4u * q)); }
+	}
+	return mask;
+}
+
+@compute @workgroup_size(16, 16)
+fn raster(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec3<u32>) {
+	let tile = wid.y * TP.tiles_x + wid.x;
+	let px = wid.x * 16u + lid.x;
+	let py = wid.y * 16u + lid.y;
+	let inside = px < u32(TP.screen.x) && py < u32(TP.screen.y);
+	let sub = (lid.y / 4u) * 4u + lid.x / 4u; // this thread's 4 x 4 sub-tile
+	let origin = vec2<f32>(f32(wid.x * 16u), f32(wid.y * 16u));
+	if (t == 0u) {
+		r_lo = ranges[2u * tile];
+		r_hi = ranges[2u * tile + 1u];
+		atomicStore(&done_count, 0u);
+	}
+	let lo = workgroupUniformLoad(&r_lo);
+	var hi = workgroupUniformLoad(&r_hi);
+	let pc = vec2<f32>(f32(px) + 0.5, f32(py) + 0.5);
+	var T = 1.0;
+	var C = vec3<f32>(0.0);
+	var done = !inside;
+	if (done) { atomicAdd(&done_count, 1u); }
+
+	// The list is far to near; walk it from the end, 256 at a time.
+	loop {
+		if (hi <= lo) { break; }
+		var start = lo;
+		if (hi - lo > 256u) { start = hi - 256u; }
+		let cnt = hi - start;
+		workgroupBarrier();
+
+		// load entry t (t = 0 nearest) and count it into the sub-tiles it touches
+		var mask = 0u;
+		if (t < cnt) {
+			let p = projected[pair_vals[hi - 1u - t]];
+			let c = centre_px(p);
+			let e = splat_extent(p);
+			b_centre[t] = c;
+			b_conic[t] = vec4<f32>(p.conic_a, p.conic_b, p.conic_c, 0.0);
+			b_ext[t] = e;
+			b_rgba[t] = p.rgba;
+			mask = sub_mask(c, e, origin);
+		}
+		// Scalars, not arrays: the same scan written with arrays in function
+		// memory gave run-to-run different, wrong images in --check on the
+		// sandbox's Vulkan. The cause was not pinned down (the sort's scatter
+		// uses such arrays and is exact); this form is exact in repeated runs.
+		for (var j = 0u; j < 6u; j++) {
+			var v = 0u;
+			for (var q = 0u; q < 3u; q++) {
+				let s = 3u * j + q;
+				if (s < 16u && (mask >> s & 1u) != 0u) { v = v + (1u << (10u * q)); }
+			}
+			b_cnt[t * 6u + j] = v;
+		}
+		for (var j = 0u; j < 4u; j++) { atomicStore(&b_list[t * 4u + j], 0u); }
+		workgroupBarrier();
+
+		// inclusive scan of the packed counters over the batch
+		for (var off = 1u; off < 256u; off = off << 1u) {
+			var x0 = 0u; var x1 = 0u; var x2 = 0u; var x3 = 0u; var x4 = 0u; var x5 = 0u;
+			if (t >= off) {
+				let o = (t - off) * 6u;
+				x0 = b_cnt[o]; x1 = b_cnt[o + 1u]; x2 = b_cnt[o + 2u];
+				x3 = b_cnt[o + 3u]; x4 = b_cnt[o + 4u]; x5 = b_cnt[o + 5u];
+			}
+			workgroupBarrier();
+			let m = t * 6u;
+			b_cnt[m] += x0; b_cnt[m + 1u] += x1; b_cnt[m + 2u] += x2;
+			b_cnt[m + 3u] += x3; b_cnt[m + 4u] += x4; b_cnt[m + 5u] += x5;
+			workgroupBarrier();
+		}
+
+		// place entry t in the lists of its sub-tiles; the last entry's sums are the lengths
+		for (var s = 0u; s < 16u; s++) {
+			let lane = s / 3u;
+			let sh = 10u * (s % 3u);
+			let incl = (b_cnt[t * 6u + lane] >> sh) & 1023u;
+			if ((mask >> s & 1u) != 0u) {
+				let at = s * 256u + incl - 1u;
+				atomicOr(&b_list[at / 4u], t << (8u * (at % 4u)));
+			}
+			if (t == 255u) { b_len[s] = incl; }
+		}
+		workgroupBarrier();
+
+		if (!done) {
+			let n_sub = b_len[sub];
+			for (var i = 0u; i < n_sub; i++) {
+				let at = sub * 256u + i;
+				let k = (atomicLoad(&b_list[at / 4u]) >> (8u * (at % 4u))) & 255u;
+				let d = pc - b_centre[k];
+				let e = b_ext[k];
+				if (abs(d.x) > e.x || abs(d.y) > e.y) { continue; } // outside the box of kept pixels
+				let cn = b_conic[k];
+				let dx = d.x;
+				let dy = -d.y; // sandtable's vPix is y up
+				let power = -0.5 * (cn.x * dx * dx + cn.z * dy * dy) - cn.y * dx * dy;
+				if (power > 0.0) { continue; }
+				let col = unpack4x8unorm(b_rgba[k]);
+				let alpha = exp(power) * col.a;
+				if (alpha < 1.0 / 255.0) { continue; }
+				C = C + T * alpha * col.rgb;
+				T = T * (1.0 - alpha);
+				if (T < 1e-4) {
+					done = true;
+					atomicAdd(&done_count, 1u);
+					break;
+				}
+			}
+		}
+		workgroupBarrier();
+		if (t == 0u) { done_now = atomicLoad(&done_count); }
+		if (workgroupUniformLoad(&done_now) >= 256u) { break; }
+		hi = start;
+	}
+	if (inside) {
+		textureStore(out_image, vec2<i32>(i32(px), i32(py)), vec4<f32>(C + T * TP.background.rgb, 1.0));
+	}
+}
+`
+
+BLIT_WGSL :: `
+@group(0) @binding(0) var image: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+	// one triangle over the whole target
+	let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+	return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+	return textureLoad(image, vec2<i32>(pos.xy), 0);
+}
+`
+
+Tile_Params :: struct {
+	screen:     [2]f32,
+	tiles_x:    u32,
+	tiles_y:    u32,
+	capacity:   u32,
+	n_max:      u32,
+	_a, _b:     u32,
+	background: [4]f32,
+}
+#assert(size_of(Tile_Params) == 48)
+
+Tiles :: struct {
+	w, h:             u32,
+	tiles_x, tiles_y: u32,
+	capacity:         u32,
+	n_max:            u32,
+	params:           wgpu.Buffer,
+	offsets:          wgpu.Buffer,
+	pair_args:        wgpu.Buffer,
+	pair_keys:        wgpu.Buffer,
+	pair_vals:        wgpu.Buffer,
+	ranges:           wgpu.Buffer,
+	image:            wgpu.Texture,
+	image_view:       wgpu.TextureView,
+	scan:             Scan,
+	sort:             Sort,
+	module:           wgpu.ShaderModule,
+	bgl:              wgpu.BindGroupLayout,
+	pl:               wgpu.PipelineLayout,
+	count_tiles, finish_count, emit, find_ranges, raster: wgpu.ComputePipeline,
+	group_emit:       wgpu.BindGroup, // pair buffers as emitted
+	group_sorted:     wgpu.BindGroup, // pair buffers as sorted (the sort's output)
+	blit_module:      wgpu.ShaderModule,
+	blit:             wgpu.RenderPipeline,
+	blit_bgl:         wgpu.BindGroupLayout,
+	blit_group:       wgpu.BindGroup,
+}
+
+tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32) -> (tl: Tiles, ok: bool) {
+	tl.w, tl.h = w, h
+	tl.tiles_x = (w + cpu.TILE - 1) / cpu.TILE
+	tl.tiles_y = (h + cpu.TILE - 1) / cpu.TILE
+	tl.n_max = p.count
+	tl.capacity = u32(min(u64(p.count) * PAIRS_PER_SPLAT, g.limits.maxStorageBufferBindingSize / 4, u64(max(u32))))
+	n := u64(tl.n_max)
+	cap_ := u64(tl.capacity)
+
+	tl.params = wgpu.DeviceCreateBuffer(g.device, &{label = "tile params", usage = {.Uniform, .CopyDst}, size = size_of(Tile_Params)})
+	bg := BACKGROUND
+	params := Tile_Params{
+		screen = {f32(w), f32(h)}, tiles_x = tl.tiles_x, tiles_y = tl.tiles_y, capacity = tl.capacity, n_max = tl.n_max,
+		background = {f32(bg.r) / 255, f32(bg.g) / 255, f32(bg.b) / 255, 1},
+	}
+	wgpu.QueueWriteBuffer(g.queue, tl.params, 0, &params, size_of(params))
+	tl.offsets = wgpu.DeviceCreateBuffer(g.device, &{label = "tile offsets", usage = {.Storage}, size = n * 4})
+	tl.pair_args = wgpu.DeviceCreateBuffer(g.device, &{label = "pair args", usage = {.Storage, .CopySrc}, size = 16})
+	tl.pair_keys = wgpu.DeviceCreateBuffer(g.device, &{label = "pair keys", usage = {.Storage, .CopySrc}, size = cap_ * 4})
+	tl.pair_vals = wgpu.DeviceCreateBuffer(g.device, &{label = "pair values", usage = {.Storage, .CopySrc}, size = cap_ * 4})
+	n_tiles := tl.tiles_x * tl.tiles_y
+	tl.ranges = wgpu.DeviceCreateBuffer(g.device, &{label = "tile ranges", usage = {.Storage, .CopyDst}, size = u64(n_tiles) * 8})
+	tl.image = wgpu.DeviceCreateTexture(g.device, &{
+		label = "splat image", usage = {.StorageBinding, .TextureBinding, .CopySrc}, dimension = ._2D,
+		size = {w, h, 1}, format = .RGBA8Unorm, mipLevelCount = 1, sampleCount = 1,
+	})
+	tl.image_view = wgpu.TextureCreateView(tl.image, nil)
+
+	scan_ok, sort_ok: bool
+	tl.scan, scan_ok = scan_init(g, tl.offsets, tl.n_max)
+	if !scan_ok do return tl, false
+	// as few bits as the tile count needs, in whole digits: 3600 tiles at
+	// 1280 x 720 are 12 bits, three passes
+	tile_bits := max(int(32 - bits.count_leading_zeros(n_tiles - 1)), SORT_DIGIT_BITS)
+	tile_bits = (tile_bits + SORT_DIGIT_BITS - 1) / SORT_DIGIT_BITS * SORT_DIGIT_BITS
+	tl.sort, sort_ok = sort_init(g, "tile sort", tl.capacity, tl.pair_keys, tl.pair_vals, tl.pair_args, tile_bits)
+	if !sort_ok do return tl, false
+
+	tl.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "tiles.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TILES_WGSL}})
+	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
+		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
+	}
+	entries := [11]wgpu.BindGroupLayoutEntry{
+		buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .ReadOnlyStorage), buf(3, .ReadOnlyStorage),
+		buf(4, .Storage), buf(5, .ReadOnlyStorage), buf(6, .Storage), buf(7, .Storage), buf(8, .Storage), buf(9, .Storage),
+		{binding = 10, visibility = {.Compute}, storageTexture = {access = .WriteOnly, format = .RGBA8Unorm, viewDimension = ._2D}},
+	}
+	tl.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "tiles", entryCount = len(entries), entries = &entries[0]})
+	tl.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "tiles", bindGroupLayoutCount = 1, bindGroupLayouts = &tl.bgl})
+	compute :: proc(g: ^Gpu, tl: ^Tiles, entry: string) -> wgpu.ComputePipeline {
+		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = tl.pl, compute = {module = tl.module, entryPoint = entry}})
+	}
+	tl.count_tiles = compute(g, &tl, "count_tiles")
+	tl.finish_count = compute(g, &tl, "finish_count")
+	tl.emit = compute(g, &tl, "emit")
+	tl.find_ranges = compute(g, &tl, "find_ranges")
+	tl.raster = compute(g, &tl, "raster")
+	if tl.count_tiles == nil || tl.finish_count == nil || tl.emit == nil || tl.find_ranges == nil || tl.raster == nil {
+		fmt.eprintln("tiles: no pipeline (the error is printed above)")
+		return tl, false
+	}
+	group :: proc(g: ^Gpu, tl: ^Tiles, p: ^Project, order, keys, vals: wgpu.Buffer) -> wgpu.BindGroup {
+		n := u64(tl.n_max)
+		c := u64(tl.capacity)
+		e := [11]wgpu.BindGroupEntry{
+			{binding = 0, buffer = tl.params, size = size_of(Tile_Params)},
+			{binding = 1, buffer = p.args, size = 16},
+			{binding = 2, buffer = p.projected, size = n * size_of(cpu.Projected)},
+			{binding = 3, buffer = order, size = n * 4},
+			{binding = 4, buffer = tl.offsets, size = n * 4},
+			{binding = 5, buffer = tl.scan.total, size = 4},
+			{binding = 6, buffer = tl.pair_args, size = 16},
+			{binding = 7, buffer = keys, size = c * 4},
+			{binding = 8, buffer = vals, size = c * 4},
+			{binding = 9, buffer = tl.ranges, size = u64(tl.tiles_x * tl.tiles_y) * 8},
+			{binding = 10, textureView = tl.image_view},
+		}
+		return wgpu.DeviceCreateBindGroup(g.device, &{label = "tiles", layout = tl.bgl, entryCount = len(e), entries = &e[0]})
+	}
+	tl.group_emit = group(g, &tl, p, depth_sorted, tl.pair_keys, tl.pair_vals)
+	tl.group_sorted = group(g, &tl, p, depth_sorted, tl.sort.out_keys, tl.sort.out_vals)
+
+	tl.blit_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "blit.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = BLIT_WGSL}})
+	tl.blit = wgpu.DeviceCreateRenderPipeline(g.device, &{
+		label = "blit",
+		vertex = {module = tl.blit_module, entryPoint = "vs_main"},
+		fragment = &{
+			module = tl.blit_module, entryPoint = "fs_main", targetCount = 1,
+			targets = &wgpu.ColorTargetState{format = g.config.format, writeMask = wgpu.ColorWriteMaskFlags_All},
+		},
+		primitive = {topology = .TriangleList},
+		depthStencil = &{format = DEPTH_FORMAT, depthWriteEnabled = .False, depthCompare = .Always, stencilFront = {compare = .Always}, stencilBack = {compare = .Always}},
+		multisample = {count = 1, mask = 0xFFFFFFFF},
+	})
+	if tl.blit == nil {
+		fmt.eprintln("tiles: no blit pipeline (the error is printed above)")
+		return tl, false
+	}
+	tl.blit_bgl = wgpu.RenderPipelineGetBindGroupLayout(tl.blit, 0)
+	be := wgpu.BindGroupEntry{binding = 0, textureView = tl.image_view}
+	tl.blit_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "blit", layout = tl.blit_bgl, entryCount = 1, entries = &be})
+	return tl, true
+}
+
+// Recreated when the surface changes size: the tile grid, the image and the
+// sort's key width follow it.
+tiles_ensure :: proc(g: ^Gpu, tl: ^Tiles, p: ^Project, depth_sorted: wgpu.Buffer) -> bool {
+	if tl.raster != nil && tl.w == g.config.width && tl.h == g.config.height do return true
+	tiles_destroy(tl)
+	ok: bool
+	tl^, ok = tiles_init(g, p, depth_sorted, g.config.width, g.config.height)
+	return ok
+}
+
+// Binning, the tile sort and the raster, each a compute pass timed on its own.
+tiles_encode :: proc(tl: ^Tiles, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
+	sx, sy := dispatch_2d(tl.n_max, 256)
+	bin := wgpu.CommandEncoderBeginComputePass(enc, &{label = "bin", timestampWrites = timer_writes(timer, .Bin)})
+	wgpu.ComputePassEncoderSetBindGroup(bin, 0, tl.group_emit)
+	wgpu.ComputePassEncoderSetPipeline(bin, tl.count_tiles)
+	wgpu.ComputePassEncoderDispatchWorkgroups(bin, sx, sy, 1)
+	scan_record(&tl.scan, bin)
+	wgpu.ComputePassEncoderSetBindGroup(bin, 0, tl.group_emit)
+	wgpu.ComputePassEncoderSetPipeline(bin, tl.finish_count)
+	wgpu.ComputePassEncoderDispatchWorkgroups(bin, 1, 1, 1)
+	wgpu.ComputePassEncoderSetPipeline(bin, tl.emit)
+	wgpu.ComputePassEncoderDispatchWorkgroups(bin, sx, sy, 1)
+	wgpu.ComputePassEncoderEnd(bin)
+	wgpu.ComputePassEncoderRelease(bin)
+
+	ts := wgpu.CommandEncoderBeginComputePass(enc, &{label = "tile sort", timestampWrites = timer_writes(timer, .Tile_Sort)})
+	sort_record(&tl.sort, ts)
+	wgpu.ComputePassEncoderEnd(ts)
+	wgpu.ComputePassEncoderRelease(ts)
+
+	wgpu.CommandEncoderClearBuffer(enc, tl.ranges, 0, u64(tl.tiles_x * tl.tiles_y) * 8)
+	ra := wgpu.CommandEncoderBeginComputePass(enc, &{label = "raster", timestampWrites = timer_writes(timer, .Raster)})
+	px, py := dispatch_2d(tl.capacity, 256)
+	wgpu.ComputePassEncoderSetBindGroup(ra, 0, tl.group_sorted)
+	wgpu.ComputePassEncoderSetPipeline(ra, tl.find_ranges)
+	wgpu.ComputePassEncoderDispatchWorkgroups(ra, px, py, 1)
+	wgpu.ComputePassEncoderSetPipeline(ra, tl.raster)
+	wgpu.ComputePassEncoderDispatchWorkgroups(ra, tl.tiles_x, tl.tiles_y, 1)
+	wgpu.ComputePassEncoderEnd(ra)
+	wgpu.ComputePassEncoderRelease(ra)
+}
+
+tiles_blit :: proc(tl: ^Tiles, pass: wgpu.RenderPassEncoder) {
+	wgpu.RenderPassEncoderSetPipeline(pass, tl.blit)
+	wgpu.RenderPassEncoderSetBindGroup(pass, 0, tl.blit_group)
+	wgpu.RenderPassEncoderDraw(pass, 3, 1, 0, 0)
+}
+
+tiles_destroy :: proc(tl: ^Tiles) {
+	if tl.module == nil && tl.params == nil do return
+	scan_destroy(&tl.scan)
+	sort_destroy(&tl.sort)
+	for gr in ([]wgpu.BindGroup{tl.group_emit, tl.group_sorted, tl.blit_group}) do if gr != nil do wgpu.BindGroupRelease(gr)
+	for pp in ([]wgpu.ComputePipeline{tl.count_tiles, tl.finish_count, tl.emit, tl.find_ranges, tl.raster}) do if pp != nil do wgpu.ComputePipelineRelease(pp)
+	if tl.blit != nil do wgpu.RenderPipelineRelease(tl.blit)
+	if tl.blit_bgl != nil do wgpu.BindGroupLayoutRelease(tl.blit_bgl)
+	if tl.pl != nil do wgpu.PipelineLayoutRelease(tl.pl)
+	if tl.bgl != nil do wgpu.BindGroupLayoutRelease(tl.bgl)
+	if tl.module != nil do wgpu.ShaderModuleRelease(tl.module)
+	if tl.blit_module != nil do wgpu.ShaderModuleRelease(tl.blit_module)
+	if tl.image_view != nil do wgpu.TextureViewRelease(tl.image_view)
+	if tl.image != nil {
+		wgpu.TextureDestroy(tl.image)
+		wgpu.TextureRelease(tl.image)
+	}
+	for b in ([]wgpu.Buffer{tl.params, tl.offsets, tl.pair_args, tl.pair_keys, tl.pair_vals, tl.ranges}) do release_buffer(b)
+	tl^ = {}
+}
+
+// --check: render one frame with the tiles for `cam`, read back the image,
+// the depth order and the projected splats, and draw the same frame with
+// cpu.raster_reference (far to near over every quad, no tiles). Both are the
+// soft draw; they should differ only by rounding and by the early stop.
+tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project_Camera) -> bool {
+	n := u64(p.count)
+	row := (u64(tl.w) * 4 + 255) / 256 * 256 // bytesPerRow must be a multiple of 256
+	img_bytes := row * u64(tl.h)
+	off_order := u64(16)
+	off_proj := off_order + n * 4
+	off_img := (off_proj + n * size_of(cpu.Projected) + 255) / 256 * 256
+	off_pairs := off_img + img_bytes
+	size := off_pairs + 16
+	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "tiles check readback", usage = {.MapRead, .CopyDst}, size = size})
+	defer release_buffer(rb)
+
+	project_set_camera(g, p, cam, debug = false)
+	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+	project_encode(p, enc, nil)
+	sort_encode(s, enc, nil)
+	tiles_encode(tl, enc, nil)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.args, 0, rb, 0, 16)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, s.out_vals, 0, rb, off_order, n * 4)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.projected, 0, rb, off_proj, n * size_of(cpu.Projected))
+	wgpu.CommandEncoderCopyTextureToBuffer(enc,
+		&{texture = tl.image, aspect = .All},
+		&{layout = {offset = off_img, bytesPerRow = u32(row), rowsPerImage = tl.h}, buffer = rb},
+		&{tl.w, tl.h, 1},
+	)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, tl.pair_args, 0, rb, off_pairs, 16)
+	cmd := wgpu.CommandEncoderFinish(enc, nil)
+	wgpu.QueueSubmit(g.queue, {cmd})
+	wgpu.CommandBufferRelease(cmd)
+	wgpu.CommandEncoderRelease(enc)
+
+	mapped := false
+	wgpu.BufferMapAsync(rb, {.Read}, 0, uint(size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
+		(^bool)(ud1)^ = status == .Success
+	}, userdata1 = &mapped})
+	wgpu.DevicePoll(g.device, true)
+	wgpu.InstanceProcessEvents(g.instance)
+	if !mapped {
+		fmt.eprintln("tiles check: readback failed")
+		return false
+	}
+	defer wgpu.BufferUnmap(rb)
+	bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
+	count := int((^u32)(&bytes[VISIBLE_OFFSET])^)
+	order := ([^]u32)(&bytes[off_order])[:count]
+	proj := ([^]cpu.Projected)(&bytes[off_proj])[:n]
+	pairs := ([^]u32)(&bytes[off_pairs])[:4]
+	bg := BACKGROUND
+	want := cpu.raster_reference(proj, order, int(tl.w), int(tl.h), {f32(bg.r), f32(bg.g), f32(bg.b)} / 255)
+	defer delete(want)
+
+	max_diff, over2, sum := 0, 0, 0
+	for y in 0 ..< int(tl.h) do for x in 0 ..< int(tl.w) {
+		gi := u64(off_img) + u64(y) * row + u64(x) * 4
+		for k in 0 ..< 3 {
+			d := abs(int(bytes[gi + u64(k)]) - int(want[(y * int(tl.w) + x) * 4 + k]))
+			max_diff = max(max_diff, d)
+			sum += d
+			if d > 2 do over2 += 1
+		}
+	}
+	px := int(tl.w * tl.h) * 3
+	ok := pairs[2] <= pairs[1] && over2 <= px / 1000 && max_diff <= 24
+	fmt.printfln(
+		"check tiles    %d splats, %d pairs (%.2f a splat, capacity %d)%s  |  image vs CPU reference: max %d/255, mean %.3f, %.3f%% of channels over 2/255  |  %s",
+		count, pairs[2], f64(pairs[2]) / max(f64(count), 1), tl.capacity, "  OVERFLOW" if pairs[2] > pairs[1] else "",
+		max_diff, f64(sum) / f64(px), 100 * f64(over2) / f64(px), "ok" if ok else "MISMATCH",
+	)
+	return ok
+}

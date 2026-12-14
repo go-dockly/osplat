@@ -57,12 +57,12 @@ radix_depth_keys_back_to_front :: proc(t: ^testing.T) {
 	keys := make([]u32, len(depths), context.temp_allocator)
 	vals := make([]u32, len(depths), context.temp_allocator)
 	for d, i in depths {
-		keys[i] = depth_key(d)
+		keys[i] = depth_key(d, 0.05, 400)
 		vals[i] = u32(i)
 	}
 	tk := make([]u32, len(depths), context.temp_allocator)
 	tv := make([]u32, len(depths), context.temp_allocator)
-	radix_sort_pairs(keys, vals, tk, tv)
+	radix_sort_pairs(keys, vals, tk, tv, DEPTH_KEY_BITS)
 	testing.expect_value(t, vals[0], u32(1)) // 50 m first
 	testing.expect_value(t, vals[1], u32(3)) // then the two at 12 m, in input order
 	testing.expect_value(t, vals[2], u32(4))
