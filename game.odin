@@ -11,6 +11,7 @@ package main
 //               another camera
 
 import "core:fmt"
+import "core:math"
 
 import "vendor:wgpu"
 
@@ -51,6 +52,25 @@ struct U {
 	scale: f32,        // window pixels per picture pixel
 	_pad: f32,
 	background: vec4<f32>,
+	// the cut's overlay: the ground point (x, z) under window pixel w is
+	// g0 + w.x gx + w.y gy (an orthographic view: affine)
+	g0: vec2<f32>,
+	gx: vec2<f32>,
+	gy: vec2<f32>,
+	cut_centre: vec2<f32>,
+	cut_half: vec2<f32>,
+	cut_u: vec2<f32>,
+	cut_v: vec2<f32>,
+	cut_kind: u32, // cpu.Cut_Kind
+	cut_look: u32, // 0 hidden, 1 outline, 2 fill and outline (selecting)
+	// with heights: the same for the top's plane, and the vertical edges
+	// as window-pixel segments (a.xy to a.zw)
+	t0: vec2<f32>,
+	tx: vec2<f32>,
+	ty: vec2<f32>,
+	seg_count: u32,
+	top_on: u32,
+	segs: array<vec4<f32>, 4>,
 }
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> u: U;
@@ -61,12 +81,42 @@ fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 	return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
+// cpu.cut_measure: 1 on the outline, less inside
+fn cut_measure(p: vec2<f32>) -> f32 {
+	let d = p - u.cut_centre;
+	let q = vec2<f32>(dot(d, u.cut_u), dot(d, u.cut_v)) / max(u.cut_half, vec2<f32>(1e-6));
+	if (u.cut_kind == 1u) { return max(abs(q.x), abs(q.y)); }
+	return sqrt(dot(q, q));
+}
+
+const CUT_FILL = vec3<f32>(0.47, 0.67, 1.0);    // light blue, as GIMP's selection
+const CUT_OUTLINE = vec3<f32>(0.10, 0.30, 0.80); // a darker blue
+
+fn seg_dist(p: vec2<f32>, s: vec4<f32>) -> f32 {
+	let ab = s.zw - s.xy;
+	let k = clamp(dot(p - s.xy, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+	return length(p - (s.xy + ab * k));
+}
+
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+	// the derivatives first, in uniform control flow
+	let m = cut_measure(u.g0 + pos.x * u.gx + pos.y * u.gy);
+	let w = max(fwidth(m), 1e-6);
+	let mt = cut_measure(u.t0 + pos.x * u.tx + pos.y * u.ty);
+	let wt = max(fwidth(mt), 1e-6);
 	let q = floor((pos.xy - u.offset) / u.scale);
 	let size = vec2<f32>(textureDimensions(image));
-	if (any(q < vec2<f32>(0.0)) || any(q >= size)) { return u.background; }
-	return textureLoad(image, vec2<i32>(q), 0);
+	var col = u.background.rgb;
+	if (all(q >= vec2<f32>(0.0)) && all(q < size)) { col = textureLoad(image, vec2<i32>(q), 0).rgb; }
+	if (u.cut_kind != 0u && u.cut_look != 0u) {
+		if (u.cut_look == 2u && m < 1.0) { col = mix(col, CUT_FILL, 0.3); }
+		var edge = abs(m - 1.0) / w; // pixels from the bottom's outline
+		if (u.top_on != 0u) { edge = min(edge, abs(mt - 1.0) / wt); }
+		for (var i = 0u; i < u.seg_count; i++) { edge = min(edge, seg_dist(pos.xy, u.segs[i])); }
+		if (edge < 1.25) { col = CUT_OUTLINE; }
+	}
+	return vec4<f32>(col, 1.0);
 }
 `
 
@@ -75,8 +125,84 @@ Upscale_Params :: struct {
 	scale:      f32,
 	_pad:       f32,
 	background: [4]f32,
+	g0, gx, gy: [2]f32,
+	cut_centre: [2]f32,
+	cut_half:   [2]f32,
+	cut_u:      [2]f32,
+	cut_v:      [2]f32,
+	cut_kind:   u32,
+	cut_look:   u32,
+	t0, tx, ty: [2]f32,
+	seg_count:  u32,
+	top_on:     u32,
+	segs:       [4][4]f32,
 }
-#assert(size_of(Upscale_Params) == 32)
+#assert(size_of(Upscale_Params) == 192)
+
+// What the upscale draws over the picture: the cut, on the ground plane, or
+// with heights as a box: its outline at the bottom and the top and the
+// vertical edges between them.
+Cut_Overlay :: struct {
+	cut:        cpu.Cut,
+	look:       u32, // 0 hidden, 1 outline, 2 fill and outline
+	g0, gx, gy: [2]f32, // (x, z) on the bottom's plane under surface pixel w: g0 + w.x gx + w.y gy
+	t0, tx, ty: [2]f32, // the same on the top's
+	top_on:     bool,
+	segs:       [4][4]f32, // vertical edges, window pixels
+	seg_count:  u32,
+}
+
+// The plane the cut is drawn and edited on: its bottom, or the ground.
+cut_plane :: proc(c: cpu.Cut, ground_y: f32) -> f32 {
+	return c.bottom if c.heights else ground_y
+}
+
+// The overlay's mappings and edges, in surface pixels.
+cut_overlay :: proc(c: cpu.Cut, look: u32, game: cpu.Game, win, target_px: [2]f32, ground_y: f32) -> Cut_Overlay {
+	mapping :: proc(game: cpu.Game, win, target_px: [2]f32, y: f32) -> (o, x, z: [2]f32) {
+		at :: proc(game: cpu.Game, w, win, target_px: [2]f32, y: f32) -> [2]f32 {
+			p := cpu.game_ground_at(game, w, win, target_px, y)
+			return {p.x, p.z}
+		}
+		o = at(game, {0, 0}, win, target_px, y)
+		return o, at(game, {1, 0}, win, target_px, y) - o, at(game, {0, 1}, win, target_px, y) - o
+	}
+	ov := Cut_Overlay{cut = c, look = look}
+	ov.g0, ov.gx, ov.gy = mapping(game, win, target_px, cut_plane(c, ground_y))
+	if !c.heights || c.kind == .None do return ov
+	ov.top_on = true
+	ov.t0, ov.tx, ov.ty = mapping(game, win, target_px, c.top)
+	edge :: proc(game: cpu.Game, c: cpu.Cut, l, win, target_px: [2]f32) -> [4]f32 {
+		p := cpu.cut_world(c, l)
+		a := cpu.game_to_window(game, {p.x, c.bottom, p.y}, win, target_px)
+		b := cpu.game_to_window(game, {p.x, c.top, p.y}, win, target_px)
+		return {a.x, a.y, b.x, b.y}
+	}
+	if c.kind == .Rect {
+		// the four corners
+		for k in 0 ..< 4 {
+			l := [2]f32{c.half.x if k & 1 != 0 else -c.half.x, c.half.y if k & 2 != 0 else -c.half.y}
+			ov.segs[k] = edge(game, c, l, win, target_px)
+		}
+		ov.seg_count = 4
+	} else {
+		// the ellipse's sides as seen: its leftmost and rightmost points on screen
+		lo, hi := max(f32), -max(f32)
+		left, right: [2]f32
+		for k in 0 ..< 256 {
+			a := f32(k) / 256 * 2 * math.PI
+			l := [2]f32{c.half.x * math.cos(a), c.half.y * math.sin(a)}
+			p := cpu.cut_world(c, l)
+			x := cpu.game_to_window(game, {p.x, c.bottom, p.y}, win, target_px).x
+			if x < lo do lo, left = x, l
+			if x > hi do hi, right = x, l
+		}
+		ov.segs[0] = edge(game, c, left, win, target_px)
+		ov.segs[1] = edge(game, c, right, win, target_px)
+		ov.seg_count = 2
+	}
+	return ov
+}
 
 Upscale :: struct {
 	module:   wgpu.ShaderModule,
@@ -109,7 +235,7 @@ upscale_init :: proc(g: ^Gpu) -> (u: Upscale, ok: bool) {
 }
 
 // Lays `source` (w x h) over a window of `win` pixels for this frame.
-upscale_set :: proc(g: ^Gpu, u: ^Upscale, source: wgpu.TextureView, w, h: u32, win: [2]f32) {
+upscale_set :: proc(g: ^Gpu, u: ^Upscale, source: wgpu.TextureView, w, h: u32, win: [2]f32, overlay: Cut_Overlay = {}) {
 	if u.source != source {
 		if u.group != nil do wgpu.BindGroupRelease(u.group)
 		e := [2]wgpu.BindGroupEntry{
@@ -121,7 +247,15 @@ upscale_set :: proc(g: ^Gpu, u: ^Upscale, source: wgpu.TextureView, w, h: u32, w
 	}
 	offset, scale := cpu.cover(win, {f32(w), f32(h)})
 	bg := BACKGROUND
-	params := Upscale_Params{offset = offset, scale = scale, background = {f32(bg.r) / 255, f32(bg.g) / 255, f32(bg.b) / 255, 1}}
+	params := Upscale_Params{
+		offset = offset, scale = scale, background = {f32(bg.r) / 255, f32(bg.g) / 255, f32(bg.b) / 255, 1},
+		g0 = overlay.g0, gx = overlay.gx, gy = overlay.gy,
+		cut_centre = overlay.cut.centre, cut_half = overlay.cut.half,
+		cut_kind = u32(overlay.cut.kind), cut_look = overlay.look,
+		t0 = overlay.t0, tx = overlay.tx, ty = overlay.ty,
+		top_on = u32(overlay.top_on), seg_count = overlay.seg_count, segs = overlay.segs,
+	}
+	params.cut_u, params.cut_v = cpu.cut_axes(overlay.cut.angle)
 	wgpu.QueueWriteBuffer(g.queue, u.params, 0, &params, size_of(params))
 }
 

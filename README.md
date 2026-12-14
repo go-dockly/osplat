@@ -21,6 +21,8 @@ done
 ls */lib/libwgpu_native.a
 ```
 
+**ospz and ozstd** (for `.spz`, see *Loading*): checked out next to owgpu, as sandtable has them: `../ospz` and `../ozstd` (github.com/algo-boyz/ospz, algo-boyz/ozstd). `spz/` imports `../../ospz`; nothing else depends on them, and `odin test cpu` needs neither. Odin master is changing its gzip API this week (`deflate.inflate_gzip` on the 14th, `deflate.decompress_gzip` later that day): ospz's one gzip call, for the old gzip `.spz` versions, has to match the Odin it is built with. `-vet` also vets imported packages, and ospz and ozstd do not pass it: vet owgpu alone with `-vet -vet-packages:main,cpu,spz`.
+
 The debug build (`-define:WGPU_DEBUG=true`) is the one that reports validation errors in full; use it while developing, the release build for measuring. GLFW is the system library: `brew install glfw` if linking fails.
 
 ## Run
@@ -50,6 +52,8 @@ Without a file it shows the grid alone.
 | `--art WxH` | the game camera's art target in art pixels, default 448x256 |
 | `--ss N` | and its supersampling, 1 to 4, default 2: the splats are drawn at 896 x 512 |
 | `--view X,Y,Z,AZ,H` | the game camera's start: a sandtable level's `"view"` (target, azimuth, viewHeight), to put both programs on the same view. Default: framed as sandtable frames a cloud with no level |
+| `--cut "KIND,CX,CZ,A,B,ANGLE[,BOTTOM,TOP][,contain]"` | keep only the splats inside this rectangle or ellipse on the ground, between the two heights if given, whole splats only with `contain`: what `Enter` prints after drawing one (see *Cut*) |
+| `--export OUT.ply` | with `--cut`: write the source's records inside the cut to OUT.ply, every property byte for byte, and quit (see *Export*) |
 | `--crop "X,Z;X,Z;X,Z…"` | keep only the splats whose footprint (x, z) is inside this polygon, at any height (see *Pruning*) |
 | `--keep F` | then keep the share F (0 to 1) of the splats that show most |
 | `--raster NAME` | the tile raster variant (see *Raster variants and the sweep*), default `b256s4` |
@@ -70,7 +74,13 @@ Without a file it shows the grid alone.
 | game camera: right or middle drag, shift + left drag | pan, the ground staying under the cursor |
 | game camera: wheel, sideways swipe | zoom 10% a notch; turn 6° a notch |
 | game camera: `Left`, `Right` | turn 90° |
-| game camera: `K` | print the ground point under the cursor and the `--crop` argument of all points picked so far |
+| game camera: `B` | select mode on / off: left drag draws the cut, inside moves it, its outline resizes it |
+| game camera: `O` | the cut: rectangle / ellipse |
+| game camera: `Enter` | apply the cut drawn (live), or take it off; prints its `--cut` argument |
+| game camera: `Backspace` | clear the cut being drawn |
+| game camera: `Up`, `Down` (held repeats) | raise or lower the cut's top a quarter metre; with `Shift`, its bottom |
+| game camera: `I` | the cut keeps whole splats only (their visible extent must fit), or by centre |
+| game camera: `X` | export what is cut on screen to `<source>_cut.ply` |
 | `Esc`, `Q` | quit |
 
 ## Loading
@@ -96,6 +106,12 @@ Conversion happens once, here, so no shader sees a stored value:
 A record with NaN or infinity in a used field is dropped and counted. Each splat is 32 bytes (`cpu.Packed_Splat`, the WGSL `Splat` in `splats.odin`): position 3 × f32, colour and opacity 4 × u8, rotation 4 × f16, scale 3 × f16 and 2 bytes of padding. The upload goes in 64 MiB pieces.
 
 The camera frames the cloud as sandtable's `frame_camera` does, on the 2nd to 98th percentile of every 8th splat.
+
+**.spz** (`spz/spz.odin`). The format is told by the first bytes, not the name: `ply`, or a `.spz` of any version, which ospz decodes as sandtable's `load_cloud` does. ospz is asked for the cloud in the `.ply`'s frame (RDF, log scales, logit opacity, SH degree 0 colour), and each splat goes through the same `pack_splat` as a `.ply` record: the same conversion, clamps and drops. A `.spz` made from a `.ply` therefore loads as the same splats to SPZ's quantisation (1/4096 m, 1/16 in log scale, 8 bits of colour and opacity): `spz_test.odin` compares 2000 random splats with random turns and stretches, and a wrong quaternion order or frame fails it by a whole covariance or 28 metres. The whole file is read into memory first, as ospz needs it.
+
+```
+load: 246377 splats in the .spz (version 4, SH degree 3, 4 MB), 246377 kept; dropped 0 transparent, 0 not finite; 0.33 s
+```
 
 ## Project pass
 
@@ -185,11 +201,7 @@ To measure what fewer splats buy before deciding how to make them fewer for good
 prune: 400000 splats, 284444 inside the 4-point crop (71.1%), 142222 kept of those at --keep 0.5 (importance >= 0.00195)  |  0.14 M left (35.6%)
 ```
 
-**`--crop`** keeps the splats whose (x, z) is inside a polygon, even-odd, at every height: the cut around the property that sandtable's captures were given in an editor, without exporting a file. The coordinates are the viewer's (RUB metres, the same as a sandtable level's). To mark one, open the game camera, put the cursor on each corner of the plot in turn and press `K`: each press prints the point on the ground (the plane at the cloud's 5th percentile of height) and the whole `--crop` argument so far, ready to paste. Turn the view with the arrows to reach the far side.
-
-```
-pick 2: x -15.004 z 7.716 (on y = 0.00)  |  --crop "-3.496,-3.792;-15.004,7.716"
-```
+**`--crop`** keeps the splats whose (x, z) is inside a polygon, even-odd, at every height. The coordinates are the viewer's (RUB metres, the same as a sandtable level's). The easier way to cut is to draw one (see *Cut*).
 
 **`--keep F`** keeps exactly the share F, rounded up, of what the crop left, the splats with the highest *importance*: opacity times the product of the two largest scales (the footprint, up to π). The faint and the small go first; a large faint splat outranks a small opaque one. It is a first guess at a ranking: the image says whether it is the right one.
 
@@ -219,6 +231,53 @@ check tiles    200000 splats, 387010 pairs (1.94 a splat, capacity 800000)  |  i
 ```
 
 Reading each batch far to near instead of near to far, or walking a neighbouring sub-tile's list instead of a thread's own, makes both report `MISMATCH`. An earlier version of the list-building scan, using arrays in function memory, gave a different wrong image on each run; `--check` is what caught it. The tiles blend in floats and round once; the hardware blends into the 8-bit target splat by splat, so the two differ slightly in smooth gradients.
+
+## Cut
+
+The cut around the property, drawn in the window the way GIMP selects (`cpu/cut.odin`, the overlay in `game.odin`): a box or a cylinder, a rectangle or an ellipse on the ground between a bottom and a top height, that keeps every splat whose centre is inside it. The footprint takes the neighbours away; the heights take the haze of floaters above the roofs and under the ground.
+
+In the game camera, `B` turns select mode on (the title says `SELECT`). A left drag on the ground draws the shape from corner to corner; it lies along the view, so turning until the plot sits square on screen (arrows, or a sideways swipe) and then dragging gives a box along the plot. A drag that starts inside the shape moves it; one that starts on its outline (within 6 points) resizes it, the opposite side staying where it is: an edge moves one side, a corner two. `O` switches between rectangle and ellipse. `Up` and `Down` raise and lower the top a quarter metre a press (held, they repeat), with `Shift` the bottom; the two stay a quarter metre apart. A new cut starts half a metre under the ground (the cloud's 5th percentile of height) and a metre over its 95th percentile, or at the heights set last. Right or middle drag still pans and the wheel still zooms.
+
+It is drawn over the picture as a box: a light-blue fill and a darker blue outline at the bottom (the footprint, where the mouse edits it), the same outline at the top, and the vertical edges between them (a rectangle's four corners, an ellipse's two sides as seen). Drawn along the view, the box looks like two rectangles one above the other; turning the view shows it in the round. The title gives its size and heights.
+
+`Enter` applies it live: the project pass drops every splat outside it (`check cut` below), the cached splats are sorted again, and the frame time in the title is the cut's. The title says `CUT`, the outline stays when `B` leaves select mode, and the terminal prints the argument that cuts the same at load:
+
+```
+cut: applied live (the project pass drops what is outside)  |  to load only this: --cut "rect,-0.120,-0.028,13.803,9.809,45.00,-0.500,2.818"
+```
+
+`Enter` again (with the same shape) takes it off; after editing, `Enter` applies the new one. The live cut still projects the whole cloud each re-sort (about 3 ms on the home capture), so measure with `--cut`, which removes the splats at load with the same test and frames the camera on what is left:
+
+```
+cut: 318043 of 400000 splats inside the ellipse (79.5%)
+```
+
+(the synthetic scene, with the ellipse applied live above: the title had shown 0.32 of 0.40 M then too).
+
+**Whole splats** (`I`, `contain` in `--cut`). By default a splat is kept when its centre is inside. The faint white streaks along a cut's walls are large, stretched splats whose centre is just inside and whose body reaches far out. With `I` a splat is kept only if its visible extent fits inside too: along each of the cut's axes and up, sqrt(2 ln(255 alpha)) sigma, at most 3 sigma, the extent the tile raster draws (`cpu.cut_reach`). A faint splat counts by the small core it shows, an invisible one by its centre. On the synthetic scene it takes 6,126 of 139,515 splats inside the check's cylinder. For the ellipse the test uses the corner of the splat's box nearest the outline, a little stricter than the ellipse itself.
+
+The shape: centre (x, z), half sizes along its axes, the azimuth of the view it was drawn in (whose right on the ground is its first axis), the bottom and top heights, and `contain`; a `--cut` of six fields, as patch 0016 printed, has no heights and keeps every height. `cut_measure` is the one formula for the load, the project pass and the overlay: 1 on the outline, the larger of |u|/a and |v|/b for the rectangle, the elliptic radius for the ellipse.
+
+**--check** adds `check cut` and `check whole`: the project pass for the game camera with an elliptic cylinder round the cloud's middle, 0.16 extents tall, by centre and with whole splats, against the CPU reference, counts and values. Testing the bottom against the top in the shader makes `cut` report `visible gpu 0 cpu 139515 … MISMATCH` on the synthetic scene; leaving the splat's extent out of the footprint test makes `whole` report `gpu 136286 cpu 133389 (+2897) … MISMATCH`.
+
+## Export
+
+`X` in the game camera writes the cut next to the source: from a `.ply`, `<source>_cut.ply` and `<source>_cut.spz`; from a `.spz`, `<source>_cut.spz`. `--export OUT.ply` or `OUT.spz` with `--cut` does the same without a window and without loading anything into the viewer (a `.spz` from a `.ply` source leaves the `.ply` beside it).
+
+**From a .ply** (`cpu/export.odin`). The viewer holds a 32-byte copy of each splat without its spherical harmonics, so the export reads the source again and copies the records it keeps byte for byte: every property survives (Brush's 59, the SH included). A record is kept when the loader keeps it and every cut on screen keeps that splat: the one applied live and, if the file was loaded with `--cut`, that one too; the same test, in the same frame, as the viewer's. Two passes over the source: one counts (the header comes first), one copies. The header is the source's with the new count and a comment naming the cut; a source with another element after the vertices is refused rather than cut short. `--crop` and `--keep` are not exported.
+
+Then ospz converts that `.ply` to `.spz` the way its cli does (load in RUB, save from RUB), with the SH it stores.
+
+```
+export: 246377 of 400000 records (61.6%), 0.06 GB in 0.2 s -> /tmp/synth_cut.ply
+export: converting to .spz with ospz...
+export: 246377 points in 0.9 s -> /tmp/synth_cut.spz
+```
+
+The synthetic cut became 3.7 MB of `.spz` from 61 MB of `.ply`; loaded back, its positions are owgpu's to 0.12 mm (SPZ's 1/8192 m), and it renders the same (no pixel more than 3% apart in the game camera).
+
+**From a .spz** (`spz.export_cut_spz`): ospz decodes it, the points the loader and every cut keep are kept with all their attributes, SH included, and ospz writes them in the source's frame. The test cuts a `.spz` and checks the result loads as exactly the points of the whole file the cut keeps.
+
 
 ## Raster variants and the sweep
 
@@ -332,9 +391,11 @@ Frame time is the wall clock between presents, and p50 / p95 / p99 use the same 
 | `scan.odin` | GPU exclusive prefix sum in levels | via the sort and tile checks |
 | `tiles.odin` | the tile rasteriser and its check | `--check` |
 | `draw.odin` | the hardware Gaussian draw, soft and crisp, and the depth target | on the Mac |
+| `spz/` | `.spz` loading and export through ospz (the one package with a dependency) | `odin test spz` |
 | `tools/synth/` | the synthetic scene generator | |
 | `main.odin` | flags, window, input, frame loop, readout | on the Mac |
 
 ```
-odin test cpu   # 38: pruning: a concave footprint at any height, exactly the share kept and in order (ties included), importance by opacity and the two largest axes, the footprint argument parsed and refused; a ground point shown in the window and picked back with K; the game camera: sandtable's framing, the window showing view height and centred at any turn, the target covering the window, the pan holding the ground under the cursor, the controls and their clamps, the re-sort at 2.30° of azimuth (not 2.25), 2% zoom and half the margin of pan, the margin cull and the reproject's keeping of splats off the target; the box of kept pixels holds every pixel the soft draw keeps (3000 random splats) and is tighter than the quad for most; tile rectangles cover every quad pixel (on borders, off the target), the reference rasteriser (one splat, order, far-to-near equal to front-to-back); radix sort equal to a stable comparison sort (random keys, many duplicates, 16 and 24 bits), depth keys back to front; projection of a round splat (3σ, conic) and an elongated one turned, orthographic size, the four culls, radius clamps, depth keys; header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
+odin test spz   # 2: a .spz loads as the .ply it was made from (2000 random splats, turned and stretched); a .spz cut loads as exactly the points of the whole the cut keeps, and ply_to_spz converts as ospz's cli
+odin test cpu   # 45: the export (only the kept records, byte for byte with a property the viewer never reads, the header's count and comment, what the loader drops left out, the file loading back), whole splats (a faint streak across the edge gone, a small splat beside it kept, an invisible one by its centre, the extent along y, the flag); the cut as a volume (the top and bottom kept, above and under gone, the heights staying apart, the argument with heights round trip), a world point to the window and back; the cut: axes along the view, rectangle against ellipse at a corner, any height kept, drawing from corner to corner, moving from inside, resizing an edge with the opposite one fixed and a corner both, a click not making an empty cut, the --cut argument round trip; pruning: a concave footprint at any height, exactly the share kept and in order (ties included), importance by opacity and the two largest axes, the footprint argument parsed and refused; a ground point shown in the window and picked back from there; the game camera: sandtable's framing, the window showing view height and centred at any turn, the target covering the window, the pan holding the ground under the cursor, the controls and their clamps, the re-sort at 2.30° of azimuth (not 2.25), 2% zoom and half the margin of pan, the margin cull and the reproject's keeping of splats off the target; the box of kept pixels holds every pixel the soft draw keeps (3000 random splats) and is tighter than the quad for most; tile rectangles cover every quad pixel (on borders, off the target), the reference rasteriser (one splat, order, far-to-near equal to front-to-back); radix sort equal to a stable comparison sort (random keys, many duplicates, 16 and 24 bits), depth keys back to front; projection of a round splat (3σ, conic) and an elongated one turned, orthographic size, the four culls, radius clamps, depth keys; header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
 ```

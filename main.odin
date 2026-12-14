@@ -19,6 +19,7 @@ import "vendor:glfw"
 import "vendor:wgpu"
 
 import "cpu"
+import "spz"
 
 // sandtable's clear colour (app/main.odin BACKGROUND), so screenshots match.
 BACKGROUND :: [4]u8{16, 14, 20, 255}
@@ -58,6 +59,8 @@ Options :: struct {
 	ss:            i32,    // and its supersampling
 	view:          Maybe(Stored_View), // a sandtable level's "view"
 	turn:          f32,    // game camera: degrees a second it turns by itself
+	cut:           cpu.Cut,  // --cut: a rectangle or ellipse on the ground to keep (B draws one)
+	export:        string,   // --export: write the cut's records of the source to this .ply and quit
 	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
 	keep:          f32,      // share of the most important splats kept, 0 < keep <= 1
 	raster:        Raster_Variant, // the tile raster's batch and sub-tiles
@@ -96,7 +99,9 @@ usage :: proc() {
   --ss N         and its supersampling, default 2: the splats are drawn at 896x512
   --view X,Y,Z,AZ,H  the game camera's start: a sandtable level's "view" (target, azimuth, viewHeight)
   --turn DEG     the game camera turns DEG degrees a second by itself (sandtable's bench turns 6)
-  --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon (K in the game camera picks points)
+  --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
+  --export OUT     with --cut: write the cut to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
+  --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
   --bin MODE     count (default: binning works out each splat's tiles) or folded (the project pass stored them)
@@ -192,6 +197,13 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.sweep = strconv.parse_f64(v) or_return
 			if o.sweep <= SWEEP_SETTLE do return o, false
+		case "--cut":
+			v := next(args, &i) or_return
+			o.cut = cpu.parse_cut(v) or_return
+		case "--export":
+			o.export = next(args, &i) or_return
+			lower := strings.to_lower(o.export, context.temp_allocator)
+			if !strings.has_suffix(lower, ".ply") && !strings.has_suffix(lower, ".spz") do return o, false
 		case "--crop":
 			v := next(args, &i) or_return
 			o.crop = cpu.parse_footprint(v) or_return
@@ -218,7 +230,14 @@ Input :: struct {
 	scroll_y: f32,
 	switch_camera: bool, // V
 	turn_steps: int,     // Left / Right: the game camera turns 90° a step
-	pick:       bool,    // K: the ground point under the cursor, for --crop
+	select:     bool,    // B: the game camera's cut, drawn with the mouse
+	shape:      bool,    // O: rectangle / ellipse
+	apply:      bool,    // Enter: drop what is outside the cut, or stop
+	clear:      bool,    // Backspace: no cut
+	contain:    bool,    // I: whole splats only
+	export:     bool,    // X: write the cut to <source>_cut.ply
+	top_steps:    int,   // Up / Down: the cut's top, a quarter metre a step
+	bottom_steps: int,   // with Shift: its bottom
 	resized:  bool,
 	reset:    bool,
 	grid:     bool, // G toggles it
@@ -236,32 +255,69 @@ main :: proc() {
 
 	// Load first: a bad file should fail before a window opens, and the
 	// window should not sit frozen for the seconds a big file takes.
+	// --export reads the source itself: no load, no window
+	if opts.export != "" {
+		if opts.cut.kind == .None {
+			fmt.eprintln("export: give the cut with --cut")
+			os.exit(1)
+		}
+		if !export_cut(opts.path, opts.export, opts.cut) do os.exit(1)
+		os.exit(0)
+	}
+
 	cloud: []cpu.Packed_Splat
 	cloud_alloc: []cpu.Packed_Splat // what to free, when pruning took a part of it
 	info: cpu.Load_Info
-	ground_y: f32 // where K picks: the 5th percentile of height
+	ground_y: f32 // the ground plane the cut is drawn on: the 5th percentile of height
+	default_heights := [2]f32{-1, 10}
+	source_is_ply := true
 	if opts.path != "" {
-		err: cpu.Ply_Error
-		detail: string
-		cloud, info, err, detail = cpu.load_ply(opts.path)
-		if err != .None {
-			fmt.eprintfln("%s: %v %s", opts.path, err, detail)
-			os.exit(1)
+		source_is_ply = file_is_ply(opts.path)
+		if source_is_ply {
+			err: cpu.Ply_Error
+			detail: string
+			cloud, info, err, detail = cpu.load_ply(opts.path)
+			if err != .None {
+				fmt.eprintfln("%s: %v %s", opts.path, err, detail)
+				os.exit(1)
+			}
+			h := info.header
+			fmt.printfln(
+				"load: %d splats in the file, %d properties (%d bytes each), %d kept; dropped %d transparent, %d not finite; %.2f s (%.0f MB/s)",
+				h.count, h.properties, h.stride, info.kept, info.dropped[.Transparent], info.dropped[.Not_Finite],
+				info.seconds, f64(info.file_bytes) / 1e6 / max(info.seconds, 1e-9),
+			)
+		} else {
+			// .spz through ospz, as sandtable loads it (spz/spz.odin)
+			sinfo: spz.Spz_Info
+			err: string
+			cloud, sinfo, err = spz.load_spz(opts.path)
+			if err != "" {
+				fmt.eprintfln("%s: %s", opts.path, err)
+				os.exit(1)
+			}
+			info = sinfo.load
+			fmt.printfln(
+				"load: %d splats in the .spz (version %d, SH degree %d, %.0f MB), %d kept; dropped %d transparent, %d not finite; %.2f s",
+				sinfo.points, sinfo.version, sinfo.sh_degree, f64(info.file_bytes) / 1e6, info.kept, info.dropped[.Transparent], info.dropped[.Not_Finite], info.seconds,
+			)
 		}
-		h := info.header
-		fmt.printfln(
-			"load: %d splats in the file, %d properties (%d bytes each), %d kept; dropped %d transparent, %d not finite; %.2f s (%.0f MB/s)",
-			h.count, h.properties, h.stride, info.kept, info.dropped[.Transparent], info.dropped[.Not_Finite],
-			info.seconds, f64(info.file_bytes) / 1e6 / max(info.seconds, 1e-9),
-		)
 		fmt.printfln("bounds: centre %.2f, extent %.2f m (2nd-98th percentile, RUB)", info.center, info.extent)
 
 		// Pruning, in place: the crop, then the share kept. The framing
 		// follows what is left.
-		if opts.crop != nil || opts.keep < 1 {
+		if opts.cut.kind != .None || opts.crop != nil || opts.keep < 1 {
 			before := len(cloud)
 			full := cloud // the allocation, to free
 			kept := cloud
+			if opts.cut.kind != .None {
+				kept = cpu.cut_splats(kept, opts.cut)
+				fmt.printfln(
+					"cut: %d of %d splats inside the %s%s (%.1f%%)", len(kept), before, "ellipse" if opts.cut.kind == .Ellipse else "rectangle",
+					fmt.tprintf("%s%s", fmt.tprintf(", y %.2f to %.2f", opts.cut.bottom, opts.cut.top) if opts.cut.heights else "", ", whole splats" if opts.cut.contain else ""),
+					100 * f64(len(kept)) / f64(max(before, 1)),
+				)
+			}
 			if opts.crop != nil do kept = cpu.crop(kept, opts.crop)
 			cropped := len(kept)
 			threshold: f32
@@ -270,6 +326,7 @@ main :: proc() {
 			cloud_alloc = full
 			info.center, info.extent = cpu.robust_bounds(cloud, 0.02, 0.98)
 			fmt.printf("prune: %d splats", before)
+			if opts.cut.kind != .None do fmt.printf(" before the cut")
 			if opts.crop != nil do fmt.printf(", %d inside the %d-point crop (%.1f%%)", cropped, len(opts.crop), 100 * f64(cropped) / f64(max(before, 1)))
 			if opts.keep < 1 do fmt.printf(", %d kept of those at --keep %.3g (importance >= %.3g)", len(cloud), opts.keep, threshold)
 			fmt.printfln("  |  %.2f M left (%.1f%%)", f64(len(cloud)) / 1e6, 100 * f64(len(cloud)) / f64(max(before, 1)))
@@ -280,6 +337,9 @@ main :: proc() {
 			}
 		}
 		ground_y = cpu.height_quantile(cloud, 0.05)
+		// a new cut's heights: from half a metre under the ground to a metre
+		// over the 95th percentile, then the arrows
+		default_heights = {ground_y - 0.5, cpu.height_quantile(cloud, 0.95) + 1}
 	}
 
 	if !glfw.Init() {
@@ -302,6 +362,13 @@ main :: proc() {
 		input.scroll_y += f32(dy)
 	})
 	glfw.SetKeyCallback(window, proc "c" (w: glfw.WindowHandle, key, scancode, action, mods: i32) {
+		// the cut's heights follow a held arrow
+		if (key == glfw.KEY_UP || key == glfw.KEY_DOWN) && (action == glfw.PRESS || action == glfw.REPEAT) {
+			step := 1 if key == glfw.KEY_UP else -1
+			if mods & glfw.MOD_SHIFT != 0 do input.bottom_steps += step
+			else do input.top_steps += step
+			return
+		}
 		if action != glfw.PRESS do return
 		switch key {
 		case glfw.KEY_ESCAPE, glfw.KEY_Q:
@@ -316,8 +383,18 @@ main :: proc() {
 			input.crisp = !input.crisp
 		case glfw.KEY_V:
 			input.switch_camera = true
-		case glfw.KEY_K:
-			input.pick = true
+		case glfw.KEY_B:
+			input.select = true
+		case glfw.KEY_O:
+			input.shape = true
+		case glfw.KEY_ENTER, glfw.KEY_KP_ENTER:
+			input.apply = true
+		case glfw.KEY_BACKSPACE, glfw.KEY_DELETE:
+			input.clear = true
+		case glfw.KEY_I:
+			input.contain = true
+		case glfw.KEY_X:
+			input.export = true
 		case glfw.KEY_LEFT:
 			input.turn_steps -= 1
 		case glfw.KEY_RIGHT:
@@ -418,6 +495,17 @@ main :: proc() {
 		if !project_check(&g, &project, cloud, {at}, {"game"}) {
 			fmt.eprintln("check: the project pass with the game camera's margin does not match the CPU reference")
 		}
+		// the cut, live in the project pass: an ellipse round the middle
+		cut_cam := at
+		cut_cam.cut = {
+			kind = .Ellipse, centre = {info.center.x, info.center.z}, half = {info.extent * 0.2, info.extent * 0.12}, angle = 30,
+			heights = true, bottom = info.center.y - 0.08 * info.extent, top = info.center.y + 0.08 * info.extent,
+		}
+		whole_cam := cut_cam
+		whole_cam.cut.contain = true
+		if !project_check(&g, &project, cloud, {cut_cam, whole_cam}, {"cut", "whole"}) {
+			fmt.eprintln("check: the project pass with a cut does not match the CPU reference")
+		}
 		moved := gc
 		cpu.game_turn(&moved, 2)
 		cpu.game_pan(&moved, 30, -15, win.y)
@@ -452,8 +540,18 @@ main :: proc() {
 	camera := opts.camera
 	sorted_view: cpu.Game_Sorted // the view the cached splats were sorted for
 	game_frames, game_resorts := 0, 0 // after the warm-up
-	picks: [dynamic][2]f32 // K: footprint points for --crop
-	defer delete(picks)
+	// The cut (cpu/cut.odin): `sel` is being drawn (B), `applied` is dropped
+	// live by the project pass (Enter). A --cut was applied at load and is
+	// shown as an outline.
+	selecting := false
+	sel := opts.cut
+	shape := cpu.Cut_Kind.Rect if opts.cut.kind != .Ellipse else .Ellipse
+	applied: cpu.Cut
+	// the bottom and top a new cut gets: the last ones set
+	heights := default_heights
+	if opts.cut.heights do heights = {opts.cut.bottom, opts.cut.top}
+	drag: cpu.Cut_Drag
+	dragging, was_left := false, false
 	// --sweep: every raster variant with the binning asked for, then the
 	// variant asked for with the other binning
 	sweep_phases := make([dynamic]Sweep_Phase)
@@ -530,27 +628,102 @@ main :: proc() {
 			// height the pan scales by
 			shift := glfw.GetKey(window, glfw.KEY_LEFT_SHIFT) == glfw.PRESS || glfw.GetKey(window, glfw.KEY_RIGHT_SHIFT) == glfw.PRESS
 			pan := (shift && left) || glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_RIGHT) == glfw.PRESS || glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_MIDDLE) == glfw.PRESS
-			_, win_h := glfw.GetWindowSize(window)
+			win_w, win_h := glfw.GetWindowSize(window)
+			win_pts := [2]f32{f32(win_w), f32(win_h)}
+			ground :: proc(game: cpu.Game, cursor, win, art_px: [2]f32, ground_y: f32) -> [2]f32 {
+				p := cpu.game_ground_at(game, cursor, win, art_px, ground_y)
+				return {p.x, p.z}
+			}
+			cursor := [2]f32{f32(cx), f32(cy)}
 			if pan {
 				cpu.game_pan(&game, dx, dy, f32(win_h))
+			} else if selecting && left {
+				// B: a press starts drawing, moving or resizing the cut (6
+				// points from the outline count as on it), a drag carries it.
+				// All on the bottom's plane, where its outline is drawn.
+				plane := heights.x
+				if sel.kind != .None do plane = cut_plane(sel, ground_y)
+				p := ground(game, cursor, win_pts, art_px, plane)
+				if !was_left {
+					tol := 6 * game.view_height / f32(win_h)
+					drag = cpu.cut_drag_begin(&sel, p, tol, shape, game.azimuth)
+					if drag.edit == .New {
+						// a new cut is a box between the heights set last;
+						// begin again on its own plane
+						sel.heights, sel.bottom, sel.top = true, heights.x, heights.y
+						if plane != heights.x {
+							sel = {}
+							drag = cpu.cut_drag_begin(&sel, ground(game, cursor, win_pts, art_px, heights.x), tol, shape, game.azimuth)
+							sel.heights, sel.bottom, sel.top = true, heights.x, heights.y
+						}
+						drag.before = sel
+					}
+					dragging = true
+				} else if dragging {
+					cpu.cut_drag_update(&sel, drag, p)
+				}
 			} else if left {
 				cpu.game_drag_turn(&game, dx)
 			}
+			if !left do dragging = false
 			cpu.game_wheel(&game, input.scroll_x, input.scroll_y)
 			if input.turn_steps != 0 do cpu.game_turn(&game, 90 * f32(input.turn_steps))
-			if input.pick {
-				// cursor and window both in points, so this holds with --hidpi
-				win_w, _ := glfw.GetWindowSize(window)
-				p := cpu.game_ground_at(game, {f32(cx), f32(cy)}, {f32(win_w), f32(win_h)}, art_px, ground_y)
-				append(&picks, [2]f32{p.x, p.z})
-				b := strings.builder_make(context.temp_allocator)
-				for q, k in picks do fmt.sbprintf(&b, "%s%.3f,%.3f", ";" if k > 0 else "", q.x, q.y)
-				fmt.printfln("pick %d: x %.3f z %.3f (on y = %.2f)  |  --crop \"%s\"", len(picks), p.x, p.z, ground_y, strings.to_string(b))
+			if input.select {
+				selecting = !selecting
+				fmt.println("select: on. Left drag draws a cut on the ground (along the view), inside moves it, its outline resizes it; Up/Down its top, Shift+Up/Down its bottom; I whole splats only; O rectangle/ellipse, Enter applies, X exports the applied cut, Backspace clears, B leaves" if selecting else "select: off")
+			}
+			if input.shape {
+				shape = .Ellipse if shape == .Rect else .Rect
+				if sel.kind != .None do sel.kind = shape
+			}
+			if input.clear do sel = {}
+			if input.contain && sel.kind != .None {
+				sel.contain = !sel.contain
+				fmt.printfln("cut: %s (Enter applies)", "whole splats only: a splat's visible extent must fit inside" if sel.contain else "by the splat's centre")
+			}
+			if input.export {
+				// X: what is on screen: the cut applied live, and --cut if
+				// the file was cut at load
+				if applied.kind == .None && opts.cut.kind == .None {
+					fmt.println("export: no cut applied (B, draw, Enter)")
+				} else if opts.crop != nil || opts.keep < 1 {
+					fmt.println("export: --crop and --keep are not exported; run with --cut alone")
+				} else {
+					// <source>_cut.ply and .spz from a .ply, _cut.spz from a .spz
+					base := cpu.export_path(opts.path)
+					spz_out := fmt.tprintf("%s.spz", strings.trim_suffix(base, ".ply"))
+					if !source_is_ply {
+						trimmed := strings.trim_suffix(strings.trim_suffix(opts.path, ".spz"), ".SPZ")
+						spz_out = fmt.tprintf("%s_cut.spz", trimmed)
+					}
+					export_cut(opts.path, spz_out, opts.cut, applied)
+				}
+			}
+			if selecting && sel.kind != .None && (input.top_steps != 0 || input.bottom_steps != 0) {
+				if !sel.heights do sel.heights, sel.bottom, sel.top = true, heights.x, heights.y
+				cpu.cut_move_height(&sel, true, 0.25 * f32(input.top_steps))
+				cpu.cut_move_height(&sel, false, 0.25 * f32(input.bottom_steps))
+				heights = {sel.bottom, sel.top}
+			}
+			if input.apply {
+				// Enter: apply the cut drawn, or, if it is the one applied, stop
+				if sel.kind != .None && sel != applied {
+					applied = sel
+					fmt.printfln("cut: applied live (the project pass drops what is outside)  |  to load only this: --cut \"%s\"", cpu.format_cut(applied))
+				} else if applied.kind != .None {
+					applied = {}
+					fmt.println("cut: off")
+				}
+				sorted_view = {} // the sorted splats were chosen with the other cut
 			}
 			if opts.turn != 0 do cpu.game_turn(&game, opts.turn * dt)
 		}
-		if input.pick && camera != .Game do fmt.println("pick: K picks in the game camera (V)")
-		input.scroll_x, input.scroll_y, input.turn_steps, input.pick = 0, 0, 0, false
+		if (input.select || input.apply) && camera != .Game do fmt.println("cut: B and Enter work in the game camera (V)")
+		was_left = left
+		input.scroll_x, input.scroll_y, input.turn_steps = 0, 0, 0
+		input.select, input.shape, input.apply, input.clear = false, false, false, false
+		input.contain, input.export = false, false
+		input.top_steps, input.bottom_steps = 0, 0
 		if input.cycle || input.switch_camera {
 			if input.cycle do mode = Draw_Mode((int(mode) + 1) % len(Draw_Mode))
 			if input.switch_camera do camera = .Game if camera == .Orbit else .Orbit
@@ -581,6 +754,17 @@ main :: proc() {
 			}
 			cam_part := "orbit"
 			if camera == .Game do cam_part = fmt.tprintf("game az %.0f h %.3g, %dx%d px", game.azimuth, game.view_height, i32(art_px.x), i32(art_px.y))
+			if camera == .Game && selecting {
+				if sel.kind == .None {
+					cam_part = fmt.tprintf("%s  |  SELECT %v: drag on the ground", cam_part, shape)
+				} else {
+					cam_part = fmt.tprintf(
+						"%s  |  SELECT %v %.1f x %.1f m, y %.2f to %.2f%s: Up/Down top, Shift bottom, I whole splats, Enter applies, X exports, B done",
+						cam_part, sel.kind, 2 * sel.half.x, 2 * sel.half.y, sel.bottom, sel.top, ", whole splats" if sel.contain else "",
+					)
+				}
+			}
+			if camera == .Game && applied.kind != .None do cam_part = fmt.tprintf("%s  |  CUT", cam_part)
 			title := fmt.ctprintf(
 				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %s  %v%s  |  gpu ms: %s  |  %.1f M pairs  |  %.2f of %.2f M %s  |  %dx%d %v  %v  |  %d errors",
 				s.mean_fps, s.mean_ms, s.p95_ms, cam_part, mode, " crisp" if input.crisp && mode == .Gaussians else "", strings.join(gpu_parts[:], "  ", context.temp_allocator),
@@ -607,6 +791,7 @@ main :: proc() {
 			depth_ensure(&g, &depth, g.config.width, g.config.height)
 		case .Game:
 			pcam = cpu.game_camera(game, art_px, {w, h}, extent)
+			pcam.cut = applied
 			half := cpu.game_half_size(game, art_px, {w, h})
 			resort = cpu.game_needs_sort(sorted_view, game, half)
 			if resort do sorted_view = cpu.game_sorted_now(game, half)
@@ -630,7 +815,19 @@ main :: proc() {
 		timer.tag = sweep_phase if sweep_settled else -1
 		// the tiles' image is copied into the art target like the hardware's
 		// draws, so the art target is always what goes over the window
-		if camera == .Game do upscale_set(&g, &upscale, art.color_view, art.w, art.h, {w, h})
+		if camera == .Game {
+			// the cut over the picture: filled while drawing, else its outline
+			shown, look := sel, u32(0)
+			if selecting {
+				look = 2
+			} else if applied.kind != .None {
+				shown, look = applied, 1
+			} else if opts.cut.kind != .None {
+				shown, look = opts.cut, 1
+			}
+			overlay := cut_overlay(shown, look, game, {w, h}, art_px, ground_y)
+			upscale_set(&g, &upscale, art.color_view, art.w, art.h, {w, h}, overlay)
+		}
 		timer_begin_frame(&timer)
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
 		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, resort = resort}
@@ -836,4 +1033,61 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 	timer_after_submit(timer)
 	wgpu.SurfacePresent(g.surface)
 	return .Presented
+}
+
+// Writes the cut of the source to `dst`: a .ply copies the source's records
+// (cpu.export_cut_ply) and, for a .spz, ospz converts that .ply as its cli
+// does; a .spz source is cut as a .spz (spz.export_cut_spz).
+export_cut :: proc(src, dst: string, cuts: ..cpu.Cut) -> bool {
+	lower := strings.to_lower(dst, context.temp_allocator)
+	want_spz := strings.has_suffix(lower, ".spz")
+	abs :: proc(p: string) -> string {return os.get_absolute_path(p, context.temp_allocator) or_else p}
+	if !file_is_ply(src) {
+		if !want_spz {
+			fmt.eprintln("export: a .spz source exports as .spz")
+			return false
+		}
+		fmt.printfln("export: reading %s again for every attribute...", src)
+		t0 := time.tick_now()
+		kept, total, err := spz.export_cut_spz(src, dst, ..cuts)
+		if err != "" {
+			fmt.eprintfln("export: %s", err)
+			return false
+		}
+		fmt.printfln("export: %d of %d splats (%.1f%%) in %.1f s -> %s", kept, total, 100 * f64(kept) / f64(max(total, 1)), time.duration_seconds(time.tick_since(t0)), abs(dst))
+		return true
+	}
+	ply := dst
+	if want_spz do ply = fmt.tprintf("%s.ply", strings.trim_suffix(strings.trim_suffix(dst, ".spz"), ".SPZ"))
+	fmt.printfln("export: reading %s again for the full records...", src)
+	info, err := cpu.export_cut_ply(src, ply, ..cuts)
+	if err != "" {
+		fmt.eprintfln("export: %s", err)
+		return false
+	}
+	fmt.printfln(
+		"export: %d of %d records (%.1f%%), %.2f GB in %.1f s -> %s",
+		info.kept, info.total, 100 * f64(info.kept) / f64(max(info.total, 1)), f64(info.bytes) / 1e9, info.seconds, abs(ply),
+	)
+	if want_spz {
+		fmt.println("export: converting to .spz with ospz...")
+		t0 := time.tick_now()
+		n, serr := spz.ply_to_spz(ply, dst)
+		if serr != "" {
+			fmt.eprintfln("export: %s", serr)
+			return false
+		}
+		fmt.printfln("export: %d points in %.1f s -> %s", n, time.duration_seconds(time.tick_since(t0)), abs(dst))
+	}
+	return true
+}
+
+// The format by the first bytes, not the name: "ply" or anything else (.spz).
+file_is_ply :: proc(path: string) -> bool {
+	f, err := os.open(path)
+	if err != nil do return true // and the .ply loader says what is wrong
+	defer os.close(f)
+	head: [3]u8
+	n, _ := os.read(f, head[:])
+	return spz.is_ply(head[:n]) || n < 3
 }

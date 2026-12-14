@@ -198,3 +198,15 @@ game_ground_at :: proc(c: Game, cursor, win, target_px: [2]f32, ground_y: f32) -
 	p := c.target + right * (ndc.x * half.x) + up * (ndc.y * half.y)
 	return p + fwd * ((ground_y - p.y) / fwd.y) // fwd.y < 0: the camera looks down
 }
+
+// Where a world point shows in the window (pixels or points, as `win`):
+// game_ground_at the other way round, for drawing the cut's edges.
+game_to_window :: proc(c: Game, p: Vec3, win, target_px: [2]f32) -> [2]f32 {
+	half := game_half_size(c, target_px, win)
+	_, right, up := game_axes(c)
+	d := p - c.target
+	ndc := [2]f32{linalg.dot(d, right) / half.x, linalg.dot(d, up) / half.y}
+	tpx := [2]f32{(ndc.x + 1) * 0.5 * target_px.x, (1 - ndc.y) * 0.5 * target_px.y}
+	offset, scale := cover(win, target_px)
+	return offset + tpx * scale
+}

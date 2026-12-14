@@ -213,7 +213,7 @@ load_ply :: proc(path: string, allocator := context.allocator) -> (splats: []Pac
 	return splats, info, .None, ""
 }
 
-@(private = "file")
+@(private)
 read_full :: proc(f: ^os.File, p: []u8, offset: i64) -> bool {
 	done := 0
 	for done < len(p) {

@@ -41,6 +41,16 @@ struct Params {
 	ortho: u32,
 	write_src: u32,
 	margin: f32,
+	// the cut (cpu/cut.odin): kind 0 none, 1 rectangle, 2 ellipse; its
+	// axes on the ground as (x, z), from the CPU so both use the same ones
+	cut_centre: vec2<f32>,
+	cut_half: vec2<f32>,
+	cut_u: vec2<f32>,
+	cut_v: vec2<f32>,
+	cut_kind: u32,
+	cut_heights: u32, // 1: y must lie in cut_y (bottom, top)
+	cut_y: vec2<f32>,
+	cut_contain: u32, // 1: the splat's visible extent must fit, not just its centre
 }
 
 struct Projected {
@@ -97,9 +107,21 @@ struct Result {
 
 // One splat through sandtable's vertex shader. cull_screen: drop it when its
 // quad misses the target grown by the margin; the reproject kernel keeps it.
+// cpu.cut_measure: 1 on the outline, less inside.
+fn cut_measure(p: vec2<f32>) -> f32 {
+	let d = p - P.cut_centre;
+	let q = vec2<f32>(dot(d, P.cut_u), dot(d, P.cut_v)) / max(P.cut_half, vec2<f32>(1e-6));
+	if (P.cut_kind == 1u) { return max(abs(q.x), abs(q.y)); }
+	return sqrt(dot(q, q));
+}
+
 fn project_one(s: Splat, cull_screen: bool) -> Result {
 	var r: Result;
 	r.visible = false;
+	if (P.cut_kind != 0u) {
+		if (cut_measure(vec2<f32>(s.pos[0], s.pos[2])) > 1.0) { return r; }
+		if (P.cut_heights != 0u && (s.pos[1] < P.cut_y.x || s.pos[1] > P.cut_y.y)) { return r; }
+	}
 	let tv = P.view * vec4<f32>(s.pos[0], s.pos[1], s.pos[2], 1.0);
 	let clip = P.proj * tv;
 	if (tv.z >= -1e-4 || clip.w <= 0.0) { return r; }
@@ -115,6 +137,23 @@ fn project_one(s: Splat, cull_screen: bool) -> Result {
 	let S = mat3x3<f32>(vec3<f32>(scale.x, 0.0, 0.0), vec3<f32>(0.0, scale.y, 0.0), vec3<f32>(0.0, 0.0, scale.z));
 	let M = R * S;
 	let Sigma = M * transpose(M);
+
+	// cpu.inside_cut_splat with contain: the visible extent along the cut's
+	// axes and y (sqrt(2 ln(255 alpha)) sigma, at most 3) must fit too
+	if (P.cut_kind != 0u && P.cut_contain != 0u) {
+		let alpha = f32(s.rgba >> 24u) / 255.0;
+		var k = 0.0;
+		if (alpha * 255.0 > 1.0) { k = min(3.0, sqrt(2.0 * log(255.0 * alpha))); }
+		let u3 = vec3<f32>(P.cut_u.x, 0.0, P.cut_u.y);
+		let v3 = vec3<f32>(P.cut_v.x, 0.0, P.cut_v.y);
+		let e = k * vec3<f32>(sqrt(max(dot(u3, Sigma * u3), 0.0)), sqrt(max(dot(v3, Sigma * v3), 0.0)), sqrt(max(Sigma[1][1], 0.0)));
+		if (P.cut_heights != 0u && (s.pos[1] - e.z < P.cut_y.x || s.pos[1] + e.z > P.cut_y.y)) { return r; }
+		let d = vec2<f32>(s.pos[0], s.pos[2]) - P.cut_centre;
+		let q = (abs(vec2<f32>(dot(d, P.cut_u), dot(d, P.cut_v))) + e.xy) / max(P.cut_half, vec2<f32>(1e-6));
+		var m = max(q.x, q.y);
+		if (P.cut_kind == 2u) { m = length(q); }
+		if (m > 1.0) { return r; }
+	}
 	let W = mat3x3<f32>(P.view[0].xyz, P.view[1].xyz, P.view[2].xyz);
 	let Sv = W * Sigma * transpose(W);
 
@@ -245,8 +284,17 @@ Project_Params :: struct {
 	ortho:         u32,
 	write_src:     u32,
 	margin:        f32,
+	cut_centre:    [2]f32,
+	cut_half:      [2]f32,
+	cut_u:         [2]f32,
+	cut_v:         [2]f32,
+	cut_kind:      u32,
+	cut_heights:   u32,
+	cut_y:         [2]f32,
+	cut_contain:   u32,
+	_pad:          [3]u32,
 }
-#assert(size_of(Project_Params) == 160)
+#assert(size_of(Project_Params) == 224)
 
 PROJECT_WG :: 256
 
@@ -351,7 +399,14 @@ project_set_camera :: proc(g: ^Gpu, p: ^Project, cam: cpu.Project_Camera, write_
 		ortho     = u32(cam.ortho),
 		write_src = u32(write_src),
 		margin    = cam.margin,
+		cut_kind  = u32(cam.cut.kind),
+		cut_centre = cam.cut.centre,
+		cut_half  = cam.cut.half,
+		cut_heights = u32(cam.cut.heights),
+		cut_y     = {cam.cut.bottom, cam.cut.top},
+		cut_contain = u32(cam.cut.contain),
 	}
+	params.cut_u, params.cut_v = cpu.cut_axes(cam.cut.angle)
 	wgpu.QueueWriteBuffer(g.queue, p.params, 0, &params, size_of(params))
 	if !reset do return
 	// A quad as a 4-vertex strip, no instances yet: the pass counts them.

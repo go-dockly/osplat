@@ -10,7 +10,7 @@ import "core:testing"
 
 // A synthetic .ply: `props` in file order ("float x", "uchar red", ...), one
 // value per property per record, written as the property's type.
-@(private = "file")
+@(private)
 make_ply :: proc(props: []string, records: [][]f64, extra_header := "", allocator := context.temp_allocator) -> []u8 {
 	b := strings.builder_make(allocator)
 	fmt.sbprintf(&b, "ply\nformat binary_little_endian 1.0\ncomment synthetic\n%selement vertex %d\n", extra_header, len(records))

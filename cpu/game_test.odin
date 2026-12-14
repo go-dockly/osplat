@@ -172,3 +172,18 @@ pick_the_ground :: proc(t: ^testing.T) {
 	back := game_ground_at(c, px * 0.5, half_win, ART, 0.5)
 	testing.expect(t, linalg.length(back - Vec3{9, 0.5, 4}) < 1e-3, "any unit, as long as the window is in it")
 }
+
+// game_to_window agrees with the camera, and game_ground_at undoes it.
+@(test)
+world_to_window :: proc(t: ^testing.T) {
+	c := game_frame({1, 3, -2}, 25)
+	c.azimuth = 117
+	cam := game_camera(c, ART, WIN, 25)
+	for p in ([]Vec3{{1, 0.5, -2}, {9, 7, 4}, {-6, -1, -11}}) {
+		a := game_to_window(c, p, WIN, ART)
+		b := window_px(cam, p, WIN)
+		testing.expectf(t, abs(a.x - b.x) < 0.01 && abs(a.y - b.y) < 0.01, "%v: %v against the camera's %v", p, a, b)
+		back := game_ground_at(c, a, WIN, ART, p.y)
+		testing.expectf(t, linalg.length(back - p) < 1e-3, "%v back as %v", p, back)
+	}
+}
