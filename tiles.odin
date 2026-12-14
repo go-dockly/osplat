@@ -254,13 +254,18 @@ fn blend_one(k: u32, pc: vec2<f32>, ct: vec4<f32>) -> vec4<f32> {
 	return vec4<f32>(ct.rgb + ct.a * alpha * col.rgb, ct.a * (1.0 - alpha));
 }
 
+// This thread's pixel in the tile: row by row (lid), or in blocks
+// (Raster_Shape.block) so that 32 consecutive threads, an Apple SIMD group,
+// cover whole sub-tiles and walk as few lists as possible.
+{{PIXEL_FN}}
 @compute @workgroup_size(16, 16)
 fn raster(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec3<u32>) {
 	let tile = wid.y * TP.tiles_x + wid.x;
-	let px = wid.x * 16u + lid.x;
-	let py = wid.y * 16u + lid.y;
+	let l = {{PIXEL}};
+	let px = wid.x * 16u + l.x;
+	let py = wid.y * 16u + l.y;
 	let inside = px < u32(TP.screen.x) && py < u32(TP.screen.y);
-	let sub = (lid.y / SUBW) * SUBX + lid.x / SUBW; // this thread's sub-tile
+	let sub = (l.y / SUBW) * SUBX + l.x / SUBW; // this thread's sub-tile
 	let origin = vec2<f32>(f32(wid.x * 16u), f32(wid.y * 16u));
 	if (t == 0u) {
 		r_lo = ranges[2u * tile];
@@ -428,24 +433,46 @@ Raster_Variant :: enum {
 	B256_All, // no lists: every thread walks the whole batch (before 13 Dec)
 	B128_All,
 	B64_All,
+	// the same with the pixels in blocks: a SIMD group of 32 threads walks
+	// 2 lists of 4 x 4 (not 4), 1 of 8 x 8 (not 2), or covers 8 x 4 pixels
+	// with no lists (not 16 x 2)
+	B256_S4_Z,
+	B128_S4_Z,
+	B64_S4_Z,
+	B256_S8_Z,
+	B128_S8_Z,
+	B64_S8_Z,
+	B256_All_Z,
+	B128_All_Z,
+	B64_All_Z,
 }
 
 Raster_Shape :: struct {
 	name:  string,
 	batch: u32,
 	subw:  u32,
+	block: u32, // 0: threads take pixels row by row; 4 or 8: in blocks of that side
 }
 
 RASTER_SHAPES := [Raster_Variant]Raster_Shape {
-	.B256_S4  = {"b256s4", 256, 4},
-	.B128_S4  = {"b128s4", 128, 4},
-	.B64_S4   = {"b64s4", 64, 4},
-	.B256_S8  = {"b256s8", 256, 8},
-	.B128_S8  = {"b128s8", 128, 8},
-	.B64_S8   = {"b64s8", 64, 8},
-	.B256_All = {"b256all", 256, 16},
-	.B128_All = {"b128all", 128, 16},
-	.B64_All  = {"b64all", 64, 16},
+	.B256_S4  = {"b256s4", 256, 4, 0},
+	.B128_S4  = {"b128s4", 128, 4, 0},
+	.B64_S4   = {"b64s4", 64, 4, 0},
+	.B256_S8  = {"b256s8", 256, 8, 0},
+	.B128_S8  = {"b128s8", 128, 8, 0},
+	.B64_S8   = {"b64s8", 64, 8, 0},
+	.B256_All = {"b256all", 256, 16, 0},
+	.B128_All = {"b128all", 128, 16, 0},
+	.B64_All  = {"b64all", 64, 16, 0},
+	.B256_S4_Z  = {"b256s4z", 256, 4, 4},
+	.B128_S4_Z  = {"b128s4z", 128, 4, 4},
+	.B64_S4_Z   = {"b64s4z", 64, 4, 4},
+	.B256_S8_Z  = {"b256s8z", 256, 8, 8},
+	.B128_S8_Z  = {"b128s8z", 128, 8, 8},
+	.B64_S8_Z   = {"b64s8z", 64, 8, 8},
+	.B256_All_Z = {"b256allz", 256, 16, 4},
+	.B128_All_Z = {"b128allz", 128, 16, 4},
+	.B64_All_Z  = {"b64allz", 64, 16, 4},
 }
 
 // Workgroup memory the raster declares, bytes: the batch (centre, conic,
@@ -495,10 +522,29 @@ fn stats_flush(t: u32, loaded: u32, walked: u32, blended: u32, opaque: u32) {
 }
 `
 
+// Block b of side B holds threads b*B*B .. (b+1)*B*B - 1, row by row
+// inside; the blocks fill the tile row by row.
+PIXEL_BLOCKED_WGSL :: `const BLOCK: u32 = {{BLOCK}}u;
+fn pixel_in_blocks(t: u32) -> vec2<u32> {
+	let per_row = 16u / BLOCK;
+	let b = t / (BLOCK * BLOCK);
+	let i = t % (BLOCK * BLOCK);
+	return vec2<u32>((b % per_row) * BLOCK + i % BLOCK, (b / per_row) * BLOCK + i / BLOCK);
+}
+`
+
 tiles_wgsl :: proc(v: Raster_Variant, stats := false, allocator := context.temp_allocator) -> string {
 	sh := RASTER_SHAPES[v]
 	t, _ := strings.replace_all(TILES_WGSL, "{{BATCH}}", fmt.tprint(sh.batch), allocator)
 	t, _ = strings.replace_all(t, "{{SUBW}}", fmt.tprint(sh.subw), allocator)
+	if sh.block == 0 {
+		t, _ = strings.replace_all(t, "{{PIXEL_FN}}", "", allocator)
+		t, _ = strings.replace_all(t, "{{PIXEL}}", "lid.xy", allocator)
+	} else {
+		t, _ = strings.replace_all(t, "{{PIXEL_FN}}", PIXEL_BLOCKED_WGSL, allocator)
+		t, _ = strings.replace_all(t, "{{BLOCK}}", fmt.tprint(sh.block), allocator)
+		t, _ = strings.replace_all(t, "{{PIXEL}}", "pixel_in_blocks(t)", allocator)
+	}
 	t, _ = strings.replace_all(t, "{{STATS_CODE}}", STATS_WGSL if stats else "", allocator)
 	if stats do return t
 	// the timed build: without the [count] lines
@@ -586,7 +632,7 @@ tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, v
 	tl.ranges = wgpu.DeviceCreateBuffer(g.device, &{label = "tile ranges", usage = {.Storage, .CopyDst}, size = u64(n_tiles) * 8})
 	tl.counts = wgpu.DeviceCreateBuffer(g.device, &{label = "fragment counts", usage = {.Storage, .CopySrc, .CopyDst}, size = COUNTS_BYTES})
 	tl.image = wgpu.DeviceCreateTexture(g.device, &{
-		label = "splat image", usage = {.StorageBinding, .TextureBinding, .CopySrc}, dimension = ._2D,
+		label = "splat image", usage = {.StorageBinding, .TextureBinding, .CopySrc, .CopyDst}, dimension = ._2D,
 		size = {w, h, 1}, format = .RGBA8Unorm, mipLevelCount = 1, sampleCount = 1,
 	})
 	tl.image_view = wgpu.TextureCreateView(tl.image, nil)
@@ -870,6 +916,10 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 
 	want: []u8
 	defer delete(want)
+	// Magenta written over the image before each variant draws: a pixel it
+	// leaves unwritten shows as one, instead of keeping the last variant's.
+	poison := make([]u8, int(tl.w * tl.h) * 4, context.temp_allocator)
+	for k in 0 ..< int(tl.w * tl.h) do poison[k * 4], poison[k * 4 + 2], poison[k * 4 + 3] = 255, 255, 255
 	// the frame's splats, kept for the counts' reference
 	ref_order: []u32
 	ref_proj: []cpu.Projected
@@ -882,6 +932,7 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 	rest_bad := make([dynamic]string, context.temp_allocator)
 	for combo, ci in combos {
 		tiles_choose(tl, combo.variant, combo.bin)
+		wgpu.QueueWriteTexture(g.queue, &{texture = tl.image, aspect = .All}, raw_data(poison), uint(len(poison)), &{bytesPerRow = tl.w * 4, rowsPerImage = tl.h}, &{tl.w, tl.h, 1})
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		if ci == 0 {
 			if reproject {

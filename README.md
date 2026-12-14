@@ -290,6 +290,9 @@ The raster is the largest pass (23 to 35 ms of a game-camera frame on the M4 Pro
 | `b128s4`, `b64s4` | 128, 64 | 16 of 4 x 4 | 9.6, 4.8 kB |
 | `b256s8`, `b128s8`, `b64s8` | 256, 128, 64 | 4 of 8 x 8 | 12.0, 6.0, 3.0 kB |
 | `b256all`, `b128all`, `b64all` | 256, 128, 64 | none: every thread walks the batch (as before the lists) | 10.3, 5.1, 2.6 kB |
+| each of them with `z`: `b256s4z` … `b64allz` | the same | the same, with the threads taking the pixels in blocks | the same |
+
+**Blocked pixels (`z`).** Apple GPUs run 32 threads of a workgroup in lockstep (a SIMD group), formed from consecutive thread indices. The plain variants give the threads the pixels row by row, so a SIMD group is two rows of 16 pixels: with 4 x 4 sub-tiles its threads walk four different lists, with 8 x 8 two, and every step waits for the longest. The `z` variants give each run of 16 threads a 4 x 4 block (64 threads an 8 x 8 one), so a SIMD group walks 2 lists of 4 x 4, or half of one 8 x 8 list; with no lists it covers 8 x 4 pixels instead of 16 x 2, a more compact patch for the blending. The image and the counts are the same as the plain variant's; only the time can differ. The sweep on the game camera at sandtable's zoom-in end, 15 Dec, before the `z` variants: 22.3 ms `b256s4`, 28.1 `b256s8`, 26.4 `b256all`, with the same 188 fragments blended a pixel in each (*Fragment count*).
 
 A smaller batch means fewer barriers wasted on a tile that is nearly opaque, and less memory, so more tiles in flight at once; a larger sub-tile means a cheaper list but more entries per thread.
 
@@ -307,14 +310,14 @@ sweep b256s4    folded   19.1 kB       7    281.19  300.2     185.75   24.16
 
 (the sandbox's software GPU: the mechanics, not the times). The `summary:` and `gpu` lines of a sweep mix all phases; read the table.
 
-**--check** runs every variant compiled (all of them with `--check`) and the other binning on the same projected and sorted splats as the variant in use, against the same CPU reference, and adds one line per view:
+**--check** fills the image with magenta before each variant draws, so a pixel a variant leaves unwritten fails the comparison instead of keeping the last variant's (a broken block mapping was missed that way before the fill). It runs every variant compiled (all of them with `--check`) and the other binning on the same projected and sorted splats as the variant in use, against the same CPU reference, and adds one line per view:
 
 ```
 check tiles    b256s4   count  400000 splats, 754728 pairs (1.89 a splat, capacity 1600000)  |  image vs CPU reference: max 1/255, mean 0.000, 0.000% of channels over 2/255  |  ok
-check tiles    9 more variants on the same splats  |  worst max 1/255, worst 0.000% of channels over 2/255  |  ok
+check tiles    18 more variants on the same splats  |  worst max 1/255, worst 0.000% of channels over 2/255  |  ok
 ```
 
-A broken variant is named: walking a neighbouring sub-tile's list in the batch-128 variants only gives `MISMATCH: b128s4/count b128s8/count`; a stored rectangle one tile short gives `MISMATCH: b256s4/folded`; dropping the scan's sixth counter word fails the three 4 x 4 variants and no other.
+A broken variant is named: two threads of a block on the same pixel fails the nine `z` variants and no other; walking a neighbouring sub-tile's list in the batch-128 variants only gives `MISMATCH: b128s4/count b128s8/count`; a stored rectangle one tile short gives `MISMATCH: b256s4/folded`; dropping the scan's sixth counter word fails the three 4 x 4 variants and no other.
 
 ## Fragment count
 
@@ -356,7 +359,7 @@ stats b256all   count        0.72      204.9         7.2     297.33     411.92  
 
 ```
 check tiles    b256s4   counts  loaded 1011051 (cpu +0), walked 101269604 (-4), blended 69290741 (+0), opaque px 838508 (+0)  |  109.9 walked, 75.2 blended a px  |  worst 3.9e-08  |  ok
-check tiles    counts of 9 more variants vs cpu.raster_counts  |  worst 4.5e-08  |  ok
+check tiles    counts of 18 more variants vs cpu.raster_counts  |  worst 4.5e-08  |  ok
 ```
 
 The few entries apart are rounding (the GPU's `exp` and `unpack4x8unorm` against the CPU's): a pixel turns opaque one entry earlier or later. It fails when the entry that makes a pixel opaque goes uncounted (1 to 3% off) or every thread counts the batch (260 times). The counting build adds binding 12 to the tiles' bind group layout and 16 bytes of workgroup memory to the counting raster only.

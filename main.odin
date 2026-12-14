@@ -105,6 +105,7 @@ usage :: proc() {
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
+                 and each with z (b256s4z ...): the threads take the pixels in blocks, a SIMD group per sub-tile
   --bin MODE     count (default: binning works out each splat's tiles) or folded (the project pass stored them)
   --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit
   --stats        tiles mode: at the end, count the entries the raster loaded and walked and the fragments it blended
@@ -113,7 +114,19 @@ usage :: proc() {
 
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1}
-	for i := 0; i < len(args); i += 1 {
+	// A refusal names the flag and the value it took: the usage alone did
+	// not say which, and an empty shell variable makes a flag take the next
+	// flag as its value (--view $V --sweep 3 with V unset).
+	i, flag := 0, -1 // flag: where the flag being read starts; -1: said already, or help
+	defer if !ok && flag >= 0 {
+		if i == flag {
+			fmt.eprintfln("splatview: %s needs a value", args[flag])
+		} else {
+			fmt.eprintfln("splatview: %s cannot take %q%s", args[flag], args[i], " (an empty shell variable before it?)" if strings.has_prefix(args[i], "--") else "")
+		}
+	}
+	for ; i < len(args); i += 1 {
+		flag = i
 		a := args[i]
 		next :: proc(args: []string, i: ^int) -> (string, bool) {
 			if i^ + 1 >= len(args) do return "", false
@@ -217,10 +230,12 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.keep = strconv.parse_f32(v) or_return
 			if !(o.keep > 0 && o.keep <= 1) do return o, false
 		case "-h", "--help":
+			flag = -1
 			return o, false
 		case:
 			if len(a) > 0 && a[0] == '-' || o.path != "" {
 				fmt.eprintfln("unknown flag or second file %q", a)
+				flag = -1
 				return o, false
 			}
 			o.path = a
