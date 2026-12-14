@@ -278,11 +278,11 @@ project_destroy :: proc(p: ^Project) {
 // still in flight, that frame is simply not timed.
 // ---------------------------------------------------------------------------
 
-TIMER_QUERIES :: 4 // project begin/end, draw begin/end
+TIMER_QUERIES :: 6 // project begin/end, draw begin/end, sort begin/end
 TIMER_RING :: 4
 
 Timer_Slot :: struct {
-	buffer:  wgpu.Buffer, // MapRead: 4 × u64 ticks, then the visible count
+	buffer:  wgpu.Buffer, // MapRead: TIMER_QUERIES × u64 ticks, then the visible count
 	pending: bool,
 	timer:   ^Gpu_Timer,
 }
@@ -293,18 +293,20 @@ Gpu_Timer :: struct {
 	slots:       [TIMER_RING]Timer_Slot,
 	period_ns:   f32,
 	use_slot:    int, // -1: this frame is not timed
-	invalid_project, invalid_draw: int, // samples whose end was not after their begin
+	invalid_project, invalid_draw, invalid_sort: int, // samples whose end was not after their begin
 	// latest values, and per-pass history for the summary
 	project_ms:  f64,
+	sort_ms:     f64,
 	draw_ms:     f64,
 	visible:     u32,
 	record:      bool, // past the warm-up
 	project_all: [dynamic]f64,
 	draw_all:    [dynamic]f64,
-	recent_project, recent_draw: cpu.Rolling,
+	sort_all:    [dynamic]f64,
+	recent_project, recent_draw, recent_sort: cpu.Rolling,
 }
 
-READBACK_BYTES :: 48
+READBACK_BYTES :: 64 // 6 × 8 bytes of ticks, the count, padding
 
 timer_init :: proc(g: ^Gpu, t: ^Gpu_Timer) {
 	t.use_slot = -1
@@ -372,6 +374,13 @@ on_timer_mapped :: proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, 
 	} else if t.record {
 		t.invalid_draw += 1
 	}
+	if ticks[5] > ticks[4] {
+		t.sort_ms = f64(ticks[5] - ticks[4]) * f64(t.period_ns) / 1e6
+		cpu.rolling_push(&t.recent_sort, t.sort_ms)
+		if t.record do append(&t.sort_all, t.sort_ms)
+	} else if t.record && ticks[4] != 0 {
+		t.invalid_sort += 1
+	}
 }
 
 timer_destroy :: proc(t: ^Gpu_Timer) {
@@ -386,6 +395,7 @@ timer_destroy :: proc(t: ^Gpu_Timer) {
 	if t.queries != nil do wgpu.QuerySetRelease(t.queries)
 	delete(t.project_all)
 	delete(t.draw_all)
+	delete(t.sort_all)
 	t^ = {}
 }
 

@@ -44,6 +44,7 @@ Options :: struct {
 	check:         bool,   // compare the project pass with the CPU reference at start
 	draw:          Draw_Mode,
 	crisp:         bool,
+	no_sort:       bool,   // draw in the project pass's order, to measure the sort
 }
 
 usage :: proc() {
@@ -54,7 +55,8 @@ usage :: proc() {
   --seconds S    quit after S seconds and print the frame-time summary
   --check        compare the GPU project pass with the CPU reference for three cameras, then run
   --draw MODE    gaussians (default), points or none: what is drawn of the splats
-  --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)`)
+  --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)
+  --no-sort      skip the sort: soft splats blend in the wrong order, but the sort's cost shows by difference`)
 }
 
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
@@ -75,6 +77,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.check = true
 		case "--crisp":
 			o.crisp = true
+		case "--no-sort":
+			o.no_sort = true
 		case "--draw":
 			v := next(args, &i) or_return
 			switch v {
@@ -202,6 +206,14 @@ main :: proc() {
 	}
 	defer project_destroy(&project)
 
+	sorter: Sort
+	if project.pipeline != nil && !opts.no_sort {
+		sort_ok: bool
+		sorter, sort_ok = sort_init(&g, &project)
+		if !sort_ok do os.exit(1)
+	}
+	defer sort_destroy(&sorter)
+
 	draw: Draw
 	if project.pipeline != nil {
 		draw_ok: bool
@@ -222,6 +234,10 @@ main :: proc() {
 		cams, names := check_cameras(info.center, info.extent, {f32(g.config.width), f32(g.config.height)})
 		if !project_check(&g, &project, cloud, cams[:], names[:]) {
 			fmt.eprintln("check: the project pass does not match the CPU reference")
+		}
+		// orbit: every splat visible; inside: a fraction, so blocks past the count are exercised
+		for c in cams[:2] do if sorter.scatter != nil && !sort_check(&g, &project, &sorter, c) {
+			fmt.eprintln("check: the GPU sort does not match the CPU reference")
 		}
 	}
 	delete(cloud) // the GPU has its copy
@@ -289,11 +305,13 @@ main :: proc() {
 			cpu.rolling_clear(&recent)
 			gp := cpu.rolling_summary(&timer.recent_project)
 			gd := cpu.rolling_summary(&timer.recent_draw)
+			gs := cpu.rolling_summary(&timer.recent_sort)
+			cpu.rolling_clear(&timer.recent_sort)
 			cpu.rolling_clear(&timer.recent_project)
 			cpu.rolling_clear(&timer.recent_draw)
 			title := fmt.ctprintf(
-				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %v%s  |  gpu project %.2f  draw %.2f ms  |  %.2f of %.2f M visible  |  %dx%d %v  %v  |  %d errors",
-				s.mean_fps, s.mean_ms, s.p95_ms, mode, " crisp" if input.crisp && mode == .Gaussians else "", gp.mean_ms, gd.mean_ms, f64(timer.visible) / 1e6, f64(splats.count) / 1e6, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
+				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %v%s  |  gpu project %.2f  sort %.2f  draw %.2f ms  |  %.2f of %.2f M visible  |  %dx%d %v  %v  |  %d errors",
+				s.mean_fps, s.mean_ms, s.p95_ms, mode, " crisp" if input.crisp && mode == .Gaussians else "", gp.mean_ms, gs.mean_ms, gd.mean_ms, f64(timer.visible) / 1e6, f64(splats.count) / 1e6, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
 			)
 			glfw.SetWindowTitle(window, title)
 		}
@@ -313,7 +331,7 @@ main :: proc() {
 		depth_ensure(&g, &depth)
 		timer.record = time.tick_diff(start, now) > WARM_UP
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
-		switch render_frame(&g, &scene, &splats, &project, &draw, &depth, &timer, mode, input.crisp, pcam.proj * pcam.view, window, opts.hidpi) {
+		switch render_frame(&g, &scene, &splats, &project, &sorter, &draw, &depth, &timer, mode, input.crisp, pcam.proj * pcam.view, window, opts.hidpi) {
 		case .Presented:
 			t := time.tick_now()
 			if last_present != {} {
@@ -342,9 +360,11 @@ main :: proc() {
 	if timer.queries != nil {
 		sp := cpu.summarize(timer.project_all[:])
 		sd := cpu.summarize(timer.draw_all[:])
+		ss := cpu.summarize(timer.sort_all[:])
 		fmt.printfln(
-			"gpu: project %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  draw %v%s at the end: %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  %.2f M visible at the end",
+			"gpu: project %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  sort %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  draw %v%s at the end: %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  %.2f M visible at the end",
 			sp.frames, timer.invalid_project, sp.mean_ms, sp.p50_ms, sp.p95_ms, sp.max_ms,
+			ss.frames, timer.invalid_sort, ss.mean_ms, ss.p50_ms, ss.p95_ms, ss.max_ms,
 			mode, " crisp" if input.crisp && mode == .Gaussians else "", sd.frames, timer.invalid_draw, sd.mean_ms, sd.p50_ms, sd.p95_ms, sd.max_ms, f64(timer.visible) / 1e6,
 		)
 	}
@@ -379,7 +399,7 @@ Frame_Result :: enum {
 	Reconfigured,
 }
 
-render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, draw: ^Draw, depth: ^Depth, timer: ^Gpu_Timer, mode: Draw_Mode, crisp: bool, view_proj: cpu.Mat4, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
+render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, sorter: ^Sort, draw: ^Draw, depth: ^Depth, timer: ^Gpu_Timer, mode: Draw_Mode, crisp: bool, view_proj: cpu.Mat4, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
 	st := wgpu.SurfaceGetCurrentTexture(g.surface)
 	switch st.status {
 	case .SuccessOptimal, .SuccessSuboptimal:
@@ -406,6 +426,8 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 	defer wgpu.CommandEncoderRelease(enc)
 
 	if project.pipeline != nil do project_encode(project, enc, timer)
+	// back to front for the blend; points draw every splat and need no order
+	if sorter.scatter != nil && mode == .Gaussians do sort_encode(sorter, enc, timer)
 
 	bg := BACKGROUND
 	ts := wgpu.PassTimestampWrites{querySet = timer.queries, beginningOfPassWriteIndex = 2, endOfPassWriteIndex = 3}

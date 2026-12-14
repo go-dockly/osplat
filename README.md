@@ -2,7 +2,9 @@
 
 A standalone Gaussian-splat viewer on WebGPU (`vendor:wgpu`, Metal on macOS), built to measure whether sandtable should move off raylib / OpenGL. It shares no code with sandtable: the projection is ported from sandtable's `app/splat.odin`, and the cameras copy sandtable's controls and conventions so both programs can be pointed at the same view.
 
-Status: **steps 1-3 and 5 of 7**: window, device, frame loop, orbit camera, frame-time readout; a `.ply` streamed, converted, packed and uploaded; the project pass on the GPU every frame, checked against a CPU port of sandtable's vertex shader; the Gaussian draw (soft and crisp) of the visible splats by drawIndirect; GPU time per pass. The draw came before the sort (step 4) because it decides the budget: until the sort exists, soft splats blend in the order the project pass wrote them, which is wrong where they overlap but costs the same.
+Status: **steps 1-5 of 7**: window, device, frame loop, orbit camera, frame-time readout; a `.ply` streamed, converted, packed and uploaded; the project pass, checked against a CPU port of sandtable's vertex shader; a GPU radix sort, checked entry for entry against a CPU one; the Gaussian draw (soft and crisp) by drawIndirect; GPU time per pass.
+
+What the measurements so far say (M4 Pro, 8.54 M splats, 1280 x 720, orbit view): projecting and culling takes 2.9 ms, but drawing the 8.53 M visible splats as quads takes about 69 ms of frame time, about 8 ns a splat at any window size (it got slower at 320 x 180), about what sandtable's OpenGL draw costs per splat. The hardware draw cannot reach 16.7 ms at this count in either API. The next steps replace it with a compute tile rasteriser (binning, then per-tile front-to-back blending), and later its backward pass for training.
 
 ## Setup
 
@@ -42,6 +44,7 @@ Without a file it shows the grid alone.
 | `--seconds S` | quit after S seconds and print the summary |
 | `--draw MODE` | `gaussians` (default), `points` (one point per splat, all of them) or `none` (project only): comparing frame times between modes measures the draw |
 | `--crisp` | start in sandtable's crisp mode |
+| `--no-sort` | skip the sort: soft splats blend in the wrong order, but its cost shows by difference |
 | `--check` | before the first frame, compare the project pass with the CPU reference for three cameras (see *Project pass*) |
 
 | Key / mouse | Does |
@@ -98,9 +101,27 @@ check orbit    visible gpu 1000000 cpu 1000000 (+0)  |  65536 compared: ndc 6.0e
 
 Changing the 0.3 px² filter to 0.31 in the shader alone is enough to print `MISMATCH` for all three.
 
+## Sort
+
+`sort.odin` sorts the project pass's (key, slot) pairs back to front every frame before the Gaussian draw: least significant digit first, 8 bits a pass, four passes for 32-bit keys, stable. No subgroup operations and no 64-bit atomics, which WebGPU does not guarantee. Each pass, over blocks of 256 keys:
+
+| Kernel | Does |
+|--------|------|
+| `histogram` | counts each block's keys per digit into `hist[digit * blocks + block]` |
+| `scan_block`, `scan_add` | exclusive prefix sum over `hist`, 512 a workgroup, in levels (8.5 M entries: three) |
+| `scatter` | sorts the block by digit with eight stable one-bit splits in workgroup memory, writes each key to its digit's start plus its rank |
+
+The number of pairs is read on the GPU from the draw arguments, so the kernels run for the most there can be and blocks past the count do nothing. A stable LSD radix sort has exactly one right answer, so `--check` compares the GPU's result with `cpu.radix_sort_pairs` entry for entry, for the orbit camera (every splat visible) and the inside one (a fraction, so blocks past the count are exercised):
+
+```
+check sort     200000 pairs  |  0 differ from the CPU's stable radix sort  |  keys ascending (back to front): true  |  ok
+```
+
+Reading the histogram one bit off makes both report `MISMATCH`. The first version favours being checkably right over speed: one key per thread and 64 barriers a block in `scatter`. If it is slow on the Mac, the usual fixes are more keys per thread and fewer bits of key (the hand-over's 16-bit quantised depth would halve the passes).
+
 ## Draw
 
-`draw.odin`: one quad per visible splat, a 4-vertex strip, by `drawIndirect` on the arguments the project pass counted into, so the CPU never learns the visible count. Instance i reads `projected[values[i]]`; the sort will reorder `values`. The shaders are sandtable's with the per-splat work already done:
+`draw.odin`: one quad per visible splat, a 4-vertex strip, by `drawIndirect` on the arguments the project pass counted into, so the CPU never learns the visible count. Instance i reads `projected[values[i]]`, back to front once sorted. The shaders are sandtable's with the per-splat work already done:
 
 | Mode | Fragment | State |
 |------|----------|-------|
@@ -155,15 +176,16 @@ Frame time is the wall clock between presents, and p50 / p95 / p99 use the same 
 
 | File | Holds | Tests |
 |------|-------|-------|
-| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, the CPU reference of the project pass, the orbit camera (sandtable's controls), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
+| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, the CPU references of the project pass and the radix sort, the orbit camera (sandtable's controls), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
 | `gpu.odin` | instance, adapter, limits, features, device, error callbacks, surface format and present mode | on the Mac |
 | `grid.odin` | the grid and axes: one pipeline, one uniform buffer | on the Mac |
 | `splats.odin` | the splat storage buffer and its upload; for now the point pipeline that draws the centres | on the Mac |
 | `project.odin` | the project pass, GPU timing, `--check` | `--check` |
+| `sort.odin` | the GPU radix sort and its check | `--check` |
 | `draw.odin` | the Gaussian draw, soft and crisp, and the depth target | on the Mac |
 | `tools/synth/` | the synthetic scene generator | |
 | `main.odin` | flags, window, input, frame loop, readout | on the Mac |
 
 ```
-odin test cpu   # 21: projection of a round splat (3σ, conic) and an elongated one turned, orthographic size, the four culls, radius clamps, depth keys; header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
+odin test cpu   # 23: radix sort equal to a stable comparison sort (random keys, many duplicates, 16 and 24 bits), depth keys back to front; projection of a round splat (3σ, conic) and an elongated one turned, orthographic size, the four culls, radius clamps, depth keys; header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
 ```
