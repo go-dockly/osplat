@@ -33,8 +33,7 @@ Gpu :: struct {
 }
 
 // Callbacks run on the C side; they need an Odin context to print.
-@(private = "file")
-g_ctx: runtime.Context
+g_main_ctx: runtime.Context
 
 // Uncaptured wgpu errors so far. main prints the total on exit and the title
 // shows it, so a broken frame cannot pass as a working one.
@@ -46,7 +45,7 @@ Gpu_Options :: struct {
 
 // width, height: the surface's size in pixels (main's surface_size).
 gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i32) -> (g: Gpu, ok: bool) {
-	g_ctx = context
+	g_main_ctx = context
 
 	// wgpu-native's own log: warnings and errors that never reach a callback
 	// (backend selection, Metal shader compile failures).
@@ -80,7 +79,7 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 		{mode = .AllowProcessEvents, callback = on_adapter, userdata1 = &ar},
 	)
 	on_adapter :: proc "c" (status: wgpu.RequestAdapterStatus, adapter: wgpu.Adapter, message: string, ud1, ud2: rawptr) {
-		context = g_ctx
+		context = g_main_ctx
 		r := (^Adapter_Reply)(ud1)
 		r.status, r.adapter, r.done = status, adapter, true
 		r.message = strings.clone(message) // only valid during the callback
@@ -156,7 +155,7 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 		{mode = .AllowProcessEvents, callback = on_device, userdata1 = &dr},
 	)
 	on_device :: proc "c" (status: wgpu.RequestDeviceStatus, device: wgpu.Device, message: string, ud1, ud2: rawptr) {
-		context = g_ctx
+		context = g_main_ctx
 		r := (^Device_Reply)(ud1)
 		r.status, r.device, r.done = status, device, true
 		r.message = strings.clone(message)
@@ -255,7 +254,7 @@ wait_for :: proc(instance: wgpu.Instance, done: ^bool) -> bool {
 
 @(private = "file")
 on_uncaptured_error :: proc "c" (device: ^wgpu.Device, type: wgpu.ErrorType, message: string, ud1, ud2: rawptr) {
-	context = g_ctx
+	context = g_main_ctx
 	gpu_errors += 1
 	// The first few in full; after that a validation error usually repeats
 	// every frame and would bury everything else.
@@ -268,13 +267,13 @@ on_uncaptured_error :: proc "c" (device: ^wgpu.Device, type: wgpu.ErrorType, mes
 
 @(private = "file")
 on_device_lost :: proc "c" (device: ^wgpu.Device, reason: wgpu.DeviceLostReason, message: string, ud1, ud2: rawptr) {
-	context = g_ctx
+	context = g_main_ctx
 	if reason == .Destroyed || reason == .CallbackCancelled do return // our own shutdown
 	fmt.eprintfln("wgpu: device lost (%v): %s", reason, message)
 }
 
 @(private = "file")
 on_log :: proc "c" (level: wgpu.LogLevel, message: string, userdata: rawptr) {
-	context = g_ctx
+	context = g_main_ctx
 	fmt.eprintfln("wgpu-native %v: %s", level, message)
 }

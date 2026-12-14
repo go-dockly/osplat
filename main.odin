@@ -32,6 +32,7 @@ Options :: struct {
 	hidpi:         bool,
 	seconds:       f64, // > 0: quit after this long and print the summary
 	path:          string, // the .ply; none: the grid alone
+	check:         bool,   // compare the project pass with the CPU reference at start
 }
 
 usage :: proc() {
@@ -39,7 +40,8 @@ usage :: proc() {
   --size WxH     window size in points, default 1280x720
   --vsync        cap at the display's refresh (default: uncapped, to measure)
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
-  --seconds S    quit after S seconds and print the frame-time summary`)
+  --seconds S    quit after S seconds and print the frame-time summary
+  --check        compare the GPU project pass with the CPU reference for three cameras, then run`)
 }
 
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
@@ -56,6 +58,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.vsync = true
 		case "--hidpi":
 			o.hidpi = true
+		case "--check":
+			o.check = true
 		case "--size":
 			v := next(args, &i) or_return
 			parts := strings.split(v, "x", context.temp_allocator)
@@ -158,9 +162,28 @@ main :: proc() {
 		splats_ok: bool
 		splats, splats_ok = splats_init(&g, cloud, scene.uniforms)
 		if !splats_ok do os.exit(1)
-		delete(cloud) // the GPU has its copy
 	}
 	defer splats_destroy(&splats)
+
+	project: Project
+	if splats.count > 0 {
+		project_ok: bool
+		project, project_ok = project_init(&g, &splats)
+		if !project_ok do os.exit(1)
+	}
+	defer project_destroy(&project)
+
+	timer: Gpu_Timer
+	timer_init(&g, &timer)
+	defer timer_destroy(&timer)
+
+	if opts.check && splats.count > 0 {
+		cams, names := check_cameras(info.center, info.extent, {f32(g.config.width), f32(g.config.height)})
+		if !project_check(&g, &project, cloud, cams[:], names[:]) {
+			fmt.eprintln("check: the project pass does not match the CPU reference")
+		}
+	}
+	delete(cloud) // the GPU has its copy
 
 	// Frame the cloud as sandtable's frame_camera does; with no cloud, a
 	// 10 m scene around the origin.
@@ -173,7 +196,11 @@ main :: proc() {
 	recent: cpu.Rolling
 
 	start := time.tick_now()
-	last_frame := start
+	// Frame time is the interval between presents. A frame the surface did
+	// not give a texture for (window hidden, minimised, mid-resize) is not a
+	// frame: counting it once made an idle loop read as 51,000 fps.
+	last_present: time.Tick
+	skipped: Skipped
 	last_readout := start
 	last_cursor: [2]f64
 	last_cursor.x, last_cursor.y = glfw.GetCursorPos(window)
@@ -184,11 +211,6 @@ main :: proc() {
 
 		// ---- timing: wall clock between frame starts, as sandtable's bench ----
 		now := time.tick_now()
-		dt_ms := time.duration_milliseconds(time.tick_diff(last_frame, now))
-		last_frame = now
-		if time.tick_diff(start, now) > WARM_UP do append(&frames_ms, dt_ms)
-		cpu.rolling_push(&recent, dt_ms)
-
 		if opts.seconds > 0 && time.duration_seconds(time.tick_diff(start, now)) >= opts.seconds {
 			glfw.SetWindowShouldClose(window, true)
 		}
@@ -217,9 +239,13 @@ main :: proc() {
 			last_readout = now
 			s := cpu.rolling_summary(&recent)
 			cpu.rolling_clear(&recent)
+			gp := cpu.rolling_summary(&timer.recent_project)
+			gd := cpu.rolling_summary(&timer.recent_draw)
+			cpu.rolling_clear(&timer.recent_project)
+			cpu.rolling_clear(&timer.recent_draw)
 			title := fmt.ctprintf(
-				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %.2f M splats  |  %dx%d %v  %v  |  %d errors",
-				s.mean_fps, s.mean_ms, s.p95_ms, f64(splats.count) / 1e6, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
+				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  gpu project %.2f  draw %.2f ms  |  %.2f of %.2f M visible  |  %dx%d %v  %v  |  %d errors",
+				s.mean_fps, s.mean_ms, s.p95_ms, gp.mean_ms, gd.mean_ms, f64(timer.visible) / 1e6, f64(splats.count) / 1e6, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
 			)
 			glfw.SetWindowTitle(window, title)
 		}
@@ -227,16 +253,53 @@ main :: proc() {
 		// ---- frame --------------------------------------------------------
 		w, h := f32(g.config.width), f32(g.config.height)
 		near, far := cpu.clip_planes(extent, false, 0)
-		view_proj := cpu.perspective(cam.fovy_deg, w / h, near, far) * cpu.orbit_view(cam)
-		render_frame(&g, &scene, &splats, view_proj, window, opts.hidpi)
+		pcam := cpu.Project_Camera{
+			view   = cpu.orbit_view(cam),
+			proj   = cpu.perspective(cam.fovy_deg, w / h, near, far),
+			screen = {w, h},
+			near   = near,
+			far    = far,
+		}
+		if project.pipeline != nil do project_set_camera(&g, &project, pcam, debug = false)
+		timer.record = time.tick_diff(start, now) > WARM_UP
+		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
+		switch render_frame(&g, &scene, &splats, &project, &timer, pcam.proj * pcam.view, window, opts.hidpi) {
+		case .Presented:
+			t := time.tick_now()
+			if last_present != {} {
+				dt_ms := time.duration_milliseconds(time.tick_diff(last_present, t))
+				if time.tick_diff(start, t) > WARM_UP do append(&frames_ms, dt_ms)
+				cpu.rolling_push(&recent, dt_ms)
+			}
+			last_present = t
+		case .Occluded:
+			skipped.occluded += 1
+			last_present = {} // the gap is not a frame time
+			time.sleep(10 * time.Millisecond) // nothing to draw: do not spin
+		case .Reconfigured:
+			skipped.reconfigured += 1
+			last_present = {}
+		}
 	}
 
 	s := cpu.summarize(frames_ms[:])
 	fmt.printfln(
-		"summary: %d frames after %v warm-up  mean %.2f ms (%.0f fps)  p50 %.2f  p95 %.2f  p99 %.2f  max %.2f  |  %dx%d px, %v, %v  |  %d wgpu errors",
+		"summary: %d frames after %v warm-up  mean %.2f ms (%.0f fps)  p50 %.2f  p95 %.2f  p99 %.2f  max %.2f  |  %dx%d px, %v, %v  |  %d wgpu errors  |  skipped: %d hidden, %d surface reconfigured",
 		s.frames, WARM_UP, s.mean_ms, s.mean_fps, s.p50_ms, s.p95_ms, s.p99_ms, s.max_ms,
 		g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
+		skipped.occluded, skipped.reconfigured,
 	)
+	if timer.queries != nil {
+		sp := cpu.summarize(timer.project_all[:])
+		sd := cpu.summarize(timer.draw_all[:])
+		fmt.printfln(
+			"gpu: %d frames timed  project mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  draw (grid and %.2f M points) mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  %.2f M visible at the end",
+			sp.frames, sp.mean_ms, sp.p50_ms, sp.p95_ms, sp.max_ms, f64(splats.count) / 1e6, sd.mean_ms, sd.p50_ms, sd.p95_ms, sd.max_ms, f64(timer.visible) / 1e6,
+		)
+	}
+	if skipped.occluded > 0 {
+		fmt.println("note: the window was hidden or covered for part of the run; macOS gives no frames then, and those times are not in the summary")
+	}
 	wgpu.DevicePoll(g.device, true) // let in-flight work finish before releasing
 }
 
@@ -254,7 +317,18 @@ surface_size :: proc(window: glfw.WindowHandle, hidpi: bool) -> (w, h: i32) {
 	return glfw.GetWindowSize(window)
 }
 
-render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, view_proj: cpu.Mat4, window: glfw.WindowHandle, hidpi: bool) {
+Skipped :: struct {
+	occluded:     int, // the window was hidden, minimised or fully covered
+	reconfigured: int, // the surface was out of date (resize, display change)
+}
+
+Frame_Result :: enum {
+	Presented,
+	Occluded,
+	Reconfigured,
+}
+
+render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, timer: ^Gpu_Timer, view_proj: cpu.Mat4, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
 	st := wgpu.SurfaceGetCurrentTexture(g.surface)
 	switch st.status {
 	case .SuccessOptimal, .SuccessSuboptimal:
@@ -263,9 +337,9 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, view_proj: cpu.Mat4
 		// skip this frame.
 		if st.texture != nil do wgpu.TextureRelease(st.texture)
 		gpu_resize(g, surface_size(window, hidpi))
-		return
+		return .Reconfigured
 	case .Occluded:
-		return
+		return .Occluded
 	case .Error:
 		fmt.panicf("wgpu: could not get the surface texture: %v", st.status)
 	}
@@ -280,8 +354,12 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, view_proj: cpu.Mat4
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	defer wgpu.CommandEncoderRelease(enc)
 
+	if project.pipeline != nil do project_encode(project, enc, timer)
+
 	bg := BACKGROUND
+	ts := wgpu.PassTimestampWrites{querySet = timer.queries, beginningOfPassWriteIndex = 2, endOfPassWriteIndex = 3}
 	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
+		timestampWrites = &ts if timer.queries != nil else nil,
 		colorAttachmentCount = 1,
 		colorAttachments = &wgpu.RenderPassColorAttachment{
 			view       = target,
@@ -295,9 +373,12 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, view_proj: cpu.Mat4
 	splats_draw(splats, pass)
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)
+	timer_encode(timer, enc, project.counter)
 
 	cmd := wgpu.CommandEncoderFinish(enc, nil)
 	defer wgpu.CommandBufferRelease(cmd)
 	wgpu.QueueSubmit(g.queue, {cmd})
+	timer_after_submit(timer)
 	wgpu.SurfacePresent(g.surface)
+	return .Presented
 }

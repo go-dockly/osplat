@@ -2,7 +2,7 @@
 
 A standalone Gaussian-splat viewer on WebGPU (`vendor:wgpu`, Metal on macOS), built to measure whether sandtable should move off raylib / OpenGL. It shares no code with sandtable: the projection is ported from sandtable's `app/splat.odin`, and the cameras copy sandtable's controls and conventions so both programs can be pointed at the same view.
 
-Status: **step 2 of 7**: window, device, frame loop, orbit camera, frame-time readout; a `.ply` streamed, converted, packed into 32 bytes a splat and uploaded to one storage buffer. Splats are drawn as one-pixel points at their centres in their DC colour; Gaussians come with the project and draw passes (steps 3-5).
+Status: **step 3 of 7**: window, device, frame loop, orbit camera, frame-time readout; a `.ply` streamed, converted, packed and uploaded; the project pass on the GPU every frame, checked against a CPU port of sandtable's vertex shader; GPU time per pass. What is drawn is still one point per splat at its centre: the sort and the Gaussian draw are steps 4 and 5.
 
 ## Setup
 
@@ -40,6 +40,7 @@ Without a file it shows the grid alone.
 | `--vsync` | cap at the display's refresh. Default is uncapped (Immediate, else Mailbox), so frame times measure the renderer |
 | `--hidpi` | render at Retina resolution. Default is one pixel per point, as raylib does without `FLAG_WINDOW_HIGHDPI`: a 1280 x 720 window is 1280 x 720 pixels in both programs, scaled up by the compositor. The surface is configured at the window's size in points; GLFW's Retina hint does nothing for a Metal surface |
 | `--seconds S` | quit after S seconds and print the summary |
+| `--check` | before the first frame, compare the project pass with the CPU reference for three cameras (see *Project pass*) |
 
 | Key / mouse | Does |
 |-------------|------|
@@ -73,6 +74,34 @@ A record with NaN or infinity in a used field is dropped and counted. Each splat
 
 The camera frames the cloud as sandtable's `frame_camera` does, on the 2nd to 98th percentile of every 8th splat.
 
+## Project pass
+
+One compute thread per splat (`project.odin`) does what sandtable's vertex shader does per instance in `app/splat.odin`: covariance from the quaternion and scales, into view space, through the Jacobian of the perspective or orthographic projection at the centre, plus 0.3 px² on the diagonal; conic, and a radius of 3 σ clamped to 0.5–1024 px. It then culls what sandtable's GPU would throw away later, before any vertex work:
+
+| Cull | Why it matches sandtable |
+|------|--------------------------|
+| behind the camera (z ≥ -1e-4 or clip w ≤ 0) | the vertex shader's own test |
+| depth outside near..far | every vertex of a quad has the centre's depth, so the clipper drops the whole quad |
+| the quad's pixel square misses the target | nothing of it would be rasterised |
+
+The survivors are appended through an atomic counter to compact arrays: `projected` (centre in NDC, conic, radius, colour, depth: 32 bytes, `cpu.Projected`), `keys` (back to front: the inverted IEEE bits of the view depth, `cpu.depth_key`) and `values` (the slot, which the sort will permute).
+
+`cpu/project.odin` is the same code on the CPU, line for line from sandtable's GLSL. `--check` runs the pass for three cameras (the framed orbit view, one from inside the cloud for the near and behind culls, an orthographic one from above), reads back the count and the first 65,536 results, and compares them with the CPU:
+
+```
+check orbit    visible gpu 1000000 cpu 1000000 (+0)  |  65536 compared: ndc 6.0e-08  depth 1.2e-07  radius 1.4e-04  conic 6.9e-07 …  |  ok
+```
+
+Changing the 0.3 px² filter to 0.31 in the shader alone is enough to print `MISMATCH` for all three.
+
+## GPU times
+
+With timestamp queries (the M4 Pro has them) each pass is timed on the GPU: the times are resolved into one of four small buffers and read a frame or two later, so no frame waits for them. The title shows the last half second, the exit prints a line:
+
+```
+gpu: 760 frames timed  project mean … ms  p50 …  p95 …  max …  |  draw (grid and 8.54 M points) mean … ms …  |  … M visible at the end
+```
+
 ## Synthetic clouds
 
 The home capture stays private, so tests and anything shared use a generated scene in Brush's exact layout and frame: a 40 m ground with a path along x, a white house with a red door on its +z side and a pitched roof, a tree at +x +z, and three spheres above it: red towards +x, green highest (+y), blue towards +z, matching the axes. Upright, the right way round and the right colours means the frame conversion and the packing are right.
@@ -105,19 +134,20 @@ The title shows the last half second: fps, mean and p95 frame time, framebuffer 
 summary: 2380 frames after 1s warm-up  mean 8.40 ms (119 fps)  p50 8.33  p95 8.91  p99 9.80  max 14.2  |  1280x720 px, Immediate, Metal  |  0 wgpu errors
 ```
 
-Frame time is the wall clock between frame starts, and p50 / p95 / p99 use the same rounding as sandtable's `--bench`, so the numbers go into the same table.
+Frame time is the wall clock between presents, and p50 / p95 / p99 use the same rounding as sandtable's `--bench`, so the numbers go into the same table. When macOS gives no surface texture (the window hidden, minimised or fully covered) or the surface has to be reconfigured, nothing is drawn and nothing is timed; the summary counts those frames as skipped and says so. Keep the window visible while measuring.
 
 ## Code
 
 | File | Holds | Tests |
 |------|-------|-------|
-| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, the orbit camera (sandtable's controls), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
+| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, the CPU reference of the project pass, the orbit camera (sandtable's controls), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
 | `gpu.odin` | instance, adapter, limits, features, device, error callbacks, surface format and present mode | on the Mac |
 | `grid.odin` | the grid and axes: one pipeline, one uniform buffer | on the Mac |
 | `splats.odin` | the splat storage buffer and its upload; for now the point pipeline that draws the centres | on the Mac |
+| `project.odin` | the project pass, GPU timing, `--check` | `--check` |
 | `tools/synth/` | the synthetic scene generator | |
 | `main.odin` | flags, window, input, frame loop, readout | on the Mac |
 
 ```
-odin test cpu   # 15: header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
+odin test cpu   # 21: projection of a round splat (3σ, conic) and an elongated one turned, orthographic size, the four culls, radius clamps, depth keys; header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
 ```

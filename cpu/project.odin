@@ -1,0 +1,119 @@
+package cpu
+
+// CPU reference of the project pass: the vertex shader of sandtable's
+// app/splat.odin, line for line, applied to a packed splat. It is what the
+// WGSL in project.odin is checked against (`--check`, and the tests here), so
+// it follows sandtable rather than any cleaner formulation.
+//
+// What sandtable's vertex shader does per splat, and so what this does:
+//   Σ = R S Sᵀ Rᵀ from the unit quaternion and scales
+//   Σv = W Σ Wᵀ with W the view matrix's upper 3 x 3
+//   J  = the Jacobian of view -> pixels at the centre: perspective
+//        (fx / z, -fx x / z², ...) or orthographic (fx, fy, no depth terms),
+//        fx = proj[0][0] · width / 2, fy = proj[1][1] · height / 2
+//   cov = J Σv Jᵀ + 0.3 px² on the diagonal (the low-pass filter)
+//   conic = cov⁻¹; radius = 3 · sqrt(largest eigenvalue), clamped to 0.5..1024 px
+// It is culled behind the camera (z ≥ -1e-4 or clip w ≤ 0). The GPU's fixed
+// function then clips every quad whose depth is outside near..far (one depth
+// per quad) and the rest of a quad that is off screen; the project pass does
+// those culls itself, before any vertex work, and they are the same here.
+
+import "core:math"
+
+Project_Camera :: struct {
+	view:   Mat4,
+	proj:   Mat4,
+	screen: [2]f32, // render target size in pixels
+	near:   f32,
+	far:    f32,
+	ortho:  bool,
+}
+
+// One visible splat after projection; the layout the GPU writes (32 bytes).
+Projected :: struct {
+	ndc:    [2]f32, // centre in normalised device coordinates, y up
+	conic:  [3]f32, // inverse 2D covariance in pixels², (a, b, c): power = -½(a x² + c y²) - b x y
+	radius: f32,    // pixels, the quad's half size
+	rgba:   u32,    // as packed
+	depth:  f32,    // clip z / w, 0 at near, 1 at far: for the crisp mode's depth test
+}
+#assert(size_of(Projected) == 32)
+
+Cull :: enum {
+	Visible,
+	Behind,    // behind the camera
+	Near_Far,  // outside the depth range: the quad would be clipped whole
+	Off_Screen, // the quad does not touch the target
+}
+
+project_splat :: proc(p: Packed_Splat, cam: Project_Camera) -> (out: Projected, cull: Cull) {
+	mean := [4]f32{p.pos.x, p.pos.y, p.pos.z, 1}
+	tv := cam.view * mean
+	clip := cam.proj * tv
+	// sandtable: tz >= -1e-4 || clip.w <= 0 -> discarded
+	if tv.z >= -1e-4 || clip.w <= 0 do return out, .Behind
+	depth := clip.z / clip.w
+	if depth < 0 || depth > 1 do return out, .Near_Far
+
+	sigma := covariance(p)
+	W := matrix[3, 3]f32{
+		cam.view[0, 0], cam.view[0, 1], cam.view[0, 2],
+		cam.view[1, 0], cam.view[1, 1], cam.view[1, 2],
+		cam.view[2, 0], cam.view[2, 1], cam.view[2, 2],
+	}
+	Sv := W * sigma * transpose_3(W)
+
+	fx := cam.proj[0, 0] * cam.screen.x * 0.5
+	fy := cam.proj[1, 1] * cam.screen.y * 0.5
+	tz := tv.z
+	J00, J02, J11, J12: f32
+	if cam.ortho {
+		J00, J02 = fx, 0
+		J11, J12 = fy, 0
+	} else {
+		J00, J02 = fx / tz, -fx * tv.x / (tz * tz)
+		J11, J12 = fy / tz, -fy * tv.y / (tz * tz)
+	}
+	// J Σv Jᵀ with J = [[J00, 0, J02], [0, J11, J12]]
+	c00 := J00 * J00 * Sv[0, 0] + 2 * J00 * J02 * Sv[0, 2] + J02 * J02 * Sv[2, 2]
+	c01 := J00 * J11 * Sv[0, 1] + J00 * J12 * Sv[0, 2] + J02 * J11 * Sv[2, 1] + J02 * J12 * Sv[2, 2]
+	c11 := J11 * J11 * Sv[1, 1] + 2 * J11 * J12 * Sv[1, 2] + J12 * J12 * Sv[2, 2]
+	c00 += 0.3
+	c11 += 0.3
+	det := c00 * c11 - c01 * c01
+	if det < 1e-6 do det = 1e-6
+	inv := 1 / det
+	out.conic = {c11 * inv, -c01 * inv, c00 * inv}
+
+	mid := 0.5 * (c00 + c11)
+	disc := max(0, mid * mid - det)
+	radius := clamp(3 * math.sqrt(mid + math.sqrt(disc)), 0.5, 1024)
+
+	out.ndc = {clip.x / clip.w, clip.y / clip.w}
+	// Off screen: the quad's pixel square misses the target entirely.
+	half := cam.screen * 0.5
+	px := [2]f32{out.ndc.x * half.x, out.ndc.y * half.y}
+	if abs(px.x) - radius > half.x || abs(px.y) - radius > half.y do return out, .Off_Screen
+
+	out.radius = radius
+	out.rgba = p.rgba
+	out.depth = depth
+	return out, .Visible
+}
+
+@(private = "file")
+transpose_3 :: proc(m: matrix[3, 3]f32) -> matrix[3, 3]f32 {
+	return matrix[3, 3]f32{
+		m[0, 0], m[1, 0], m[2, 0],
+		m[0, 1], m[1, 1], m[2, 1],
+		m[0, 2], m[1, 2], m[2, 2],
+	}
+}
+
+// Back-to-front sort key: larger view depth first. View depth is positive
+// in front of the camera, so its IEEE bits order like unsigned integers;
+// inverting them makes an ascending sort put the farthest first. The sort
+// pass (step 4) decides how many of these bits it sorts on.
+depth_key :: proc(view_depth: f32) -> u32 {
+	return ~transmute(u32)max(view_depth, 0)
+}
