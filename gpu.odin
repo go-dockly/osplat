@@ -44,7 +44,8 @@ Gpu_Options :: struct {
 	vsync: bool,
 }
 
-gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options) -> (g: Gpu, ok: bool) {
+// width, height: the surface's size in pixels (main's surface_size).
+gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i32) -> (g: Gpu, ok: bool) {
 	g_ctx = context
 
 	// wgpu-native's own log: warnings and errors that never reach a callback
@@ -183,7 +184,7 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options) -> (g: Gpu, ok: b
 	alpha := caps.alphaModes[0] if caps.alphaModeCount > 0 else wgpu.CompositeAlphaMode.Auto
 	for i in 0 ..< caps.alphaModeCount do if caps.alphaModes[i] == .Opaque do alpha = .Opaque
 
-	fw, fh := glfw.GetFramebufferSize(window)
+	fw, fh := width, height
 	g.config = {
 		device      = g.device,
 		usage       = {.RenderAttachment},

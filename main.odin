@@ -2,9 +2,10 @@ package main
 
 // splatview: the wgpu Gaussian-splat viewer prototype (see README.md).
 //
-// Step 1 of the plan: window, device, frame loop, orbit camera and a frame-time
-// readout. What it draws is a ground grid and the three axes, there only to
-// show the camera and the uniform path work; splats replace them from step 2.
+// Steps 1-2 of the plan: window, device, frame loop, orbit camera, a
+// frame-time readout, and a .ply loaded, packed and uploaded to one storage
+// buffer. Splats are drawn as points at their centres until the project and
+// draw passes exist; the grid and axes stay to show the camera.
 
 import "core:fmt"
 import "core:os"
@@ -30,10 +31,11 @@ Options :: struct {
 	vsync:         bool,
 	hidpi:         bool,
 	seconds:       f64, // > 0: quit after this long and print the summary
+	path:          string, // the .ply; none: the grid alone
 }
 
 usage :: proc() {
-	fmt.eprintln(`usage: splatview [flags]
+	fmt.eprintln(`usage: splatview [flags] [cloud.ply]
   --size WxH     window size in points, default 1280x720
   --vsync        cap at the display's refresh (default: uncapped, to measure)
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
@@ -68,8 +70,11 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 		case "-h", "--help":
 			return o, false
 		case:
-			fmt.eprintfln("unknown flag %q", a)
-			return o, false
+			if len(a) > 0 && a[0] == '-' || o.path != "" {
+				fmt.eprintfln("unknown flag or second file %q", a)
+				return o, false
+			}
+			o.path = a
 		}
 	}
 	return o, true
@@ -80,14 +85,36 @@ Input :: struct {
 	scroll_y: f32,
 	resized:  bool,
 	reset:    bool,
+	grid:     bool, // G toggles it
 }
-input: Input
+input := Input{grid = true}
 
 main :: proc() {
 	opts, ok := parse_options(os.args[1:])
 	if !ok {
 		usage()
 		os.exit(2)
+	}
+
+	// Load first: a bad file should fail before a window opens, and the
+	// window should not sit frozen for the seconds a big file takes.
+	cloud: []cpu.Packed_Splat
+	info: cpu.Load_Info
+	if opts.path != "" {
+		err: cpu.Ply_Error
+		detail: string
+		cloud, info, err, detail = cpu.load_ply(opts.path)
+		if err != .None {
+			fmt.eprintfln("%s: %v %s", opts.path, err, detail)
+			os.exit(1)
+		}
+		h := info.header
+		fmt.printfln(
+			"load: %d splats in the file, %d properties (%d bytes each), %d kept; dropped %d transparent, %d not finite; %.2f s (%.0f MB/s)",
+			h.count, h.properties, h.stride, info.kept, info.dropped[.Transparent], info.dropped[.Not_Finite],
+			info.seconds, f64(info.file_bytes) / 1e6 / max(info.seconds, 1e-9),
+		)
+		fmt.printfln("bounds: centre %.2f, extent %.2f m (2nd-98th percentile, RUB)", info.center, info.extent)
 	}
 
 	if !glfw.Init() {
@@ -97,11 +124,6 @@ main :: proc() {
 	defer glfw.Terminate()
 
 	glfw.WindowHint(glfw.CLIENT_API, glfw.NO_API) // wgpu owns the surface, no GL context
-	// raylib (and so sandtable) turns the Retina framebuffer off unless asked
-	// for HIGHDPI: a 1280 x 720 window there is 1280 x 720 pixels. Match it, or
-	// the prototype would shade four times the pixels and the comparison would
-	// be unfair to it.
-	glfw.WindowHint(glfw.COCOA_RETINA_FRAMEBUFFER, b32(opts.hidpi))
 	window := glfw.CreateWindow(opts.width, opts.height, "splatview", nil, nil)
 	if window == nil {
 		fmt.eprintln("glfw: no window")
@@ -118,10 +140,12 @@ main :: proc() {
 			glfw.SetWindowShouldClose(w, true)
 		case glfw.KEY_R:
 			input.reset = true
+		case glfw.KEY_G:
+			input.grid = !input.grid
 		}
 	})
 
-	g, gpu_ok := gpu_init(window, {vsync = opts.vsync})
+	g, gpu_ok := gpu_init(window, {vsync = opts.vsync}, surface_size(window, opts.hidpi))
 	if !gpu_ok do os.exit(1)
 	defer gpu_destroy(&g)
 
@@ -129,10 +153,20 @@ main :: proc() {
 	if !scene_ok do os.exit(1)
 	defer grid_destroy(&scene)
 
-	// No cloud yet: frame a 10 m scene around the origin, as sandtable frames
-	// a capture of that size.
-	EXTENT :: f32(10)
-	cam := cpu.orbit_frame({0, 0, 0}, EXTENT)
+	splats: Splats
+	if len(cloud) > 0 {
+		splats_ok: bool
+		splats, splats_ok = splats_init(&g, cloud, scene.uniforms)
+		if !splats_ok do os.exit(1)
+		delete(cloud) // the GPU has its copy
+	}
+	defer splats_destroy(&splats)
+
+	// Frame the cloud as sandtable's frame_camera does; with no cloud, a
+	// 10 m scene around the origin.
+	center, extent := cpu.Vec3{}, f32(10)
+	if splats.count > 0 do center, extent = info.center, info.extent
+	cam := cpu.orbit_frame(center, extent)
 
 	frames_ms := make([dynamic]f64, 0, 1 << 16)
 	defer delete(frames_ms)
@@ -162,7 +196,7 @@ main :: proc() {
 		// ---- input --------------------------------------------------------
 		if input.resized {
 			input.resized = false
-			gpu_resize(&g, glfw.GetFramebufferSize(window))
+			gpu_resize(&g, surface_size(window, opts.hidpi))
 		}
 		cx, cy := glfw.GetCursorPos(window)
 		if glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS {
@@ -175,7 +209,7 @@ main :: proc() {
 		}
 		if input.reset {
 			input.reset = false
-			cam = cpu.orbit_frame({0, 0, 0}, EXTENT)
+			cam = cpu.orbit_frame(center, extent)
 		}
 
 		// ---- readout ------------------------------------------------------
@@ -184,17 +218,17 @@ main :: proc() {
 			s := cpu.rolling_summary(&recent)
 			cpu.rolling_clear(&recent)
 			title := fmt.ctprintf(
-				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %dx%d %v  %v  |  %d errors",
-				s.mean_fps, s.mean_ms, s.p95_ms, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
+				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %.2f M splats  |  %dx%d %v  %v  |  %d errors",
+				s.mean_fps, s.mean_ms, s.p95_ms, f64(splats.count) / 1e6, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
 			)
 			glfw.SetWindowTitle(window, title)
 		}
 
 		// ---- frame --------------------------------------------------------
 		w, h := f32(g.config.width), f32(g.config.height)
-		near, far := cpu.clip_planes(EXTENT, false, 0)
+		near, far := cpu.clip_planes(extent, false, 0)
 		view_proj := cpu.perspective(cam.fovy_deg, w / h, near, far) * cpu.orbit_view(cam)
-		render_frame(&g, &scene, view_proj, window)
+		render_frame(&g, &scene, &splats, view_proj, window, opts.hidpi)
 	}
 
 	s := cpu.summarize(frames_ms[:])
@@ -206,7 +240,21 @@ main :: proc() {
 	wgpu.DevicePoll(g.device, true) // let in-flight work finish before releasing
 }
 
-render_frame :: proc(g: ^Gpu, scene: ^Grid, view_proj: cpu.Mat4, window: glfw.WindowHandle) {
+// The size the surface renders at. sandtable is raylib on OpenGL without
+// HIGHDPI, so a 1280 x 720 window there is 1280 x 720 pixels, scaled up by the
+// compositor on a Retina screen. GLFW's COCOA_RETINA_FRAMEBUFFER hint cannot
+// give the same here: it only applies to OpenGL views, and GetFramebufferSize
+// reports the backing pixels (2560 x 1440) whatever it says. With Metal the
+// drawable is the size the surface is configured to, and Core Animation
+// stretches it over the window, so configuring it at the window's size in
+// points gives raylib's behaviour. Resizes and moves to another display both
+// arrive through the framebuffer-size callback and come back here.
+surface_size :: proc(window: glfw.WindowHandle, hidpi: bool) -> (w, h: i32) {
+	if hidpi do return glfw.GetFramebufferSize(window)
+	return glfw.GetWindowSize(window)
+}
+
+render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, view_proj: cpu.Mat4, window: glfw.WindowHandle, hidpi: bool) {
 	st := wgpu.SurfaceGetCurrentTexture(g.surface)
 	switch st.status {
 	case .SuccessOptimal, .SuccessSuboptimal:
@@ -214,7 +262,7 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, view_proj: cpu.Mat4, window: glfw.Wi
 		// The surface changed under us (resize, display switch): reconfigure,
 		// skip this frame.
 		if st.texture != nil do wgpu.TextureRelease(st.texture)
-		gpu_resize(g, glfw.GetFramebufferSize(window))
+		gpu_resize(g, surface_size(window, hidpi))
 		return
 	case .Occluded:
 		return
@@ -243,7 +291,8 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, view_proj: cpu.Mat4, window: glfw.Wi
 			clearValue = {f64(bg.r) / 255, f64(bg.g) / 255, f64(bg.b) / 255, 1},
 		},
 	})
-	grid_draw(scene, pass)
+	if input.grid do grid_draw(scene, pass)
+	splats_draw(splats, pass)
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)
 
