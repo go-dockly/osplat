@@ -2,7 +2,7 @@
 
 A standalone Gaussian-splat viewer on WebGPU (`vendor:wgpu`, Metal on macOS), built to measure whether sandtable should move off raylib / OpenGL. It shares no code with sandtable: the projection is ported from sandtable's `app/splat.odin`, and the cameras copy sandtable's controls and conventions so both programs can be pointed at the same view.
 
-Status: **step 3 of 7**: window, device, frame loop, orbit camera, frame-time readout; a `.ply` streamed, converted, packed and uploaded; the project pass on the GPU every frame, checked against a CPU port of sandtable's vertex shader; GPU time per pass. What is drawn is still one point per splat at its centre: the sort and the Gaussian draw are steps 4 and 5.
+Status: **steps 1-3 and 5 of 7**: window, device, frame loop, orbit camera, frame-time readout; a `.ply` streamed, converted, packed and uploaded; the project pass on the GPU every frame, checked against a CPU port of sandtable's vertex shader; the Gaussian draw (soft and crisp) of the visible splats by drawIndirect; GPU time per pass. The draw came before the sort (step 4) because it decides the budget: until the sort exists, soft splats blend in the order the project pass wrote them, which is wrong where they overlap but costs the same.
 
 ## Setup
 
@@ -40,6 +40,8 @@ Without a file it shows the grid alone.
 | `--vsync` | cap at the display's refresh. Default is uncapped (Immediate, else Mailbox), so frame times measure the renderer |
 | `--hidpi` | render at Retina resolution. Default is one pixel per point, as raylib does without `FLAG_WINDOW_HIGHDPI`: a 1280 x 720 window is 1280 x 720 pixels in both programs, scaled up by the compositor. The surface is configured at the window's size in points; GLFW's Retina hint does nothing for a Metal surface |
 | `--seconds S` | quit after S seconds and print the summary |
+| `--draw MODE` | `gaussians` (default), `points` (one point per splat, all of them) or `none` (project only): comparing frame times between modes measures the draw |
+| `--crisp` | start in sandtable's crisp mode |
 | `--check` | before the first frame, compare the project pass with the CPU reference for three cameras (see *Project pass*) |
 
 | Key / mouse | Does |
@@ -48,6 +50,8 @@ Without a file it shows the grid alone.
 | wheel | zoom 10% per notch, vertical only (as sandtable) |
 | `R` | reset the camera |
 | `G` | grid and axes on / off |
+| `P` | next draw mode: Gaussians, points, none |
+| `C` | soft / crisp |
 | `Esc`, `Q` | quit |
 
 ## Loading
@@ -94,12 +98,23 @@ check orbit    visible gpu 1000000 cpu 1000000 (+0)  |  65536 compared: ndc 6.0e
 
 Changing the 0.3 px² filter to 0.31 in the shader alone is enough to print `MISMATCH` for all three.
 
+## Draw
+
+`draw.odin`: one quad per visible splat, a 4-vertex strip, by `drawIndirect` on the arguments the project pass counted into, so the CPU never learns the visible count. Instance i reads `projected[values[i]]`; the sort will reorder `values`. The shaders are sandtable's with the per-splat work already done:
+
+| Mode | Fragment | State |
+|------|----------|-------|
+| soft | power = -½(a x² + c y²) - b x y; discard if power > 0; alpha = exp(power) × opacity, discard under 1/255; premultiplied | blend ONE, ONE_MINUS_SRC_ALPHA; no depth test or write |
+| crisp | discard if power < -1.125 (1.5 σ) or opacity < 0.35; opaque | depth test LESS and write |
+
+sandtable tests soft splats against depth so GLB objects drawn first hide them; there are none here, so the soft pipeline skips the test.
+
 ## GPU times
 
-With timestamp queries (the M4 Pro has them) each pass is timed on the GPU: the times are resolved into one of four small buffers and read a frame or two later, so no frame waits for them. The title shows the last half second, the exit prints a line:
+With timestamp queries (the M4 Pro has them) each pass is timed on the GPU: the times are resolved into one of four small buffers and read a frame or two later, so no frame waits for them. A pair whose end is not after its begin is counted as invalid and left out: on the M4 Pro the render pass's pair came back like that in over half the frames, so the draw's own GPU time may be missing or partial. `--draw none` and `--draw points` give it by difference of frame times instead. The title shows the last half second, the exit prints a line:
 
 ```
-gpu: 760 frames timed  project mean … ms  p50 …  p95 …  max …  |  draw (grid and 8.54 M points) mean … ms …  |  … M visible at the end
+gpu: project 760 timed (0 invalid)  mean … ms  p50 …  p95 …  max …  |  draw Gaussians at the end: … timed (… invalid)  mean … ms …  |  … M visible at the end
 ```
 
 ## Synthetic clouds
@@ -145,6 +160,7 @@ Frame time is the wall clock between presents, and p50 / p95 / p99 use the same 
 | `grid.odin` | the grid and axes: one pipeline, one uniform buffer | on the Mac |
 | `splats.odin` | the splat storage buffer and its upload; for now the point pipeline that draws the centres | on the Mac |
 | `project.odin` | the project pass, GPU timing, `--check` | `--check` |
+| `draw.odin` | the Gaussian draw, soft and crisp, and the depth target | on the Mac |
 | `tools/synth/` | the synthetic scene generator | |
 | `main.odin` | flags, window, input, frame loop, readout | on the Mac |
 

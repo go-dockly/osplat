@@ -8,8 +8,9 @@ package main
 //   keys[slot]       back-to-front depth key (cpu.depth_key)
 //   values[slot]     slot, the payload the sort will permute
 //   src[slot]        the splat's index, only with --check
-// The sort (step 4) orders keys/values; the draw (step 5) reads projected
-// through them, `counter` splats in all.
+// The sort (step 4) orders keys/values; the draw (draw.odin) reads projected
+// through them. The count of survivors is the instance count of the draw's
+// indirect arguments (`args`), so the CPU never needs to know it.
 
 import "core:fmt"
 import "core:math"
@@ -47,7 +48,14 @@ struct Projected {
 @group(0) @binding(3) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(4) var<storage, read_write> values: array<u32>;
 @group(0) @binding(5) var<storage, read_write> src: array<u32>;
-@group(0) @binding(6) var<storage, read_write> counter: atomic<u32>;
+// drawIndirect's arguments; the pass counts into instance_count
+struct Draw_Args {
+	vertex_count: u32,
+	instance_count: atomic<u32>,
+	first_vertex: u32,
+	first_instance: u32,
+}
+@group(0) @binding(6) var<storage, read_write> args: Draw_Args;
 
 // sandtable's quat_mat, column by column
 fn quat_mat(q: vec4<f32>) -> mat3x3<f32> {
@@ -127,7 +135,7 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 	let px = abs(ndc * half);
 	if (px.x - radius > half.x || px.y - radius > half.y) { return; }
 
-	let slot = atomicAdd(&counter, 1u);
+	let slot = atomicAdd(&args.instance_count, 1u);
 	projected[slot] = Projected(ndc, c11 * inv, -c01 * inv, c00 * inv, radius, s.rgba, depth);
 	keys[slot] = ~bitcast<u32>(max(-tz, 0.0));
 	values[slot] = slot;
@@ -154,7 +162,7 @@ Project :: struct {
 	keys:      wgpu.Buffer,
 	values:    wgpu.Buffer,
 	src:       wgpu.Buffer,
-	counter:   wgpu.Buffer, // one u32, cleared every frame
+	args:      wgpu.Buffer, // drawIndirect arguments: 4 vertices, `visible` instances; reset every frame
 	module:    wgpu.ShaderModule,
 	pipeline:  wgpu.ComputePipeline,
 	layout:    wgpu.BindGroupLayout,
@@ -175,7 +183,7 @@ project_init :: proc(g: ^Gpu, s: ^Splats) -> (p: Project, ok: bool) {
 	p.keys = wgpu.DeviceCreateBuffer(g.device, &{label = "keys", usage = {.Storage, .CopySrc}, size = n * 4})
 	p.values = wgpu.DeviceCreateBuffer(g.device, &{label = "values", usage = {.Storage, .CopySrc}, size = n * 4})
 	p.src = wgpu.DeviceCreateBuffer(g.device, &{label = "src", usage = {.Storage, .CopySrc}, size = n * 4})
-	p.counter = wgpu.DeviceCreateBuffer(g.device, &{label = "visible counter", usage = {.Storage, .CopySrc, .CopyDst}, size = 16})
+	p.args = wgpu.DeviceCreateBuffer(g.device, &{label = "draw args", usage = {.Storage, .Indirect, .CopySrc, .CopyDst}, size = 16})
 
 	p.module = wgpu.DeviceCreateShaderModule(g.device, &{
 		label = "project.wgsl",
@@ -197,7 +205,7 @@ project_init :: proc(g: ^Gpu, s: ^Splats) -> (p: Project, ok: bool) {
 		{binding = 3, buffer = p.keys, size = n * 4},
 		{binding = 4, buffer = p.values, size = n * 4},
 		{binding = 5, buffer = p.src, size = n * 4},
-		{binding = 6, buffer = p.counter, size = 4},
+		{binding = 6, buffer = p.args, size = 16},
 	}
 	p.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "project", layout = p.layout, entryCount = len(entries), entries = &entries[0]})
 	return p, true
@@ -215,11 +223,17 @@ project_set_camera :: proc(g: ^Gpu, p: ^Project, cam: cpu.Project_Camera, debug:
 		debug  = u32(debug),
 	}
 	wgpu.QueueWriteBuffer(g.queue, p.params, 0, &params, size_of(params))
+	// A quad as a 4-vertex strip, no instances yet: the pass counts them.
+	// Queue writes land before the next submit, so this resets every frame.
+	reset := [4]u32{4, 0, 0, 0}
+	wgpu.QueueWriteBuffer(g.queue, p.args, 0, &reset, size_of(reset))
 }
 
-// Records the counter reset and the pass. `timer` may be nil.
+// Where the visible count sits in `args`.
+VISIBLE_OFFSET :: 4
+
+// Records the pass; project_set_camera has reset the count. `timer` may be nil.
 project_encode :: proc(p: ^Project, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
-	wgpu.CommandEncoderClearBuffer(enc, p.counter, 0, 16)
 	ts: wgpu.PassTimestampWrites
 	desc := wgpu.ComputePassDescriptor{label = "project"}
 	if timer != nil && timer.queries != nil {
@@ -248,7 +262,7 @@ project_destroy :: proc(p: ^Project) {
 	if p.layout != nil do wgpu.BindGroupLayoutRelease(p.layout)
 	if p.pipeline != nil do wgpu.ComputePipelineRelease(p.pipeline)
 	if p.module != nil do wgpu.ShaderModuleRelease(p.module)
-	for b in ([]wgpu.Buffer{p.params, p.projected, p.keys, p.values, p.src, p.counter}) {
+	for b in ([]wgpu.Buffer{p.params, p.projected, p.keys, p.values, p.src, p.args}) {
 		if b != nil {
 			wgpu.BufferDestroy(b)
 			wgpu.BufferRelease(b)
@@ -279,6 +293,7 @@ Gpu_Timer :: struct {
 	slots:       [TIMER_RING]Timer_Slot,
 	period_ns:   f32,
 	use_slot:    int, // -1: this frame is not timed
+	invalid_project, invalid_draw: int, // samples whose end was not after their begin
 	// latest values, and per-pass history for the summary
 	project_ms:  f64,
 	draw_ms:     f64,
@@ -305,7 +320,7 @@ timer_init :: proc(g: ^Gpu, t: ^Gpu_Timer) {
 
 // After the passes: resolve the queries and copy them, with the counter, to
 // a free readback buffer.
-timer_encode :: proc(t: ^Gpu_Timer, enc: wgpu.CommandEncoder, counter: wgpu.Buffer) {
+timer_encode :: proc(t: ^Gpu_Timer, enc: wgpu.CommandEncoder, args: wgpu.Buffer) {
 	t.use_slot = -1
 	if t.queries == nil do return
 	for s, i in t.slots do if !s.pending {
@@ -316,7 +331,7 @@ timer_encode :: proc(t: ^Gpu_Timer, enc: wgpu.CommandEncoder, counter: wgpu.Buff
 	wgpu.CommandEncoderResolveQuerySet(enc, t.queries, 0, TIMER_QUERIES, t.resolve, 0)
 	dst := t.slots[t.use_slot].buffer
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, t.resolve, 0, dst, 0, TIMER_QUERIES * 8)
-	if counter != nil do wgpu.CommandEncoderCopyBufferToBuffer(enc, counter, 0, dst, TIMER_QUERIES * 8, 4)
+	if args != nil do wgpu.CommandEncoderCopyBufferToBuffer(enc, args, VISIBLE_OFFSET, dst, TIMER_QUERIES * 8, 4)
 }
 
 // After the submit: ask for the buffer; the callback fills in the times.
@@ -340,17 +355,22 @@ on_timer_mapped :: proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, 
 	t.visible = data[2 * TIMER_QUERIES]
 	wgpu.BufferUnmap(s.buffer)
 
-	ms :: proc(a, b: u64, period: f32) -> f64 {
-		if b <= a do return 0 // reordered or reset ticks: not a time
-		return f64(b - a) * f64(period) / 1e6
+	// On the M4 Pro the render pass's pair came back with end <= begin in
+	// over half the frames; such a pair is not a time. It is counted, not
+	// recorded as 0, which is what made the draw read p50 0.00 ms.
+	if ticks[1] > ticks[0] {
+		t.project_ms = f64(ticks[1] - ticks[0]) * f64(t.period_ns) / 1e6
+		cpu.rolling_push(&t.recent_project, t.project_ms)
+		if t.record do append(&t.project_all, t.project_ms)
+	} else if t.record {
+		t.invalid_project += 1
 	}
-	t.project_ms = ms(ticks[0], ticks[1], t.period_ns)
-	t.draw_ms = ms(ticks[2], ticks[3], t.period_ns)
-	cpu.rolling_push(&t.recent_project, t.project_ms)
-	cpu.rolling_push(&t.recent_draw, t.draw_ms)
-	if t.record {
-		append(&t.project_all, t.project_ms)
-		append(&t.draw_all, t.draw_ms)
+	if ticks[3] > ticks[2] {
+		t.draw_ms = f64(ticks[3] - ticks[2]) * f64(t.period_ns) / 1e6
+		cpu.rolling_push(&t.recent_draw, t.draw_ms)
+		if t.record do append(&t.draw_all, t.draw_ms)
+	} else if t.record {
+		t.invalid_draw += 1
 	}
 }
 
@@ -390,7 +410,7 @@ project_check :: proc(g: ^Gpu, p: ^Project, cloud: []cpu.Packed_Splat, cams: []c
 		project_set_camera(g, p, cam, debug = true)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		project_encode(p, enc, nil)
-		wgpu.CommandEncoderCopyBufferToBuffer(enc, p.counter, 0, rb, 0, 16)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, p.args, 0, rb, 0, 16)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, p.projected, 0, rb, 16, k * size_of(cpu.Projected))
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, p.src, 0, rb, 16 + k * size_of(cpu.Projected), k * 4)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, p.keys, 0, rb, 16 + k * size_of(cpu.Projected) + k * 4, k * 4)
@@ -410,7 +430,7 @@ project_check :: proc(g: ^Gpu, p: ^Project, cloud: []cpu.Packed_Splat, cams: []c
 			return false
 		}
 		bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
-		gpu_visible := (^u32)(&bytes[0])^
+		gpu_visible := (^u32)(&bytes[VISIBLE_OFFSET])^
 		n := min(u64(gpu_visible), k)
 		got := ([^]cpu.Projected)(&bytes[16])[:n]
 		src := ([^]u32)(&bytes[16 + k * size_of(cpu.Projected)])[:n]

@@ -103,6 +103,8 @@ grid_init :: proc(g: ^Gpu) -> (s: Grid, ok: bool) {
 			targets = &wgpu.ColorTargetState{format = g.config.format, writeMask = wgpu.ColorWriteMaskFlags_All},
 		},
 		primitive = {topology = .LineList},
+		// the render pass has a depth target (crisp splats); this ignores it
+		depthStencil = &{format = DEPTH_FORMAT, depthWriteEnabled = .False, depthCompare = .Always, stencilFront = {compare = .Always}, stencilBack = {compare = .Always}},
 		multisample = {count = 1, mask = 0xFFFFFFFF},
 	})
 	if s.pipeline == nil {

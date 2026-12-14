@@ -26,6 +26,15 @@ BACKGROUND :: [4]u8{16, 14, 20, 255}
 READOUT_EVERY :: 500 * time.Millisecond
 WARM_UP :: time.Second
 
+// What the render pass draws of the splats. Comparing frame times between
+// the modes measures the draw when the GPU's own render-pass timestamps
+// cannot be trusted (see project.odin, on_timer_mapped).
+Draw_Mode :: enum {
+	Gaussians, // the real draw: one quad per visible splat
+	Points,    // one point per splat, all of them (the step 2 stand-in)
+	None,      // project only
+}
+
 Options :: struct {
 	width, height: i32,
 	vsync:         bool,
@@ -33,6 +42,8 @@ Options :: struct {
 	seconds:       f64, // > 0: quit after this long and print the summary
 	path:          string, // the .ply; none: the grid alone
 	check:         bool,   // compare the project pass with the CPU reference at start
+	draw:          Draw_Mode,
+	crisp:         bool,
 }
 
 usage :: proc() {
@@ -41,7 +52,9 @@ usage :: proc() {
   --vsync        cap at the display's refresh (default: uncapped, to measure)
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
   --seconds S    quit after S seconds and print the frame-time summary
-  --check        compare the GPU project pass with the CPU reference for three cameras, then run`)
+  --check        compare the GPU project pass with the CPU reference for three cameras, then run
+  --draw MODE    gaussians (default), points or none: what is drawn of the splats
+  --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)`)
 }
 
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
@@ -60,6 +73,16 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.hidpi = true
 		case "--check":
 			o.check = true
+		case "--crisp":
+			o.crisp = true
+		case "--draw":
+			v := next(args, &i) or_return
+			switch v {
+			case "gaussians": o.draw = .Gaussians
+			case "points":    o.draw = .Points
+			case "none":      o.draw = .None
+			case:             return o, false
+			}
 		case "--size":
 			v := next(args, &i) or_return
 			parts := strings.split(v, "x", context.temp_allocator)
@@ -90,6 +113,8 @@ Input :: struct {
 	resized:  bool,
 	reset:    bool,
 	grid:     bool, // G toggles it
+	cycle:    bool, // P: next draw mode
+	crisp:    bool, // C toggles it
 }
 input := Input{grid = true}
 
@@ -146,6 +171,10 @@ main :: proc() {
 			input.reset = true
 		case glfw.KEY_G:
 			input.grid = !input.grid
+		case glfw.KEY_P:
+			input.cycle = true
+		case glfw.KEY_C:
+			input.crisp = !input.crisp
 		}
 	})
 
@@ -172,6 +201,18 @@ main :: proc() {
 		if !project_ok do os.exit(1)
 	}
 	defer project_destroy(&project)
+
+	draw: Draw
+	if project.pipeline != nil {
+		draw_ok: bool
+		draw, draw_ok = draw_init(&g, &project)
+		if !draw_ok do os.exit(1)
+	}
+	defer draw_destroy(&draw)
+	depth: Depth
+	defer depth_destroy(&depth)
+	mode := opts.draw
+	input.crisp = opts.crisp
 
 	timer: Gpu_Timer
 	timer_init(&g, &timer)
@@ -229,6 +270,13 @@ main :: proc() {
 			cpu.orbit_zoom(&cam, input.scroll_y)
 			input.scroll_y = 0
 		}
+		if input.cycle {
+			input.cycle = false
+			mode = Draw_Mode((int(mode) + 1) % len(Draw_Mode))
+			// the readout's half-second window would mix two modes
+			cpu.rolling_clear(&recent)
+			cpu.rolling_clear(&timer.recent_draw)
+		}
 		if input.reset {
 			input.reset = false
 			cam = cpu.orbit_frame(center, extent)
@@ -244,8 +292,8 @@ main :: proc() {
 			cpu.rolling_clear(&timer.recent_project)
 			cpu.rolling_clear(&timer.recent_draw)
 			title := fmt.ctprintf(
-				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  gpu project %.2f  draw %.2f ms  |  %.2f of %.2f M visible  |  %dx%d %v  %v  |  %d errors",
-				s.mean_fps, s.mean_ms, s.p95_ms, gp.mean_ms, gd.mean_ms, f64(timer.visible) / 1e6, f64(splats.count) / 1e6, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
+				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %v%s  |  gpu project %.2f  draw %.2f ms  |  %.2f of %.2f M visible  |  %dx%d %v  %v  |  %d errors",
+				s.mean_fps, s.mean_ms, s.p95_ms, mode, " crisp" if input.crisp && mode == .Gaussians else "", gp.mean_ms, gd.mean_ms, f64(timer.visible) / 1e6, f64(splats.count) / 1e6, g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
 			)
 			glfw.SetWindowTitle(window, title)
 		}
@@ -261,9 +309,11 @@ main :: proc() {
 			far    = far,
 		}
 		if project.pipeline != nil do project_set_camera(&g, &project, pcam, debug = false)
+		if draw.soft != nil do draw_set_frame(&g, &draw, pcam.screen)
+		depth_ensure(&g, &depth)
 		timer.record = time.tick_diff(start, now) > WARM_UP
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
-		switch render_frame(&g, &scene, &splats, &project, &timer, pcam.proj * pcam.view, window, opts.hidpi) {
+		switch render_frame(&g, &scene, &splats, &project, &draw, &depth, &timer, mode, input.crisp, pcam.proj * pcam.view, window, opts.hidpi) {
 		case .Presented:
 			t := time.tick_now()
 			if last_present != {} {
@@ -293,8 +343,9 @@ main :: proc() {
 		sp := cpu.summarize(timer.project_all[:])
 		sd := cpu.summarize(timer.draw_all[:])
 		fmt.printfln(
-			"gpu: %d frames timed  project mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  draw (grid and %.2f M points) mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  %.2f M visible at the end",
-			sp.frames, sp.mean_ms, sp.p50_ms, sp.p95_ms, sp.max_ms, f64(splats.count) / 1e6, sd.mean_ms, sd.p50_ms, sd.p95_ms, sd.max_ms, f64(timer.visible) / 1e6,
+			"gpu: project %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  draw %v%s at the end: %d timed (%d invalid)  mean %.2f ms  p50 %.2f  p95 %.2f  max %.2f  |  %.2f M visible at the end",
+			sp.frames, timer.invalid_project, sp.mean_ms, sp.p50_ms, sp.p95_ms, sp.max_ms,
+			mode, " crisp" if input.crisp && mode == .Gaussians else "", sd.frames, timer.invalid_draw, sd.mean_ms, sd.p50_ms, sd.p95_ms, sd.max_ms, f64(timer.visible) / 1e6,
 		)
 	}
 	if skipped.occluded > 0 {
@@ -328,7 +379,7 @@ Frame_Result :: enum {
 	Reconfigured,
 }
 
-render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, timer: ^Gpu_Timer, view_proj: cpu.Mat4, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
+render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, draw: ^Draw, depth: ^Depth, timer: ^Gpu_Timer, mode: Draw_Mode, crisp: bool, view_proj: cpu.Mat4, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
 	st := wgpu.SurfaceGetCurrentTexture(g.surface)
 	switch st.status {
 	case .SuccessOptimal, .SuccessSuboptimal:
@@ -360,6 +411,12 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 	ts := wgpu.PassTimestampWrites{querySet = timer.queries, beginningOfPassWriteIndex = 2, endOfPassWriteIndex = 3}
 	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
 		timestampWrites = &ts if timer.queries != nil else nil,
+		depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{
+			view = depth.view,
+			depthLoadOp = .Clear,
+			depthStoreOp = .Discard,
+			depthClearValue = 1,
+		},
 		colorAttachmentCount = 1,
 		colorAttachments = &wgpu.RenderPassColorAttachment{
 			view       = target,
@@ -370,10 +427,14 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 		},
 	})
 	if input.grid do grid_draw(scene, pass)
-	splats_draw(splats, pass)
+	switch mode {
+	case .Gaussians: draw_encode(draw, pass, crisp)
+	case .Points:    splats_draw(splats, pass)
+	case .None:
+	}
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)
-	timer_encode(timer, enc, project.counter)
+	timer_encode(timer, enc, project.args)
 
 	cmd := wgpu.CommandEncoderFinish(enc, nil)
 	defer wgpu.CommandBufferRelease(cmd)
