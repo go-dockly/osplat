@@ -1,6 +1,6 @@
 # splatview: the wgpu viewer prototype
 
-A standalone Gaussian-splat viewer on WebGPU (`vendor:wgpu`, Metal on macOS), built to measure whether sandtable should move off raylib / OpenGL. It shares no code with `app/`: the projection is ported from `app/splat.odin`, and the cameras copy sandtable's controls and conventions so both programs can be pointed at the same view.
+A standalone Gaussian-splat viewer on WebGPU (`vendor:wgpu`, Metal on macOS), built to measure whether sandtable should move off raylib / OpenGL. It shares no code with sandtable: the projection is ported from sandtable's `app/splat.odin`, and the cameras copy sandtable's controls and conventions so both programs can be pointed at the same view.
 
 Status: **step 1 of 7**: window, device, frame loop, orbit camera, frame-time readout. It draws a ground grid and axes; splats come in step 2.
 
@@ -23,14 +23,14 @@ The debug build (`-define:WGPU_DEBUG=true`) is the one that reports validation e
 
 ## Run
 
-From the sandtable folder:
+From this folder:
 
 ```
-odin run viewer -out:viewer/splatview -define:WGPU_DEBUG=true                    # develop
-odin run viewer -out:viewer/splatview -o:speed -- --seconds 20                   # measure
+odin run . -out:splatview -define:WGPU_DEBUG=true                    # develop
+odin run . -out:splatview -o:speed -- --seconds 20                   # measure
 ```
 
-`-out:viewer/splatview` because Odin names the program after its folder, and a program called `viewer` can't sit beside the `viewer/` folder.
+`-out:splatview` names the program; without it Odin would call it after the folder, `owgpu`.
 
 | Flag | Does |
 |------|------|
@@ -75,11 +75,11 @@ Frame time is the wall clock between frame starts, and p50 / p95 / p99 use the s
 
 | File | Holds | Tests |
 |------|-------|-------|
-| `cpu/` | everything that runs without a GPU: the orbit camera (sandtable's controls), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test viewer/cpu` |
+| `cpu/` | everything that runs without a GPU: the orbit camera (sandtable's controls), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
 | `gpu.odin` | instance, adapter, limits, features, device, error callbacks, surface format and present mode | on the Mac |
 | `grid.odin` | the grid and axes: one pipeline, one uniform buffer | on the Mac |
 | `main.odin` | flags, window, input, frame loop, readout | on the Mac |
 
 ```
-odin test viewer/cpu   # 9: look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
+odin test cpu   # 9: look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
 ```

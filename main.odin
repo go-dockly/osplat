@@ -1,6 +1,6 @@
 package main
 
-// splatview: the wgpu Gaussian-splat viewer prototype (see README, "Viewer").
+// splatview: the wgpu Gaussian-splat viewer prototype (see README.md).
 //
 // Step 1 of the plan: window, device, frame loop, orbit camera and a frame-time
 // readout. What it draws is a ground grid and the three axes, there only to

@@ -1,2 +1,2 @@
-# odin build viewer -out:viewer/splatview
+# odin build . -out:splatview
 splatview
