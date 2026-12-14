@@ -27,6 +27,10 @@ Project_Camera :: struct {
 	near:   f32,
 	far:    f32,
 	ortho:  bool,
+	// The off-screen cull's box grows by this share of the half size on
+	// each side: sandtable's game camera sorts and draws what reaches its
+	// view plus CULL_MARGIN (0.3). 0: the target itself.
+	margin: f32,
 }
 
 // One visible splat after projection; the layout the GPU writes (32 bytes).
@@ -46,7 +50,9 @@ Cull :: enum {
 	Off_Screen, // the quad does not touch the target
 }
 
-project_splat :: proc(p: Packed_Splat, cam: Project_Camera) -> (out: Projected, cull: Cull) {
+// cull_off_screen false: the reproject pass (project.odin), which refreshes
+// splats already chosen and keeps them whether or not they reach the view.
+project_splat :: proc(p: Packed_Splat, cam: Project_Camera, cull_off_screen := true) -> (out: Projected, cull: Cull) {
 	mean := [4]f32{p.pos.x, p.pos.y, p.pos.z, 1}
 	tv := cam.view * mean
 	clip := cam.proj * tv
@@ -90,10 +96,12 @@ project_splat :: proc(p: Packed_Splat, cam: Project_Camera) -> (out: Projected, 
 	radius := clamp(3 * math.sqrt(mid + math.sqrt(disc)), 0.5, 1024)
 
 	out.ndc = {clip.x / clip.w, clip.y / clip.w}
-	// Off screen: the quad's pixel square misses the target entirely.
+	// Off screen: the quad's pixel square misses the target (and its
+	// margin) entirely.
 	half := cam.screen * 0.5
 	px := [2]f32{out.ndc.x * half.x, out.ndc.y * half.y}
-	if abs(px.x) - radius > half.x || abs(px.y) - radius > half.y do return out, .Off_Screen
+	reach := half * (1 + cam.margin)
+	if cull_off_screen && (abs(px.x) - radius > reach.x || abs(px.y) - radius > reach.y) do return out, .Off_Screen
 
 	out.radius = radius
 	out.rgba = p.rgba

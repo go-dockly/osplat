@@ -1,0 +1,124 @@
+package cpu
+
+// Pruning at load, to measure what fewer splats buy before deciding how to
+// make them fewer for good:
+//
+//   crop      keep the splats whose footprint (x, z) is inside a polygon, at
+//             any height: the cut around the property that sandtable's
+//             captures were given in an editor, without exporting a file.
+//             The polygon is in the viewer's frame (RUB, as sandtable's
+//             levels), picked in the game camera with K (see main.odin).
+//   keep F    of what is left, keep the share F that contributes most:
+//             opacity times the splat's footprint, the product of its two
+//             largest scales. The faint and the small go first.
+//
+// Both compact the array in place and keep the splats' order.
+
+import "core:slice"
+import "core:strconv"
+import "core:strings"
+
+// Even-odd rule on (x, z). Points exactly on an edge may fall either way.
+inside_footprint :: proc(poly: [][2]f32, x, z: f32) -> bool {
+	inside := false
+	n := len(poly)
+	for i, j := 0, n - 1; i < n; j, i = i, i + 1 {
+		a, b := poly[i], poly[j]
+		if (a.y > z) != (b.y > z) {
+			cross_x := a.x + (z - a.y) * (b.x - a.x) / (b.y - a.y)
+			if x < cross_x do inside = !inside
+		}
+	}
+	return inside
+}
+
+// Keeps the splats inside the polygon; returns the kept part of `splats`.
+crop :: proc(splats: []Packed_Splat, poly: [][2]f32) -> []Packed_Splat {
+	if len(poly) < 3 do return splats
+	kept := 0
+	for s in splats {
+		if inside_footprint(poly, s.pos.x, s.pos.z) {
+			splats[kept] = s
+			kept += 1
+		}
+	}
+	return splats[:kept]
+}
+
+// How much a splat shows: opacity times the area of its footprint, up to π.
+importance :: proc(s: Packed_Splat) -> f32 {
+	a, b, c := f32(s.scale[0]), f32(s.scale[1]), f32(s.scale[2])
+	smallest := min(a, b, c)
+	// the two largest of three: their product is the total over the smallest
+	two := a * b * c / smallest if smallest > 0 else max(a * b, b * c, a * c)
+	return f32(s.rgba >> 24) / 255 * two
+}
+
+// Keeps exactly ceil(fraction × n) splats, those of the highest importance,
+// in their order. Returns the kept part and the smallest importance kept.
+keep_most :: proc(splats: []Packed_Splat, fraction: f32) -> (kept: []Packed_Splat, threshold: f32) {
+	n := len(splats)
+	want := min(n, int(f64(fraction) * f64(n) + 0.999999))
+	if want >= n || n == 0 do return splats, 0
+	if want <= 0 do return splats[:0], max(f32)
+
+	scores := make([]f32, n)
+	defer delete(scores)
+	for s, i in splats do scores[i] = importance(s)
+	sorted := slice.clone(scores)
+	defer delete(sorted)
+	slice.sort(sorted)
+	threshold = sorted[n - want]
+	above := 0
+	for v in scores do if v > threshold do above += 1
+	ties := want - above // splats at exactly the threshold that still fit
+
+	k := 0
+	for s, i in splats {
+		v := scores[i]
+		if v > threshold || (v == threshold && ties > 0) {
+			if v == threshold do ties -= 1
+			splats[k] = s
+			k += 1
+		}
+	}
+	return splats[:k], threshold
+}
+
+// The height under most of the cloud: the q quantile of y over every 8th
+// splat. The ground plane that K picks on.
+height_quantile :: proc(splats: []Packed_Splat, q: f32) -> f32 {
+	if len(splats) == 0 do return 0
+	ys := make([dynamic]f32, 0, len(splats) / 8 + 1)
+	defer delete(ys)
+	for i := 0; i < len(splats); i += 8 do append(&ys, splats[i].pos.y)
+	slice.sort(ys[:])
+	return ys[int(q * f32(len(ys) - 1) + 0.5)]
+}
+
+// "x,z;x,z;x,z..." as K prints it: at least three points.
+parse_footprint :: proc(s: string, allocator := context.allocator) -> (poly: [][2]f32, ok: bool) {
+	parts := strings.split(s, ";", context.temp_allocator)
+	out := make([dynamic][2]f32, 0, len(parts), allocator)
+	for part in parts {
+		p := strings.trim_space(part)
+		if p == "" do continue
+		xz := strings.split(p, ",", context.temp_allocator)
+		if len(xz) != 2 {
+			delete(out)
+			return nil, false
+		}
+		x, xok := strconv.parse_f32(strings.trim_space(xz[0]))
+		z, zok := strconv.parse_f32(strings.trim_space(xz[1]))
+		if !xok || !zok {
+			delete(out)
+			return nil, false
+		}
+		append(&out, [2]f32{x, z})
+	}
+	if len(out) < 3 {
+		delete(out)
+		return nil, false
+	}
+	return out[:], true
+}

@@ -301,7 +301,7 @@ sort_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cam: cpu.Project_Camera) -> b
 		wgpu.BufferDestroy(rb)
 		wgpu.BufferRelease(rb)
 	}
-	project_set_camera(g, p, cam, debug = false)
+	project_set_camera(g, p, cam, write_src = false)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	project_encode(p, enc, nil)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.args, 0, rb, 0, 16)

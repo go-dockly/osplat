@@ -194,17 +194,18 @@ draw_destroy :: proc(d: ^Draw) {
 }
 
 // The depth target the render pass always has (crisp mode writes it; the
-// other pipelines carry a matching always-pass state). Recreated on resize.
+// other pipelines carry a matching always-pass state): the window's, or the
+// game camera's art target's. Recreated when the size changes.
 Depth :: struct {
 	texture: wgpu.Texture,
 	view:    wgpu.TextureView,
 	w, h:    u32,
 }
 
-depth_ensure :: proc(g: ^Gpu, d: ^Depth) {
-	if d.texture != nil && d.w == g.config.width && d.h == g.config.height do return
+depth_ensure :: proc(g: ^Gpu, d: ^Depth, w, h: u32) {
+	if d.texture != nil && d.w == w && d.h == h do return
 	depth_destroy(d)
-	d.w, d.h = g.config.width, g.config.height
+	d.w, d.h = w, h
 	d.texture = wgpu.DeviceCreateTexture(g.device, &{
 		label = "depth",
 		usage = {.RenderAttachment},

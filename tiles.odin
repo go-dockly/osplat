@@ -24,6 +24,7 @@ package main
 
 import "core:fmt"
 import "core:math/bits"
+import "core:strings"
 
 import "vendor:wgpu"
 
@@ -67,6 +68,7 @@ struct Tile_Params {
 @group(0) @binding(8) var<storage, read_write> pair_vals: array<u32>;
 @group(0) @binding(9) var<storage, read_write> ranges: array<u32>;   // [2 tile], [2 tile + 1]
 @group(0) @binding(10) var out_image: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(11) var<storage, read> rects: array<vec2<u32>>; // per slot, from the project pass
 
 fn linear_id(gid: vec3<u32>, nwg: vec3<u32>) -> u32 {
 	return gid.x + gid.y * nwg.x * 256u;
@@ -111,6 +113,41 @@ fn count_tiles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
 	offsets[i] = n; // zero past the count, so the scan's total is the pairs wanted
 }
 
+// Bin_Variant.Folded: the project pass already found each slot's tiles.
+fn rect_unpack(r: vec2<u32>) -> vec4<i32> {
+	return vec4<i32>(i32(r.x & 0xffffu), i32(r.x >> 16u), i32(r.y & 0xffffu), i32(r.y >> 16u));
+}
+
+@compute @workgroup_size(256)
+fn count_folded(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	let i = linear_id(gid, nwg);
+	if (i >= TP.n_max) { return; }
+	var n = 0u;
+	if (i < draw_args[1]) {
+		let r = rect_unpack(rects[order[i]]);
+		if (r.z >= r.x && r.w >= r.y) { n = u32((r.z - r.x + 1) * (r.w - r.y + 1)); }
+	}
+	offsets[i] = n;
+}
+
+@compute @workgroup_size(256)
+fn emit_folded(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	let i = linear_id(gid, nwg);
+	if (i >= draw_args[1]) { return; }
+	let slot = order[i];
+	let r = rect_unpack(rects[slot]);
+	var at = offsets[i];
+	for (var y = r.y; y <= r.w; y++) {
+		for (var x = r.x; x <= r.z; x++) {
+			if (at < TP.capacity) {
+				pair_keys[at] = u32(y) * TP.tiles_x + u32(x);
+				pair_vals[at] = slot;
+			}
+			at++;
+		}
+	}
+}
+
 @compute @workgroup_size(1)
 fn finish_count() {
 	let wanted = scan_total[0];
@@ -150,19 +187,28 @@ fn find_ranges(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
 	if (j + 1u == m || pair_keys[j + 1u] != tile) { ranges[2u * tile + 1u] = j + 1u; }
 }
 
-var<workgroup> b_centre: array<vec2<f32>, 256>;
-var<workgroup> b_conic: array<vec4<f32>, 256>; // a, b, c, -
-var<workgroup> b_ext: array<vec2<f32>, 256>;
-var<workgroup> b_rgba: array<u32, 256>;
-// Per batch, sixteen ordered lists of batch indices, one per 4 x 4 sub-tile:
-// list s holds, near to far, the entries whose box touches sub-tile s.
-// An entry's place in list s is how many earlier entries also touch s: a
-// prefix sum over the batch of sixteen counters, packed three to a word
-// (10 bits each; a batch has at most 256 entries). Indices are 8 bits,
-// four to a word.
-var<workgroup> b_cnt: array<u32, 1536>;            // [entry * 6 + lane]
-var<workgroup> b_list: array<atomic<u32>, 1024>;  // [(sub * 256 + i) / 4], byte (i % 4)
-var<workgroup> b_len: array<u32, 16>;
+// The raster is built from this text once per variant (Raster_Variant):
+// BATCH entries are held in workgroup memory at a time, and each tile is
+// split into sub-tiles of SUBW x SUBW pixels with an ordered list per
+// sub-tile; SUBW 16 is no lists, every thread walking the whole batch.
+const BATCH: u32 = {{BATCH}}u;
+const SUBW: u32 = {{SUBW}}u;
+const SUBX: u32 = 16u / SUBW;          // sub-tiles per row
+const NSUB: u32 = SUBX * SUBX;         // sub-tiles per tile: 16, 4 or 1
+const LANES: u32 = (NSUB + 2u) / 3u;   // words of packed counters per entry
+
+var<workgroup> b_centre: array<vec2<f32>, BATCH>;
+var<workgroup> b_conic: array<vec4<f32>, BATCH>; // a, b, c, -
+var<workgroup> b_ext: array<vec2<f32>, BATCH>;
+var<workgroup> b_rgba: array<u32, BATCH>;
+// Per batch, NSUB ordered lists of batch indices, one per sub-tile: list s
+// holds, near to far, the entries whose box touches sub-tile s. An entry's
+// place in list s is how many earlier entries also touch s: a prefix sum
+// over the batch of NSUB counters, packed three to a word (10 bits each; a
+// batch has at most 256 entries). Indices are 8 bits, four to a word.
+var<workgroup> b_cnt: array<u32, BATCH * LANES>;              // [entry * LANES + lane]
+var<workgroup> b_list: array<atomic<u32>, NSUB * BATCH / 4u>; // [(sub * BATCH + i) / 4], byte (i % 4)
+var<workgroup> b_len: array<u32, NSUB>;
 var<workgroup> r_lo: u32;
 var<workgroup> r_hi: u32;
 var<workgroup> done_now: u32;
@@ -172,17 +218,34 @@ fn sub_mask(c: vec2<f32>, e: vec2<f32>, origin: vec2<f32>) -> u32 {
 	// sub-tiles whose pixel centres the box can reach
 	var xm = 0u;
 	var ym = 0u;
-	for (var q = 0u; q < 4u; q++) {
-		let lo = origin + vec2<f32>(f32(q * 4u) + 0.5);
-		let hi = lo + vec2<f32>(3.0);
+	for (var q = 0u; q < SUBX; q++) {
+		let lo = origin + vec2<f32>(f32(q * SUBW) + 0.5);
+		let hi = lo + vec2<f32>(f32(SUBW - 1u));
 		if (c.x + e.x >= lo.x && c.x - e.x <= hi.x) { xm = xm | (1u << q); }
 		if (c.y + e.y >= lo.y && c.y - e.y <= hi.y) { ym = ym | (1u << q); }
 	}
 	var mask = 0u;
-	for (var q = 0u; q < 4u; q++) {
-		if ((ym >> q & 1u) != 0u) { mask = mask | (xm << (4u * q)); }
+	for (var q = 0u; q < SUBX; q++) {
+		if ((ym >> q & 1u) != 0u) { mask = mask | (xm << (SUBX * q)); }
 	}
 	return mask;
+}
+
+// One entry over the pixel at pc: (C, T) in, (C, T) out; unchanged if the
+// pixel is outside its box of kept pixels or the fragment rule drops it.
+fn blend_one(k: u32, pc: vec2<f32>, ct: vec4<f32>) -> vec4<f32> {
+	let d = pc - b_centre[k];
+	let e = b_ext[k];
+	if (abs(d.x) > e.x || abs(d.y) > e.y) { return ct; } // outside the box of kept pixels
+	let cn = b_conic[k];
+	let dx = d.x;
+	let dy = -d.y; // sandtable's vPix is y up
+	let power = -0.5 * (cn.x * dx * dx + cn.z * dy * dy) - cn.y * dx * dy;
+	if (power > 0.0) { return ct; }
+	let col = unpack4x8unorm(b_rgba[k]);
+	let alpha = exp(power) * col.a;
+	if (alpha < 1.0 / 255.0) { return ct; }
+	return vec4<f32>(ct.rgb + ct.a * alpha * col.rgb, ct.a * (1.0 - alpha));
 }
 
 @compute @workgroup_size(16, 16)
@@ -191,7 +254,7 @@ fn raster(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocatio
 	let px = wid.x * 16u + lid.x;
 	let py = wid.y * 16u + lid.y;
 	let inside = px < u32(TP.screen.x) && py < u32(TP.screen.y);
-	let sub = (lid.y / 4u) * 4u + lid.x / 4u; // this thread's 4 x 4 sub-tile
+	let sub = (lid.y / SUBW) * SUBX + lid.x / SUBW; // this thread's sub-tile
 	let origin = vec2<f32>(f32(wid.x * 16u), f32(wid.y * 16u));
 	if (t == 0u) {
 		r_lo = ranges[2u * tile];
@@ -201,16 +264,15 @@ fn raster(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocatio
 	let lo = workgroupUniformLoad(&r_lo);
 	var hi = workgroupUniformLoad(&r_hi);
 	let pc = vec2<f32>(f32(px) + 0.5, f32(py) + 0.5);
-	var T = 1.0;
-	var C = vec3<f32>(0.0);
+	var ct = vec4<f32>(0.0, 0.0, 0.0, 1.0); // colour so far, transmittance
 	var done = !inside;
 	if (done) { atomicAdd(&done_count, 1u); }
 
-	// The list is far to near; walk it from the end, 256 at a time.
+	// The list is far to near; walk it from the end, BATCH at a time.
 	loop {
 		if (hi <= lo) { break; }
 		var start = lo;
-		if (hi - lo > 256u) { start = hi - 256u; }
+		if (hi - lo > BATCH) { start = hi - BATCH; }
 		let cnt = hi - start;
 		workgroupBarrier();
 
@@ -224,73 +286,89 @@ fn raster(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocatio
 			b_conic[t] = vec4<f32>(p.conic_a, p.conic_b, p.conic_c, 0.0);
 			b_ext[t] = e;
 			b_rgba[t] = p.rgba;
-			mask = sub_mask(c, e, origin);
+			if (NSUB > 1u) { mask = sub_mask(c, e, origin); }
 		}
-		// Scalars, not arrays: the same scan written with arrays in function
-		// memory gave run-to-run different, wrong images in --check on the
-		// sandbox's Vulkan. The cause was not pinned down (the sort's scatter
-		// uses such arrays and is exact); this form is exact in repeated runs.
-		for (var j = 0u; j < 6u; j++) {
-			var v = 0u;
-			for (var q = 0u; q < 3u; q++) {
-				let s = 3u * j + q;
-				if (s < 16u && (mask >> s & 1u) != 0u) { v = v + (1u << (10u * q)); }
+		if (NSUB > 1u) {
+			// Scalars, not arrays: the same scan written with arrays in
+			// function memory gave run-to-run different, wrong images in
+			// --check on the sandbox's Vulkan. The cause was not pinned down
+			// (the sort's scatter uses such arrays and is exact); this form
+			// is exact in repeated runs.
+			if (t < BATCH) {
+				for (var j = 0u; j < LANES; j++) {
+					var v = 0u;
+					for (var q = 0u; q < 3u; q++) {
+						let s = 3u * j + q;
+						if (s < NSUB && (mask >> s & 1u) != 0u) { v = v + (1u << (10u * q)); }
+					}
+					b_cnt[t * LANES + j] = v;
+				}
 			}
-			b_cnt[t * 6u + j] = v;
-		}
-		for (var j = 0u; j < 4u; j++) { atomicStore(&b_list[t * 4u + j], 0u); }
-		workgroupBarrier();
-
-		// inclusive scan of the packed counters over the batch
-		for (var off = 1u; off < 256u; off = off << 1u) {
-			var x0 = 0u; var x1 = 0u; var x2 = 0u; var x3 = 0u; var x4 = 0u; var x5 = 0u;
-			if (t >= off) {
-				let o = (t - off) * 6u;
-				x0 = b_cnt[o]; x1 = b_cnt[o + 1u]; x2 = b_cnt[o + 2u];
-				x3 = b_cnt[o + 3u]; x4 = b_cnt[o + 4u]; x5 = b_cnt[o + 5u];
-			}
+			for (var w = t; w < NSUB * BATCH / 4u; w += 256u) { atomicStore(&b_list[w], 0u); }
 			workgroupBarrier();
-			let m = t * 6u;
-			b_cnt[m] += x0; b_cnt[m + 1u] += x1; b_cnt[m + 2u] += x2;
-			b_cnt[m + 3u] += x3; b_cnt[m + 4u] += x4; b_cnt[m + 5u] += x5;
-			workgroupBarrier();
-		}
 
-		// place entry t in the lists of its sub-tiles; the last entry's sums are the lengths
-		for (var s = 0u; s < 16u; s++) {
-			let lane = s / 3u;
-			let sh = 10u * (s % 3u);
-			let incl = (b_cnt[t * 6u + lane] >> sh) & 1023u;
-			if ((mask >> s & 1u) != 0u) {
-				let at = s * 256u + incl - 1u;
-				atomicOr(&b_list[at / 4u], t << (8u * (at % 4u)));
+			// inclusive scan of the packed counters over the batch
+			for (var off = 1u; off < BATCH; off = off << 1u) {
+				var x0 = 0u; var x1 = 0u; var x2 = 0u; var x3 = 0u; var x4 = 0u; var x5 = 0u;
+				if (t >= off && t < BATCH) {
+					let o = (t - off) * LANES;
+					x0 = b_cnt[o];
+					if (LANES > 1u) { x1 = b_cnt[o + 1u]; }
+					if (LANES > 2u) { x2 = b_cnt[o + 2u]; }
+					if (LANES > 3u) { x3 = b_cnt[o + 3u]; }
+					if (LANES > 4u) { x4 = b_cnt[o + 4u]; }
+					if (LANES > 5u) { x5 = b_cnt[o + 5u]; }
+				}
+				workgroupBarrier();
+				if (t < BATCH) {
+					let m = t * LANES;
+					b_cnt[m] += x0;
+					if (LANES > 1u) { b_cnt[m + 1u] += x1; }
+					if (LANES > 2u) { b_cnt[m + 2u] += x2; }
+					if (LANES > 3u) { b_cnt[m + 3u] += x3; }
+					if (LANES > 4u) { b_cnt[m + 4u] += x4; }
+					if (LANES > 5u) { b_cnt[m + 5u] += x5; }
+				}
+				workgroupBarrier();
 			}
-			if (t == 255u) { b_len[s] = incl; }
+
+			// place entry t in the lists of its sub-tiles; the last entry's sums are the lengths
+			if (t < BATCH) {
+				for (var s = 0u; s < NSUB; s++) {
+					let lane = s / 3u;
+					let sh = 10u * (s % 3u);
+					let incl = (b_cnt[t * LANES + lane] >> sh) & 1023u;
+					if ((mask >> s & 1u) != 0u) {
+						let at = s * BATCH + incl - 1u;
+						atomicOr(&b_list[at / 4u], t << (8u * (at % 4u)));
+					}
+					if (t == BATCH - 1u) { b_len[s] = incl; }
+				}
+			}
 		}
 		workgroupBarrier();
 
 		if (!done) {
-			let n_sub = b_len[sub];
-			for (var i = 0u; i < n_sub; i++) {
-				let at = sub * 256u + i;
-				let k = (atomicLoad(&b_list[at / 4u]) >> (8u * (at % 4u))) & 255u;
-				let d = pc - b_centre[k];
-				let e = b_ext[k];
-				if (abs(d.x) > e.x || abs(d.y) > e.y) { continue; } // outside the box of kept pixels
-				let cn = b_conic[k];
-				let dx = d.x;
-				let dy = -d.y; // sandtable's vPix is y up
-				let power = -0.5 * (cn.x * dx * dx + cn.z * dy * dy) - cn.y * dx * dy;
-				if (power > 0.0) { continue; }
-				let col = unpack4x8unorm(b_rgba[k]);
-				let alpha = exp(power) * col.a;
-				if (alpha < 1.0 / 255.0) { continue; }
-				C = C + T * alpha * col.rgb;
-				T = T * (1.0 - alpha);
-				if (T < 1e-4) {
-					done = true;
-					atomicAdd(&done_count, 1u);
-					break;
+			if (NSUB > 1u) {
+				let n_sub = b_len[sub];
+				for (var i = 0u; i < n_sub; i++) {
+					let at = sub * BATCH + i;
+					let k = (atomicLoad(&b_list[at / 4u]) >> (8u * (at % 4u))) & 255u;
+					ct = blend_one(k, pc, ct);
+					if (ct.a < 1e-4) {
+						done = true;
+						atomicAdd(&done_count, 1u);
+						break;
+					}
+				}
+			} else {
+				for (var k = 0u; k < cnt; k++) {
+					ct = blend_one(k, pc, ct);
+					if (ct.a < 1e-4) {
+						done = true;
+						atomicAdd(&done_count, 1u);
+						break;
+					}
 				}
 			}
 		}
@@ -300,7 +378,7 @@ fn raster(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocatio
 		hi = start;
 	}
 	if (inside) {
-		textureStore(out_image, vec2<i32>(i32(px), i32(py)), vec4<f32>(C + T * TP.background.rgb, 1.0));
+		textureStore(out_image, vec2<i32>(i32(px), i32(py)), vec4<f32>(ct.rgb + ct.a * TP.background.rgb, 1.0));
 	}
 }
 `
@@ -320,6 +398,68 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 	return textureLoad(image, vec2<i32>(pos.xy), 0);
 }
 `
+
+// The raster kernels one run can time against each other (--raster, --sweep):
+// how many entries a batch holds in workgroup memory, and the side of the
+// sub-tiles that get an ordered list each (16: no lists).
+Raster_Variant :: enum {
+	B256_S4, // the default: 16 lists of 4 x 4 pixels, as built on 13 Dec
+	B128_S4,
+	B64_S4,
+	B256_S8, // 4 lists of 8 x 8
+	B128_S8,
+	B64_S8,
+	B256_All, // no lists: every thread walks the whole batch (before 13 Dec)
+	B128_All,
+	B64_All,
+}
+
+Raster_Shape :: struct {
+	name:  string,
+	batch: u32,
+	subw:  u32,
+}
+
+RASTER_SHAPES := [Raster_Variant]Raster_Shape {
+	.B256_S4  = {"b256s4", 256, 4},
+	.B128_S4  = {"b128s4", 128, 4},
+	.B64_S4   = {"b64s4", 64, 4},
+	.B256_S8  = {"b256s8", 256, 8},
+	.B128_S8  = {"b128s8", 128, 8},
+	.B64_S8   = {"b64s8", 64, 8},
+	.B256_All = {"b256all", 256, 16},
+	.B128_All = {"b128all", 128, 16},
+	.B64_All  = {"b64all", 64, 16},
+}
+
+// Workgroup memory the raster declares, bytes: the batch (centre, conic,
+// box, colour: 36 bytes an entry), the packed counters, the lists, their
+// lengths and four words.
+raster_shared_bytes :: proc(v: Raster_Variant) -> int {
+	sh := RASTER_SHAPES[v]
+	b := int(sh.batch)
+	nsub := int((16 / sh.subw) * (16 / sh.subw))
+	lanes := (nsub + 2) / 3
+	return b * 36 + b * lanes * 4 + nsub * b + nsub * 4 + 16
+}
+
+raster_variant_by_name :: proc(name: string) -> (Raster_Variant, bool) {
+	for sh, v in RASTER_SHAPES do if sh.name == name do return v, true
+	return {}, false
+}
+
+// Where binning gets each splat's tiles from (--bin, --sweep).
+Bin_Variant :: enum {
+	Count,  // the default: count_tiles works out each splat's box again
+	Folded, // the project pass stored them (rects): 8 bytes read, no maths
+}
+
+tiles_wgsl :: proc(v: Raster_Variant, allocator := context.temp_allocator) -> string {
+	sh := RASTER_SHAPES[v]
+	t, _ := strings.replace_all(TILES_WGSL, "{{BATCH}}", fmt.tprint(sh.batch), allocator)
+	t, _ = strings.replace_all(t, "{{SUBW}}", fmt.tprint(sh.subw), allocator)
+	return t
+}
 
 Tile_Params :: struct {
 	screen:     [2]f32,
@@ -347,10 +487,17 @@ Tiles :: struct {
 	image_view:       wgpu.TextureView,
 	scan:             Scan,
 	sort:             Sort,
-	module:           wgpu.ShaderModule,
+	module:           wgpu.ShaderModule, // built with the default variant
 	bgl:              wgpu.BindGroupLayout,
 	pl:               wgpu.PipelineLayout,
 	count_tiles, finish_count, emit, find_ranges, raster: wgpu.ComputePipeline,
+	count_folded, emit_folded: wgpu.ComputePipeline,
+	// the raster variants compiled (raster is the one in use)
+	variants:         bit_set[Raster_Variant],
+	raster_modules:   [Raster_Variant]wgpu.ShaderModule,
+	rasters:          [Raster_Variant]wgpu.ComputePipeline,
+	variant:          Raster_Variant,
+	bin:              Bin_Variant,
 	group_emit:       wgpu.BindGroup, // pair buffers as emitted
 	group_sorted:     wgpu.BindGroup, // pair buffers as sorted (the sort's output)
 	blit_module:      wgpu.ShaderModule,
@@ -359,7 +506,7 @@ Tiles :: struct {
 	blit_group:       wgpu.BindGroup,
 }
 
-tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32) -> (tl: Tiles, ok: bool) {
+tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, variants: bit_set[Raster_Variant] = {.B256_S4}) -> (tl: Tiles, ok: bool) {
 	tl.w, tl.h = w, h
 	tl.tiles_x = (w + cpu.TILE - 1) / cpu.TILE
 	tl.tiles_y = (h + cpu.TILE - 1) / cpu.TILE
@@ -397,33 +544,50 @@ tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32) -
 	tl.sort, sort_ok = sort_init(g, "tile sort", tl.capacity, tl.pair_keys, tl.pair_vals, tl.pair_args, tile_bits)
 	if !sort_ok do return tl, false
 
-	tl.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "tiles.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TILES_WGSL}})
+	tl.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "tiles.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = tiles_wgsl(.B256_S4)}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
 	}
-	entries := [11]wgpu.BindGroupLayoutEntry{
+	entries := [12]wgpu.BindGroupLayoutEntry{
 		buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .ReadOnlyStorage), buf(3, .ReadOnlyStorage),
 		buf(4, .Storage), buf(5, .ReadOnlyStorage), buf(6, .Storage), buf(7, .Storage), buf(8, .Storage), buf(9, .Storage),
 		{binding = 10, visibility = {.Compute}, storageTexture = {access = .WriteOnly, format = .RGBA8Unorm, viewDimension = ._2D}},
+		buf(11, .ReadOnlyStorage),
 	}
 	tl.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "tiles", entryCount = len(entries), entries = &entries[0]})
 	tl.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "tiles", bindGroupLayoutCount = 1, bindGroupLayouts = &tl.bgl})
-	compute :: proc(g: ^Gpu, tl: ^Tiles, entry: string) -> wgpu.ComputePipeline {
-		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = tl.pl, compute = {module = tl.module, entryPoint = entry}})
+	compute :: proc(g: ^Gpu, tl: ^Tiles, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
+		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = tl.pl, compute = {module = module, entryPoint = entry}})
 	}
-	tl.count_tiles = compute(g, &tl, "count_tiles")
-	tl.finish_count = compute(g, &tl, "finish_count")
-	tl.emit = compute(g, &tl, "emit")
-	tl.find_ranges = compute(g, &tl, "find_ranges")
-	tl.raster = compute(g, &tl, "raster")
-	if tl.count_tiles == nil || tl.finish_count == nil || tl.emit == nil || tl.find_ranges == nil || tl.raster == nil {
+	tl.count_tiles = compute(g, &tl, tl.module, "count_tiles")
+	tl.count_folded = compute(g, &tl, tl.module, "count_folded")
+	tl.finish_count = compute(g, &tl, tl.module, "finish_count")
+	tl.emit = compute(g, &tl, tl.module, "emit")
+	tl.emit_folded = compute(g, &tl, tl.module, "emit_folded")
+	tl.find_ranges = compute(g, &tl, tl.module, "find_ranges")
+	if tl.count_tiles == nil || tl.count_folded == nil || tl.finish_count == nil || tl.emit == nil || tl.emit_folded == nil || tl.find_ranges == nil {
 		fmt.eprintln("tiles: no pipeline (the error is printed above)")
 		return tl, false
 	}
+	// each raster variant from its own text; the default one's is tl.module
+	tl.variants = variants | {.B256_S4}
+	for v in tl.variants {
+		module := tl.module
+		if v != .B256_S4 {
+			tl.raster_modules[v] = wgpu.DeviceCreateShaderModule(g.device, &{label = "tiles.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = tiles_wgsl(v)}})
+			module = tl.raster_modules[v]
+		}
+		tl.rasters[v] = compute(g, &tl, module, "raster")
+		if tl.rasters[v] == nil {
+			fmt.eprintfln("tiles: no raster pipeline for %s (the error is printed above)", RASTER_SHAPES[v].name)
+			return tl, false
+		}
+	}
+	tl.raster = tl.rasters[.B256_S4]
 	group :: proc(g: ^Gpu, tl: ^Tiles, p: ^Project, order, keys, vals: wgpu.Buffer) -> wgpu.BindGroup {
 		n := u64(tl.n_max)
 		c := u64(tl.capacity)
-		e := [11]wgpu.BindGroupEntry{
+		e := [12]wgpu.BindGroupEntry{
 			{binding = 0, buffer = tl.params, size = size_of(Tile_Params)},
 			{binding = 1, buffer = p.args, size = 16},
 			{binding = 2, buffer = p.projected, size = n * size_of(cpu.Projected)},
@@ -435,6 +599,7 @@ tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32) -
 			{binding = 8, buffer = vals, size = c * 4},
 			{binding = 9, buffer = tl.ranges, size = u64(tl.tiles_x * tl.tiles_y) * 8},
 			{binding = 10, textureView = tl.image_view},
+			{binding = 11, buffer = p.rects, size = n * 8},
 		}
 		return wgpu.DeviceCreateBindGroup(g.device, &{label = "tiles", layout = tl.bgl, entryCount = len(e), entries = &e[0]})
 	}
@@ -463,14 +628,26 @@ tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32) -
 	return tl, true
 }
 
-// Recreated when the surface changes size: the tile grid, the image and the
+// Recreated when the image changes size (the window's for the orbit camera,
+// the art target's for the game camera): the tile grid, the image and the
 // sort's key width follow it.
-tiles_ensure :: proc(g: ^Gpu, tl: ^Tiles, p: ^Project, depth_sorted: wgpu.Buffer) -> bool {
-	if tl.raster != nil && tl.w == g.config.width && tl.h == g.config.height do return true
+// variants: the raster variants to have compiled; the choice in use
+// (variant, bin) survives a rebuild.
+tiles_ensure :: proc(g: ^Gpu, tl: ^Tiles, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, variants: bit_set[Raster_Variant] = {.B256_S4}) -> bool {
+	if tl.raster != nil && tl.w == w && tl.h == h && variants <= tl.variants do return true
+	variant, bin := tl.variant, tl.bin
 	tiles_destroy(tl)
 	ok: bool
-	tl^, ok = tiles_init(g, p, depth_sorted, g.config.width, g.config.height)
+	tl^, ok = tiles_init(g, p, depth_sorted, w, h, variants)
+	if ok do tiles_choose(tl, variant, bin)
 	return ok
+}
+
+// The raster and binning a frame uses; the raster must have been compiled.
+tiles_choose :: proc(tl: ^Tiles, variant: Raster_Variant, bin: Bin_Variant) {
+	assert(variant in tl.variants, "raster variant not compiled")
+	tl.variant, tl.bin = variant, bin
+	tl.raster = tl.rasters[variant]
 }
 
 // Binning, the tile sort and the raster, each a compute pass timed on its own.
@@ -478,13 +655,14 @@ tiles_encode :: proc(tl: ^Tiles, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
 	sx, sy := dispatch_2d(tl.n_max, 256)
 	bin := wgpu.CommandEncoderBeginComputePass(enc, &{label = "bin", timestampWrites = timer_writes(timer, .Bin)})
 	wgpu.ComputePassEncoderSetBindGroup(bin, 0, tl.group_emit)
-	wgpu.ComputePassEncoderSetPipeline(bin, tl.count_tiles)
+	folded := tl.bin == .Folded
+	wgpu.ComputePassEncoderSetPipeline(bin, tl.count_folded if folded else tl.count_tiles)
 	wgpu.ComputePassEncoderDispatchWorkgroups(bin, sx, sy, 1)
 	scan_record(&tl.scan, bin)
 	wgpu.ComputePassEncoderSetBindGroup(bin, 0, tl.group_emit)
 	wgpu.ComputePassEncoderSetPipeline(bin, tl.finish_count)
 	wgpu.ComputePassEncoderDispatchWorkgroups(bin, 1, 1, 1)
-	wgpu.ComputePassEncoderSetPipeline(bin, tl.emit)
+	wgpu.ComputePassEncoderSetPipeline(bin, tl.emit_folded if folded else tl.emit)
 	wgpu.ComputePassEncoderDispatchWorkgroups(bin, sx, sy, 1)
 	wgpu.ComputePassEncoderEnd(bin)
 	wgpu.ComputePassEncoderRelease(bin)
@@ -517,7 +695,9 @@ tiles_destroy :: proc(tl: ^Tiles) {
 	scan_destroy(&tl.scan)
 	sort_destroy(&tl.sort)
 	for gr in ([]wgpu.BindGroup{tl.group_emit, tl.group_sorted, tl.blit_group}) do if gr != nil do wgpu.BindGroupRelease(gr)
-	for pp in ([]wgpu.ComputePipeline{tl.count_tiles, tl.finish_count, tl.emit, tl.find_ranges, tl.raster}) do if pp != nil do wgpu.ComputePipelineRelease(pp)
+	for pp in ([]wgpu.ComputePipeline{tl.count_tiles, tl.count_folded, tl.finish_count, tl.emit, tl.emit_folded, tl.find_ranges}) do if pp != nil do wgpu.ComputePipelineRelease(pp)
+	for pp in tl.rasters do if pp != nil do wgpu.ComputePipelineRelease(pp)
+	for m in tl.raster_modules do if m != nil do wgpu.ShaderModuleRelease(m)
 	if tl.blit != nil do wgpu.RenderPipelineRelease(tl.blit)
 	if tl.blit_bgl != nil do wgpu.BindGroupLayoutRelease(tl.blit_bgl)
 	if tl.pl != nil do wgpu.PipelineLayoutRelease(tl.pl)
@@ -537,7 +717,13 @@ tiles_destroy :: proc(tl: ^Tiles) {
 // the depth order and the projected splats, and draw the same frame with
 // cpu.raster_reference (far to near over every quad, no tiles). Both are the
 // soft draw; they should differ only by rounding and by the early stop.
-tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project_Camera) -> bool {
+// reproject: the game camera's frame between re-sorts: no project pass and
+// no sort, the reproject kernel on what the last ones left (see game_check).
+//
+// Then every other raster variant compiled, and the folded binning, is run
+// on the same projected and sorted splats and compared with the same
+// reference: one line for the variant in use, one for the rest.
+tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project_Camera, name := "tiles", reproject := false) -> bool {
 	n := u64(p.count)
 	row := (u64(tl.w) * 4 + 255) / 256 * 256 // bytesPerRow must be a multiple of 256
 	img_bytes := row * u64(tl.h)
@@ -549,61 +735,109 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "tiles check readback", usage = {.MapRead, .CopyDst}, size = size})
 	defer release_buffer(rb)
 
-	project_set_camera(g, p, cam, debug = false)
-	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	project_encode(p, enc, nil)
-	sort_encode(s, enc, nil)
-	tiles_encode(tl, enc, nil)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.args, 0, rb, 0, 16)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, s.out_vals, 0, rb, off_order, n * 4)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.projected, 0, rb, off_proj, n * size_of(cpu.Projected))
-	wgpu.CommandEncoderCopyTextureToBuffer(enc,
-		&{texture = tl.image, aspect = .All},
-		&{layout = {offset = off_img, bytesPerRow = u32(row), rowsPerImage = tl.h}, buffer = rb},
-		&{tl.w, tl.h, 1},
-	)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, tl.pair_args, 0, rb, off_pairs, 16)
-	cmd := wgpu.CommandEncoderFinish(enc, nil)
-	wgpu.QueueSubmit(g.queue, {cmd})
-	wgpu.CommandBufferRelease(cmd)
-	wgpu.CommandEncoderRelease(enc)
-
-	mapped := false
-	wgpu.BufferMapAsync(rb, {.Read}, 0, uint(size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
-		(^bool)(ud1)^ = status == .Success
-	}, userdata1 = &mapped})
-	wgpu.DevicePoll(g.device, true)
-	wgpu.InstanceProcessEvents(g.instance)
-	if !mapped {
-		fmt.eprintln("tiles check: readback failed")
-		return false
+	Combo :: struct {
+		variant: Raster_Variant,
+		bin:     Bin_Variant,
 	}
-	defer wgpu.BufferUnmap(rb)
-	bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
-	count := int((^u32)(&bytes[VISIBLE_OFFSET])^)
-	order := ([^]u32)(&bytes[off_order])[:count]
-	proj := ([^]cpu.Projected)(&bytes[off_proj])[:n]
-	pairs := ([^]u32)(&bytes[off_pairs])[:4]
-	bg := BACKGROUND
-	want := cpu.raster_reference(proj, order, int(tl.w), int(tl.h), {f32(bg.r), f32(bg.g), f32(bg.b)} / 255)
-	defer delete(want)
+	in_use := Combo{tl.variant, tl.bin}
+	defer tiles_choose(tl, in_use.variant, in_use.bin)
+	combos := make([dynamic]Combo, context.temp_allocator)
+	append(&combos, in_use)
+	for v in tl.variants do if v != in_use.variant do append(&combos, Combo{v, in_use.bin})
+	other_bin := Bin_Variant.Folded if in_use.bin == .Count else .Count
+	append(&combos, Combo{in_use.variant, other_bin})
 
-	max_diff, over2, sum := 0, 0, 0
-	for y in 0 ..< int(tl.h) do for x in 0 ..< int(tl.w) {
-		gi := u64(off_img) + u64(y) * row + u64(x) * 4
-		for k in 0 ..< 3 {
-			d := abs(int(bytes[gi + u64(k)]) - int(want[(y * int(tl.w) + x) * 4 + k]))
-			max_diff = max(max_diff, d)
-			sum += d
-			if d > 2 do over2 += 1
+	want: []u8
+	defer delete(want)
+	all_ok := true
+	rest_n, rest_worst, rest_over := 0, 0, 0
+	rest_bad := make([dynamic]string, context.temp_allocator)
+	for combo, ci in combos {
+		tiles_choose(tl, combo.variant, combo.bin)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		if ci == 0 {
+			if reproject {
+				project_set_camera(g, p, cam, write_src = true, reset = false)
+				reproject_encode(p, enc, nil)
+			} else {
+				project_set_camera(g, p, cam, write_src = false)
+				project_encode(p, enc, nil)
+				sort_encode(s, enc, nil)
+			}
+		}
+		tiles_encode(tl, enc, nil)
+		if ci == 0 {
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, p.args, 0, rb, 0, 16)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, s.out_vals, 0, rb, off_order, n * 4)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, p.projected, 0, rb, off_proj, n * size_of(cpu.Projected))
+		}
+		wgpu.CommandEncoderCopyTextureToBuffer(enc,
+			&{texture = tl.image, aspect = .All},
+			&{layout = {offset = off_img, bytesPerRow = u32(row), rowsPerImage = tl.h}, buffer = rb},
+			&{tl.w, tl.h, 1},
+		)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, tl.pair_args, 0, rb, off_pairs, 16)
+		cmd := wgpu.CommandEncoderFinish(enc, nil)
+		wgpu.QueueSubmit(g.queue, {cmd})
+		wgpu.CommandBufferRelease(cmd)
+		wgpu.CommandEncoderRelease(enc)
+
+		mapped := false
+		wgpu.BufferMapAsync(rb, {.Read}, 0, uint(size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
+			(^bool)(ud1)^ = status == .Success
+		}, userdata1 = &mapped})
+		wgpu.DevicePoll(g.device, true)
+		wgpu.InstanceProcessEvents(g.instance)
+		if !mapped {
+			fmt.eprintln("tiles check: readback failed")
+			return false
+		}
+		bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
+		count := int((^u32)(&bytes[VISIBLE_OFFSET])^)
+		pairs := ([^]u32)(&bytes[off_pairs])[:4]
+		if ci == 0 {
+			order := ([^]u32)(&bytes[off_order])[:count]
+			proj := ([^]cpu.Projected)(&bytes[off_proj])[:n]
+			bg := BACKGROUND
+			want = cpu.raster_reference(proj, order, int(tl.w), int(tl.h), {f32(bg.r), f32(bg.g), f32(bg.b)} / 255)
+		}
+
+		max_diff, over2, sum := 0, 0, 0
+		for y in 0 ..< int(tl.h) do for x in 0 ..< int(tl.w) {
+			gi := u64(off_img) + u64(y) * row + u64(x) * 4
+			for k in 0 ..< 3 {
+				d := abs(int(bytes[gi + u64(k)]) - int(want[(y * int(tl.w) + x) * 4 + k]))
+				max_diff = max(max_diff, d)
+				sum += d
+				if d > 2 do over2 += 1
+			}
+		}
+		pairs_wanted, pairs_fit := pairs[2], pairs[1]
+		wgpu.BufferUnmap(rb)
+
+		px := int(tl.w * tl.h) * 3
+		ok := pairs_wanted <= pairs_fit && over2 <= px / 1000 && max_diff <= 24
+		all_ok &&= ok
+		if ci == 0 {
+			fmt.printfln(
+				"check %-8s %-8s %-6s %d splats, %d pairs (%.2f a splat, capacity %d)%s  |  image vs CPU reference: max %d/255, mean %.3f, %.3f%% of channels over 2/255  |  %s",
+				name, RASTER_SHAPES[combo.variant].name, "folded" if combo.bin == .Folded else "count", count, pairs_wanted, f64(pairs_wanted) / max(f64(count), 1), tl.capacity,
+				"  OVERFLOW" if pairs_wanted > pairs_fit else "",
+				max_diff, f64(sum) / f64(px), 100 * f64(over2) / f64(px), "ok" if ok else "MISMATCH",
+			)
+		} else {
+			rest_n += 1
+			rest_worst = max(rest_worst, max_diff)
+			rest_over = max(rest_over, over2)
+			if !ok do append(&rest_bad, fmt.tprintf("%s/%s", RASTER_SHAPES[combo.variant].name, "folded" if combo.bin == .Folded else "count"))
 		}
 	}
-	px := int(tl.w * tl.h) * 3
-	ok := pairs[2] <= pairs[1] && over2 <= px / 1000 && max_diff <= 24
-	fmt.printfln(
-		"check tiles    %d splats, %d pairs (%.2f a splat, capacity %d)%s  |  image vs CPU reference: max %d/255, mean %.3f, %.3f%% of channels over 2/255  |  %s",
-		count, pairs[2], f64(pairs[2]) / max(f64(count), 1), tl.capacity, "  OVERFLOW" if pairs[2] > pairs[1] else "",
-		max_diff, f64(sum) / f64(px), 100 * f64(over2) / f64(px), "ok" if ok else "MISMATCH",
-	)
-	return ok
+	if rest_n > 0 {
+		fmt.printfln(
+			"check %-8s %d more variants on the same splats  |  worst max %d/255, worst %.3f%% of channels over 2/255  |  %s%s",
+			name, rest_n, rest_worst, 100 * f64(rest_over) / f64(int(tl.w * tl.h) * 3),
+			"ok" if len(rest_bad) == 0 else "MISMATCH: ", strings.join(rest_bad[:], " ", context.temp_allocator),
+		)
+	}
+	return all_ok
 }

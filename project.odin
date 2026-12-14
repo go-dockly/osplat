@@ -7,10 +7,21 @@ package main
 //   projected[slot]  centre, conic, radius, colour, depth (cpu.Projected)
 //   keys[slot]       back-to-front 16-bit depth key (cpu.depth_key)
 //   values[slot]     slot, the payload the sort will permute
-//   src[slot]        the splat's index, only with --check
+//   src[slot]        the splat's index, with --check and for the game camera
 // The sort (step 4) orders keys/values; the draw (draw.odin) reads projected
 // through them. The count of survivors is the instance count of the draw's
 // indirect arguments (`args`), so the CPU never needs to know it.
+//
+// The game camera (cpu/game.odin) keeps that result between re-sorts, as
+// sandtable keeps its sorted order: the project pass runs only on a re-sort,
+// with the off-screen cull widened by the margin, and every other frame the
+// reproject kernel projects the same splats again for the current camera,
+// into the same slots (projected[j] from splats[src[j]], j < the count), so
+// the sorted order, the count and the draw arguments stay valid. A splat it
+// finds behind the camera or outside the depth range is written with radius
+// and opacity 0, which draws and bins nothing. It does not cull by the
+// screen: like sandtable, everything sorted is drawn, and the rest of a quad
+// off the target is clipped (hardware) or touches no tile (tiles).
 
 import "core:fmt"
 import "core:math"
@@ -28,8 +39,8 @@ struct Params {
 	far: f32,
 	count: u32,
 	ortho: u32,
-	debug: u32,
-	_pad: u32,
+	write_src: u32,
+	margin: f32,
 }
 
 struct Projected {
@@ -56,6 +67,12 @@ struct Draw_Args {
 	first_instance: u32,
 }
 @group(0) @binding(6) var<storage, read_write> args: Draw_Args;
+// the reproject kernel's dispatchWorkgroupsIndirect arguments
+@group(0) @binding(7) var<storage, read_write> dispatch: array<u32, 4>;
+// per slot, the 16 x 16 tiles its box of kept pixels touches, for binning
+// (tiles.odin, Bin_Variant.Folded): x0 | y0 << 16, x1 | y1 << 16; empty
+// when x1 < x0
+@group(0) @binding(8) var<storage, read_write> rects: array<vec2<u32>>;
 
 // sandtable's quat_mat, column by column
 fn quat_mat(q: vec4<f32>) -> mat3x3<f32> {
@@ -72,18 +89,22 @@ fn quat_mat(q: vec4<f32>) -> mat3x3<f32> {
 
 const WG: u32 = 256u;
 
-@compute @workgroup_size(256)
-fn project(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-	// 2D dispatch: more than 65,535 groups of 256 would be over 16.7 M splats
-	let i = gid.x + gid.y * nwg.x * WG;
-	if (i >= P.count) { return; }
-	let s = splats[i];
+struct Result {
+	visible: bool,
+	p: Projected,
+	tz: f32,
+}
 
+// One splat through sandtable's vertex shader. cull_screen: drop it when its
+// quad misses the target grown by the margin; the reproject kernel keeps it.
+fn project_one(s: Splat, cull_screen: bool) -> Result {
+	var r: Result;
+	r.visible = false;
 	let tv = P.view * vec4<f32>(s.pos[0], s.pos[1], s.pos[2], 1.0);
 	let clip = P.proj * tv;
-	if (tv.z >= -1e-4 || clip.w <= 0.0) { return; }
+	if (tv.z >= -1e-4 || clip.w <= 0.0) { return r; }
 	let depth = clip.z / clip.w;
-	if (depth < 0.0 || depth > 1.0) { return; }
+	if (depth < 0.0 || depth > 1.0) { return r; }
 
 	let r01 = unpack2x16float(s.rot.x);
 	let r23 = unpack2x16float(s.rot.y);
@@ -133,16 +154,86 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 	let ndc = clip.xy / clip.w;
 	let half = P.screen * 0.5;
 	let px = abs(ndc * half);
-	if (px.x - radius > half.x || px.y - radius > half.y) { return; }
+	let reach = half * (1.0 + P.margin);
+	if (cull_screen && (px.x - radius > reach.x || px.y - radius > reach.y)) { return r; }
+
+	r.visible = true;
+	r.p = Projected(ndc, c11 * inv, -c01 * inv, c00 * inv, radius, s.rgba, depth);
+	r.tz = tz;
+	return r;
+}
+
+// cpu.splat_extent and cpu.tile_rect, as tiles.odin has them, on this
+// pass's screen: the tile grid is the image's, 16 pixels a tile.
+fn tile_rect_of(p: Projected) -> vec2<u32> {
+	let none = vec2<u32>(1u, 0u);
+	let opacity = f32(p.rgba >> 24u) / 255.0;
+	if (opacity * 255.0 <= 1.0) { return none; }
+	let det = p.conic_a * p.conic_c - p.conic_b * p.conic_b;
+	var e = vec2<f32>(p.radius);
+	if (det > 0.0) {
+		let m = sqrt(2.0 * log(255.0 * opacity));
+		e = min(vec2<f32>(m * sqrt(p.conic_c / det), m * sqrt(p.conic_a / det)) * 1.001 + 1e-3, vec2<f32>(p.radius));
+	}
+	let c = vec2<f32>((p.ndc.x + 1.0) * 0.5 * P.screen.x, (1.0 - p.ndc.y) * 0.5 * P.screen.y);
+	let tiles_x = i32((u32(P.screen.x) + 15u) / 16u);
+	let tiles_y = i32((u32(P.screen.y) + 15u) / 16u);
+	let x0 = max(i32(floor((c.x - e.x) / 16.0)), 0);
+	let y0 = max(i32(floor((c.y - e.y) / 16.0)), 0);
+	let x1 = min(i32(floor((c.x + e.x) / 16.0)), tiles_x - 1);
+	let y1 = min(i32(floor((c.y + e.y) / 16.0)), tiles_y - 1);
+	if (x1 < x0 || y1 < y0) { return none; }
+	return vec2<u32>(u32(x0) | (u32(y0) << 16u), u32(x1) | (u32(y1) << 16u));
+}
+
+@compute @workgroup_size(256)
+fn project(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	// 2D dispatch: more than 65,535 groups of 256 would be over 16.7 M splats
+	let i = gid.x + gid.y * nwg.x * WG;
+	if (i >= P.count) { return; }
+	let r = project_one(splats[i], true);
+	if (!r.visible) { return; }
 
 	let slot = atomicAdd(&args.instance_count, 1u);
-	projected[slot] = Projected(ndc, c11 * inv, -c01 * inv, c00 * inv, radius, s.rgba, depth);
+	projected[slot] = r.p;
 	// cpu.depth_key: 16 bits, log scale between the planes, far first
-	let dk = clamp(-tz, P.near, P.far);
+	let dk = clamp(-r.tz, P.near, P.far);
 	let tk = log(dk / P.near) / log(P.far / P.near);
 	keys[slot] = u32((1.0 - tk) * 65535.0 + 0.5);
 	values[slot] = slot;
-	if (P.debug != 0u) { src[slot] = i; }
+	rects[slot] = tile_rect_of(r.p);
+	if (P.write_src != 0u) { src[slot] = i; }
+}
+
+// The reproject kernel's workgroups, folded into y past 65,535 as dispatch_2d
+// does on the CPU, from the count the last project pass left in args.
+@compute @workgroup_size(1)
+fn reproject_args() {
+	let n = atomicLoad(&args.instance_count);
+	let groups = (n + WG - 1u) / WG;
+	let x = min(groups, 65535u);
+	var y = 1u;
+	if (x > 0u) { y = (groups + x - 1u) / x; }
+	dispatch[0] = x;
+	dispatch[1] = y;
+	dispatch[2] = 1u;
+}
+
+// Every frame between the game camera's re-sorts: the splats the last
+// project pass kept, projected again for this frame's camera into the same
+// slots. Keys, values and the count are left as they are.
+@compute @workgroup_size(256)
+fn reproject(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	let j = gid.x + gid.y * nwg.x * WG;
+	if (j >= atomicLoad(&args.instance_count)) { return; }
+	let r = project_one(splats[src[j]], false);
+	if (r.visible) {
+		projected[j] = r.p;
+		rects[j] = tile_rect_of(r.p);
+	} else {
+		projected[j] = Projected(vec2<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0u, 0.0);
+		rects[j] = vec2<u32>(1u, 0u);
+	}
 }
 `
 
@@ -152,8 +243,8 @@ Project_Params :: struct {
 	near, far:     f32,
 	count:         u32,
 	ortho:         u32,
-	debug:         u32,
-	_pad:          u32,
+	write_src:     u32,
+	margin:        f32,
 }
 #assert(size_of(Project_Params) == 160)
 
@@ -165,11 +256,19 @@ Project :: struct {
 	keys:      wgpu.Buffer,
 	values:    wgpu.Buffer,
 	src:       wgpu.Buffer,
-	args:      wgpu.Buffer, // drawIndirect arguments: 4 vertices, `visible` instances; reset every frame
+	rects:     wgpu.Buffer, // per slot, the tiles it touches (see the shader)
+	args:      wgpu.Buffer, // drawIndirect arguments: 4 vertices, `visible` instances; reset with each project pass
+	dispatch:  wgpu.Buffer, // the reproject kernel's indirect workgroup counts
 	module:    wgpu.ShaderModule,
 	pipeline:  wgpu.ComputePipeline,
+	reproject: wgpu.ComputePipeline,
+	reproject_args: wgpu.ComputePipeline,
 	layout:    wgpu.BindGroupLayout,
+	pl:        wgpu.PipelineLayout,
 	group:     wgpu.BindGroup,
+	args_layout: wgpu.BindGroupLayout, // reproject_args: the count and `dispatch` alone
+	args_pl:   wgpu.PipelineLayout,
+	args_group: wgpu.BindGroup,
 	count:     u32,
 }
 
@@ -186,22 +285,40 @@ project_init :: proc(g: ^Gpu, s: ^Splats) -> (p: Project, ok: bool) {
 	p.keys = wgpu.DeviceCreateBuffer(g.device, &{label = "keys", usage = {.Storage, .CopySrc}, size = n * 4})
 	p.values = wgpu.DeviceCreateBuffer(g.device, &{label = "values", usage = {.Storage, .CopySrc}, size = n * 4})
 	p.src = wgpu.DeviceCreateBuffer(g.device, &{label = "src", usage = {.Storage, .CopySrc}, size = n * 4})
+	p.rects = wgpu.DeviceCreateBuffer(g.device, &{label = "tile rects", usage = {.Storage}, size = n * 8})
 	p.args = wgpu.DeviceCreateBuffer(g.device, &{label = "draw args", usage = {.Storage, .Indirect, .CopySrc, .CopyDst}, size = 16})
+	p.dispatch = wgpu.DeviceCreateBuffer(g.device, &{label = "reproject dispatch", usage = {.Storage, .Indirect}, size = 16})
 
 	p.module = wgpu.DeviceCreateShaderModule(g.device, &{
 		label = "project.wgsl",
 		nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = PROJECT_WGSL},
 	})
-	p.pipeline = wgpu.DeviceCreateComputePipeline(g.device, &{
-		label = "project",
-		compute = {module = p.module, entryPoint = "project"},
-	})
-	if p.pipeline == nil {
+	// Explicit layouts: project and reproject share one bind group (bindings
+	// 0-6); reproject_args has its own (6 and 7), so that `dispatch` is never
+	// bound while the reproject reads it as indirect arguments.
+	storage :: proc(binding: u32, read_only := false) -> wgpu.BindGroupLayoutEntry {
+		return {binding = binding, visibility = {.Compute}, buffer = {type = .ReadOnlyStorage if read_only else .Storage}}
+	}
+	layout_entries := [8]wgpu.BindGroupLayoutEntry{
+		{binding = 0, visibility = {.Compute}, buffer = {type = .Uniform}},
+		storage(1, true), storage(2), storage(3), storage(4), storage(5), storage(6), storage(8),
+	}
+	p.layout = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "project", entryCount = len(layout_entries), entries = &layout_entries[0]})
+	p.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "project", bindGroupLayoutCount = 1, bindGroupLayouts = &p.layout})
+	args_entries := [2]wgpu.BindGroupLayoutEntry{storage(6), storage(7)}
+	p.args_layout = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "reproject args", entryCount = len(args_entries), entries = &args_entries[0]})
+	p.args_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "reproject args", bindGroupLayoutCount = 1, bindGroupLayouts = &p.args_layout})
+	compute :: proc(g: ^Gpu, pl: wgpu.PipelineLayout, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
+		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = pl, compute = {module = module, entryPoint = entry}})
+	}
+	p.pipeline = compute(g, p.pl, p.module, "project")
+	p.reproject = compute(g, p.pl, p.module, "reproject")
+	p.reproject_args = compute(g, p.args_pl, p.module, "reproject_args")
+	if p.pipeline == nil || p.reproject == nil || p.reproject_args == nil {
 		fmt.eprintln("project: no pipeline (the error is printed above)")
 		return p, false
 	}
-	p.layout = wgpu.ComputePipelineGetBindGroupLayout(p.pipeline, 0)
-	entries := [7]wgpu.BindGroupEntry{
+	entries := [8]wgpu.BindGroupEntry{
 		{binding = 0, buffer = p.params, size = size_of(Project_Params)},
 		{binding = 1, buffer = s.buffer, size = s.bytes},
 		{binding = 2, buffer = p.projected, size = n * size_of(cpu.Projected)},
@@ -209,27 +326,38 @@ project_init :: proc(g: ^Gpu, s: ^Splats) -> (p: Project, ok: bool) {
 		{binding = 4, buffer = p.values, size = n * 4},
 		{binding = 5, buffer = p.src, size = n * 4},
 		{binding = 6, buffer = p.args, size = 16},
+		{binding = 8, buffer = p.rects, size = n * 8},
 	}
 	p.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "project", layout = p.layout, entryCount = len(entries), entries = &entries[0]})
+	args_bind := [2]wgpu.BindGroupEntry{
+		{binding = 6, buffer = p.args, size = 16},
+		{binding = 7, buffer = p.dispatch, size = 16},
+	}
+	p.args_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "reproject args", layout = p.args_layout, entryCount = len(args_bind), entries = &args_bind[0]})
 	return p, true
 }
 
-project_set_camera :: proc(g: ^Gpu, p: ^Project, cam: cpu.Project_Camera, debug: bool) {
+// The camera for the next pass. reset: zero the count for a project pass;
+// a reproject keeps it. write_src: record each slot's splat (--check, and
+// the game camera, whose reproject reads it).
+project_set_camera :: proc(g: ^Gpu, p: ^Project, cam: cpu.Project_Camera, write_src: bool, reset := true) {
 	params := Project_Params{
-		view   = cam.view,
-		proj   = cam.proj,
-		screen = cam.screen,
-		near   = cam.near,
-		far    = cam.far,
-		count  = p.count,
-		ortho  = u32(cam.ortho),
-		debug  = u32(debug),
+		view      = cam.view,
+		proj      = cam.proj,
+		screen    = cam.screen,
+		near      = cam.near,
+		far       = cam.far,
+		count     = p.count,
+		ortho     = u32(cam.ortho),
+		write_src = u32(write_src),
+		margin    = cam.margin,
 	}
 	wgpu.QueueWriteBuffer(g.queue, p.params, 0, &params, size_of(params))
+	if !reset do return
 	// A quad as a 4-vertex strip, no instances yet: the pass counts them.
 	// Queue writes land before the next submit, so this resets every frame.
-	reset := [4]u32{4, 0, 0, 0}
-	wgpu.QueueWriteBuffer(g.queue, p.args, 0, &reset, size_of(reset))
+	zero := [4]u32{4, 0, 0, 0}
+	wgpu.QueueWriteBuffer(g.queue, p.args, 0, &zero, size_of(zero))
 }
 
 // Where the visible count sits in `args`.
@@ -247,6 +375,23 @@ project_encode :: proc(p: ^Project, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer)
 	wgpu.ComputePassEncoderRelease(pass)
 }
 
+// The game camera's frame between re-sorts, timed as "reproject". The count
+// stays as the last project pass left it; the workgroups follow it on the GPU.
+reproject_encode :: proc(p: ^Project, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
+	desc := wgpu.ComputePassDescriptor{label = "reproject", timestampWrites = timer_writes(timer, .Reproject)}
+	pass := wgpu.CommandEncoderBeginComputePass(enc, &desc)
+	wgpu.ComputePassEncoderSetBindGroup(pass, 0, p.args_group)
+	wgpu.ComputePassEncoderSetPipeline(pass, p.reproject_args)
+	wgpu.ComputePassEncoderDispatchWorkgroups(pass, 1, 1, 1)
+	// the main group does not hold `dispatch`: a dispatch may not read a
+	// buffer as its indirect arguments while it is bound as storage
+	wgpu.ComputePassEncoderSetBindGroup(pass, 0, p.group)
+	wgpu.ComputePassEncoderSetPipeline(pass, p.reproject)
+	wgpu.ComputePassEncoderDispatchWorkgroupsIndirect(pass, p.dispatch, 0)
+	wgpu.ComputePassEncoderEnd(pass)
+	wgpu.ComputePassEncoderRelease(pass)
+}
+
 // Workgroups for n threads, folded into y past the 65,535 a dimension allows.
 dispatch_2d :: proc(n: u32, wg: u32) -> (x, y: u32) {
 	groups := (n + wg - 1) / wg
@@ -257,10 +402,14 @@ dispatch_2d :: proc(n: u32, wg: u32) -> (x, y: u32) {
 
 project_destroy :: proc(p: ^Project) {
 	if p.group != nil do wgpu.BindGroupRelease(p.group)
+	if p.args_group != nil do wgpu.BindGroupRelease(p.args_group)
+	if p.args_pl != nil do wgpu.PipelineLayoutRelease(p.args_pl)
+	if p.args_layout != nil do wgpu.BindGroupLayoutRelease(p.args_layout)
+	for pp in ([]wgpu.ComputePipeline{p.pipeline, p.reproject, p.reproject_args}) do if pp != nil do wgpu.ComputePipelineRelease(pp)
+	if p.pl != nil do wgpu.PipelineLayoutRelease(p.pl)
 	if p.layout != nil do wgpu.BindGroupLayoutRelease(p.layout)
-	if p.pipeline != nil do wgpu.ComputePipelineRelease(p.pipeline)
 	if p.module != nil do wgpu.ShaderModuleRelease(p.module)
-	for b in ([]wgpu.Buffer{p.params, p.projected, p.keys, p.values, p.src, p.args}) {
+	for b in ([]wgpu.Buffer{p.params, p.projected, p.keys, p.values, p.src, p.rects, p.args, p.dispatch}) {
 		if b != nil {
 			wgpu.BufferDestroy(b)
 			wgpu.BufferRelease(b)
@@ -280,6 +429,7 @@ project_destroy :: proc(p: ^Project) {
 
 Timed :: enum {
 	Project,
+	Reproject, // the game camera between re-sorts
 	Sort,      // depth sort
 	Bin,       // tiles: count, scan, emit
 	Tile_Sort, // tiles: the pairs by tile
@@ -289,6 +439,7 @@ Timed :: enum {
 
 TIMED_NAMES := [Timed]string {
 	.Project   = "project",
+	.Reproject = "reproject",
 	.Sort      = "sort",
 	.Bin       = "bin",
 	.Tile_Sort = "tile sort",
@@ -304,7 +455,16 @@ Timer_Slot :: struct {
 	buffer:  wgpu.Buffer,
 	pending: bool,
 	ran:     bit_set[Timed],
+	tag:     int, // the timer's tag when this frame was encoded
 	timer:   ^Gpu_Timer,
+}
+
+// A time recorded under a tag (--sweep: the phase), so a readback arriving
+// a frame or two late still counts for the phase that ran it.
+Tagged_Time :: struct {
+	tag:   int,
+	which: Timed,
+	ms:    f64,
 }
 
 Gpu_Timer :: struct {
@@ -322,10 +482,13 @@ Gpu_Timer :: struct {
 	invalid:   [Timed]int, // samples whose end was not after their begin
 	visible:   u32,
 	pairs:     u32, // tile pairs wanted in the last timed frame
+	tag:       int, // set per frame; < 0: not tagged
+	tagged:    [dynamic]Tagged_Time,
 }
 
 timer_init :: proc(g: ^Gpu, t: ^Gpu_Timer) {
 	t.use_slot = -1
+	t.tag = -1
 	if !g.has_timestamps do return
 	t.queries = wgpu.DeviceCreateQuerySet(g.device, &{label = "pass times", type = .Timestamp, count = TIMER_QUERIES})
 	t.resolve = wgpu.DeviceCreateBuffer(g.device, &{label = "timestamp resolve", usage = {.QueryResolve, .CopySrc}, size = TIMER_QUERIES * 8})
@@ -365,6 +528,7 @@ timer_encode :: proc(t: ^Gpu_Timer, enc: wgpu.CommandEncoder, args: wgpu.Buffer,
 	if args != nil do wgpu.CommandEncoderCopyBufferToBuffer(enc, args, VISIBLE_OFFSET, dst, TIMER_QUERIES * 8, 4)
 	if pair_args != nil do wgpu.CommandEncoderCopyBufferToBuffer(enc, pair_args, 8, dst, TIMER_QUERIES * 8 + 4, 4)
 	t.slots[t.use_slot].ran = t.ran
+	t.slots[t.use_slot].tag = t.tag
 }
 
 // After the submit: ask for the buffer; the callback fills in the times.
@@ -398,6 +562,7 @@ on_timer_mapped :: proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, 
 			t.ms[which] = f64(b - a) * f64(t.period_ns) / 1e6
 			cpu.rolling_push(&t.recent[which], t.ms[which])
 			if t.record do append(&t.all[which], t.ms[which])
+			if s.tag >= 0 do append(&t.tagged, Tagged_Time{s.tag, which, t.ms[which]})
 		} else if t.record {
 			t.invalid[which] += 1
 		}
@@ -409,6 +574,7 @@ timer_destroy :: proc(t: ^Gpu_Timer) {
 	release_buffer(t.resolve)
 	if t.queries != nil do wgpu.QuerySetRelease(t.queries)
 	for &a in t.all do delete(a)
+	delete(t.tagged)
 	t^ = {}
 }
 
@@ -430,7 +596,7 @@ project_check :: proc(g: ^Gpu, p: ^Project, cloud: []cpu.Packed_Splat, cams: []c
 		wgpu.BufferRelease(rb)
 	}
 	for cam, ci in cams {
-		project_set_camera(g, p, cam, debug = true)
+		project_set_camera(g, p, cam, write_src = true)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		project_encode(p, enc, nil)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, p.args, 0, rb, 0, 16)

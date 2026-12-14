@@ -2,7 +2,7 @@
 
 A standalone Gaussian-splat viewer on WebGPU (`vendor:wgpu`, Metal on macOS), built to measure whether sandtable should move off raylib / OpenGL. It shares no code with sandtable: the projection is ported from sandtable's `app/splat.odin`, and the cameras copy sandtable's controls and conventions so both programs can be pointed at the same view.
 
-Status: **steps 1-5 of 7, and a compute tile rasteriser**: window, device, frame loop, orbit camera, frame-time readout; a `.ply` streamed, converted, packed and uploaded; the project pass, checked against a CPU port of sandtable's vertex shader; a GPU radix sort, checked entry for entry against a CPU one; the soft splat draw by a compute tile rasteriser (the default) or by the hardware (`--draw gaussians`, soft and crisp), the tiles checked against a CPU reference image; GPU time per pass.
+Status: **steps 1-5 of 7, and a compute tile rasteriser**: window, device, frame loop, orbit camera, frame-time readout; a `.ply` streamed, converted, packed and uploaded; the project pass, checked against a CPU port of sandtable's vertex shader; a GPU radix sort, checked entry for entry against a CPU one; the soft splat draw by a compute tile rasteriser (the default) or by the hardware (`--draw gaussians`, soft and crisp), the tiles checked against a CPU reference image; GPU time per pass; sandtable's orthographic game camera beside the orbit camera, drawn at its art target's size and re-sorted only when sandtable would re-sort.
 
 Why the tile rasteriser (M4 Pro, 8.54 M splats, 1280 x 720, orbit view): projecting and culling takes 2.9 ms and the depth sort 4.9 ms, but drawing the 8.53 M visible splats as hardware quads takes about 69 ms of frame time, about 8 ns a splat at any window size (it got slower at 320 x 180), about what sandtable's OpenGL draw costs per splat. The hardware draw cannot reach 16.7 ms at this count in either API. The tile rasteriser blends per 16 x 16 tile in compute, front to back, and stops when a tile is opaque. Its backward pass, for training, comes later.
 
@@ -46,6 +46,16 @@ Without a file it shows the grid alone.
 | `--crisp` | start in sandtable's crisp mode |
 | `--no-sort` | skip the sort: soft splats blend in the wrong order, but its cost shows by difference |
 | `--check` | before the first frame, compare the project pass with the CPU reference for three cameras (see *Project pass*) |
+| `--camera KIND` | `orbit` (default) or `game`: sandtable's game camera (see *Game camera*) |
+| `--art WxH` | the game camera's art target in art pixels, default 448x256 |
+| `--ss N` | and its supersampling, 1 to 4, default 2: the splats are drawn at 896 x 512 |
+| `--view X,Y,Z,AZ,H` | the game camera's start: a sandtable level's `"view"` (target, azimuth, viewHeight), to put both programs on the same view. Default: framed as sandtable frames a cloud with no level |
+| `--crop "X,Z;X,Z;X,Z…"` | keep only the splats whose footprint (x, z) is inside this polygon, at any height (see *Pruning*) |
+| `--keep F` | then keep the share F (0 to 1) of the splats that show most |
+| `--raster NAME` | the tile raster variant (see *Raster variants and the sweep*), default `b256s4` |
+| `--bin MODE` | `count` (default) or `folded`: where binning gets each splat's tiles |
+| `--sweep S` | tiles mode: time every raster variant, then the other binning, S seconds each (the first 0.5 s left out), print a table and quit |
+| `--turn DEG` | the game camera turns DEG degrees a second by itself, as sandtable's bench turns 6 |
 
 | Key / mouse | Does |
 |-------------|------|
@@ -55,6 +65,12 @@ Without a file it shows the grid alone.
 | `G` | grid and axes on / off (off at start when a cloud is loaded) |
 | `P` | next draw mode: tiles, Gaussians, points, none |
 | `C` | soft / crisp |
+| `V` | orbit / game camera |
+| game camera: left drag | turn about the vertical, 0.3° a pixel (sandtable's controls throughout) |
+| game camera: right or middle drag, shift + left drag | pan, the ground staying under the cursor |
+| game camera: wheel, sideways swipe | zoom 10% a notch; turn 6° a notch |
+| game camera: `Left`, `Right` | turn 90° |
+| game camera: `K` | print the ground point under the cursor and the `--crop` argument of all points picked so far |
 | `Esc`, `Q` | quit |
 
 ## Loading
@@ -121,6 +137,62 @@ Walking each thread's keys backwards (which breaks only stability) or reading th
 
 The first version used 8-bit digits, 32-bit float keys, and sorted each 256-key block with eight one-bit splits: 64 barriers per 256 keys and a histogram of 8.5 M entries. It took 28.5 ms for 8.53 M pairs on the M4 Pro. The start-up line says whether the adapter offers subgroups (Apple's SIMD-group operations), the next lever if the sort needs to be faster still.
 
+## Game camera
+
+`--camera game` or `V`: sandtable's game camera (`app/cameras.odin` `Iso`, the re-sort in `app/main.odin`), in `cpu/game.odin` and `game.odin`. It is there to measure the view the game is played in, which sees far fewer splats than the orbit view and sorts far less often.
+
+| | sandtable | here |
+|---|---|---|
+| view | orthographic, azimuth 45°, elevation 38° (fixed), turns about the vertical only | the same |
+| framing | target the centre, view height 1.7 extents (zoom 0.15 to 4), distance 6 | the same; `--view` takes a level's stored view |
+| size | the splats into an art target (art pixels times supersampling), scaled up over the window so it covers it | the same, 448 x 256 x 2 = 896 x 512 by default, nearest neighbour; `view height` is what the window shows vertically, the target a little more |
+| what is sorted | the splats that can reach the view and 30% more on each side (`CULL_MARGIN`), on the CPU | the project pass culls to the target grown by 30% (the margin is in pixels around the 3σ square, sandtable's in world units around 3 × the largest scale: the same box in an orthographic view up to the radius) |
+| re-sort | view direction turned 1.81° (cos 0.9995), zoom changed 2%, or panned through half the margin | the same test (`cpu.game_needs_sort`) |
+| between re-sorts | draws every sorted splat from the order it kept | the `reproject` kernel projects the sorted splats again, in place, for the frame's camera; no project pass over the cloud, no depth sort |
+| not ported | | the art grid's snapping to whole art pixels (against shimmer), the pixel-art post pass, GLB objects |
+
+The 1.81° is of the view direction. Turning about the vertical at 38° of tilt moves the view direction cos 38° as far, so a re-sort comes every **2.30° of azimuth**: every 0.38 s at the bench's 6° a second. sandtable's comment says ~1.8°; its code does what is described here.
+
+**The cache.** A re-sort frame runs the project pass with the margin (writing each slot's splat index, `src`) and the depth sort, as any orbit frame does. Every other frame runs `reproject` instead: for each slot j below the count the last project pass left, `projected[j]` from `splats[src[j]]` with the frame's camera. Keys, values, the count and the draw arguments are untouched, so the sort's order and the indirect draw stay valid. The kernel is dispatched indirectly, its workgroups computed on the GPU from that count (in a bind group of its own: a dispatch may not read its indirect arguments from a buffer it has bound as storage). It does not cull by the screen: like sandtable, everything sorted is drawn, the hardware clipping what lies off the target, the tiles binning nothing there. A splat that falls behind the camera or out of the depth range is written with radius and opacity 0. Points mode draws every splat and ignores the cache; changing the draw mode or the camera forces a re-sort.
+
+**The frame.** The orbit camera draws on the surface. The game camera draws into the art target (the surface's 8-bit format and a depth target), the tiles' image copied in as the orbit camera copies it to the surface, and a second pass scales the target over the window (`cpu.cover`). The exit summary adds one line:
+
+```
+game: art 448x256 at ss 2 (896x512 px, x1.43 over the window)  |  8 re-sorts in 16 frames (one every 2.0)  |  at the end: --view -0.0204,3.989,0.0714,82.22,62.11
+```
+
+(the sandbox's software GPU at 3 fps, turning 6° a second: 2° a frame, so a re-sort every other frame; at 60 fps it is one in 23). The `--view` it prints puts the camera back where the run ended.
+
+and the `gpu project` and `gpu sort` lines count only the re-sort frames, `gpu reproject` the others. The title says `sorted` instead of `visible`: the count includes the margin.
+
+**What to measure.** `--camera game --seconds 15` in tiles mode and with `--draw gaussians`, still and with `--turn 6`, on the home capture with the home level's `--view`: the still run is the draw alone, the turning one adds a re-sort every 0.38 s.
+
+**--check** adds three lines. `game` is the project check for a game camera zoomed to 0.3 of the framing, with the margin, so the count is compared with the CPU's for the margin cull. `reproject` projects and sorts with that camera, then reprojects with one turned 2° and panned (short of a re-sort) and compares every slot with `cpu.project_splat` without the screen cull: the count unchanged, the slots moved, the same values, zeros where the CPU culls. The second `game` line is the tile check drawn from that state at the art size:
+
+```
+check game     visible gpu 371208 cpu 371208 (+0)  |  65536 compared: ndc 1.2e-07  …  |  ok
+check reproject  sorted with the margin gpu 371208 cpu 371208 (+0), 331650 in the exact view  |  count after 371208  |  65536 compared, 65536 moved: ndc 1.2e-07  radius 7.1e-05  conic 1.1e-06  over 1e-3: 0  colour 0  not zeroed 0  |  ok
+check game     371208 splats, 911829 pairs (2.46 a splat, capacity 1600000)  |  image vs CPU reference: max 1/255, mean 0.003, 0.000% of channels over 2/255  |  ok
+```
+
+Ignoring the margin in the shader's cull makes `game` and `reproject` report `MISMATCH` (40,717 splats short); reprojecting `splats[j]` instead of `splats[src[j]]`, or culling by the screen in the reproject, makes `reproject` report it.
+
+## Pruning
+
+To measure what fewer splats buy before deciding how to make them fewer for good, `--crop` and `--keep` drop splats at load, after the conversion and before anything goes to the GPU (`cpu/prune.odin`). Both keep the splats' order; the framing and the zoom range follow what is left. A line says what went:
+
+```
+prune: 400000 splats, 284444 inside the 4-point crop (71.1%), 142222 kept of those at --keep 0.5 (importance >= 0.00195)  |  0.14 M left (35.6%)
+```
+
+**`--crop`** keeps the splats whose (x, z) is inside a polygon, even-odd, at every height: the cut around the property that sandtable's captures were given in an editor, without exporting a file. The coordinates are the viewer's (RUB metres, the same as a sandtable level's). To mark one, open the game camera, put the cursor on each corner of the plot in turn and press `K`: each press prints the point on the ground (the plane at the cloud's 5th percentile of height) and the whole `--crop` argument so far, ready to paste. Turn the view with the arrows to reach the far side.
+
+```
+pick 2: x -15.004 z 7.716 (on y = 0.00)  |  --crop "-3.496,-3.792;-15.004,7.716"
+```
+
+**`--keep F`** keeps exactly the share F, rounded up, of what the crop left, the splats with the highest *importance*: opacity times the product of the two largest scales (the footprint, up to π). The faint and the small go first; a large faint splat outranks a small opaque one. It is a first guess at a ranking: the image says whether it is the right one.
+
 ## Tile rasteriser
 
 `tiles.odin`, after Brush's approach, every frame after the project pass and the depth sort (far to near):
@@ -148,6 +220,42 @@ check tiles    200000 splats, 387010 pairs (1.94 a splat, capacity 800000)  |  i
 
 Reading each batch far to near instead of near to far, or walking a neighbouring sub-tile's list instead of a thread's own, makes both report `MISMATCH`. An earlier version of the list-building scan, using arrays in function memory, gave a different wrong image on each run; `--check` is what caught it. The tiles blend in floats and round once; the hardware blends into the 8-bit target splat by splat, so the two differ slightly in smooth gradients.
 
+## Raster variants and the sweep
+
+The raster is the largest pass (23 to 35 ms of a game-camera frame on the M4 Pro) and its cost follows the tile pairs, about 2.3 ns a pair, not the pixels; why is not yet known. The sub-tile lists made it faster, by less than their eightfold cut in loop iterations, so building the lists, the scattered reads or occupancy (workgroup memory) is suspect. To find out on the Mac in one run, the raster's text is a template on two constants and nine variants are built from it:
+
+| Variant | Batch held in workgroup memory | Sub-tile lists | Workgroup memory |
+|---|---|---|---|
+| `b256s4` (default) | 256 | 16 of 4 x 4 | 19.1 kB |
+| `b128s4`, `b64s4` | 128, 64 | 16 of 4 x 4 | 9.6, 4.8 kB |
+| `b256s8`, `b128s8`, `b64s8` | 256, 128, 64 | 4 of 8 x 8 | 12.0, 6.0, 3.0 kB |
+| `b256all`, `b128all`, `b64all` | 256, 128, 64 | none: every thread walks the batch (as before the lists) | 10.3, 5.1, 2.6 kB |
+
+A smaller batch means fewer barriers wasted on a tile that is nearly opaque, and less memory, so more tiles in flight at once; a larger sub-tile means a cheaper list but more entries per thread.
+
+**Folded binning** (`--bin folded`). The project pass, and the game camera's reproject, store each slot's rectangle of tiles (`rects`, 8 bytes: x0 | y0 << 16, x1 | y1 << 16). Binning then counts and emits from that instead of reading each splat's 32 projected bytes and working its box out twice. The count and the pairs come from the same stored rectangle, so they cannot disagree even if two shader modules round a box differently.
+
+`--sweep S` runs each raster variant with the binning asked for, then the default variant with the other binning, S seconds each, in the camera and view given (`--camera game --view …`, `--crop …` all apply). GPU times are recorded by phase (a readback arriving a frame late still counts for its phase). It prints:
+
+```
+sweep: 10 phases of 2.5 s, the first 0.5 s of each left out  |  Game camera, 896x512 px
+sweep raster    bin      wg mem   frames  frame ms   p95  raster ms  bin ms
+sweep b256s4    count    19.1 kB       8    274.51  313.9     176.59   31.69
+…
+sweep b256s4    folded   19.1 kB       7    281.19  300.2     185.75   24.16
+```
+
+(the sandbox's software GPU: the mechanics, not the times). The `summary:` and `gpu` lines of a sweep mix all phases; read the table.
+
+**--check** runs every variant compiled (all of them with `--check`) and the other binning on the same projected and sorted splats as the variant in use, against the same CPU reference, and adds one line per view:
+
+```
+check tiles    b256s4   count  400000 splats, 754728 pairs (1.89 a splat, capacity 1600000)  |  image vs CPU reference: max 1/255, mean 0.000, 0.000% of channels over 2/255  |  ok
+check tiles    9 more variants on the same splats  |  worst max 1/255, worst 0.000% of channels over 2/255  |  ok
+```
+
+A broken variant is named: walking a neighbouring sub-tile's list in the batch-128 variants only gives `MISMATCH: b128s4/count b128s8/count`; a stored rectangle one tile short gives `MISMATCH: b256s4/folded`; dropping the scan's sixth counter word fails the three 4 x 4 variants and no other.
+
 ## Draw
 
 `draw.odin`: one quad per visible splat, a 4-vertex strip, by `drawIndirect` on the arguments the project pass counted into, so the CPU never learns the visible count. Instance i reads `projected[values[i]]`, back to front once sorted. The shaders are sandtable's with the per-splat work already done:
@@ -166,6 +274,7 @@ With timestamp queries (the M4 Pro has them) each pass is timed on the GPU: the 
 ```
 gpu: Tiles at the end, 8.53 M visible, … M tile pairs
 gpu project      … timed (0 invalid)  mean … ms  p50 …  p95 …  max …
+gpu reproject    …   (game camera, frames between re-sorts)
 gpu sort         …
 gpu bin          …
 gpu tile sort    …
@@ -213,11 +322,12 @@ Frame time is the wall clock between presents, and p50 / p95 / p99 use the same 
 
 | File | Holds | Tests |
 |------|-------|-------|
-| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, the CPU references of the project pass, the radix sort and the soft draw, the orbit camera (sandtable's controls), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
+| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, pruning (crop and keep), the CPU references of the project pass, the radix sort and the soft draw, the orbit camera and the game camera (sandtable's controls, cull margin and re-sort rule), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
 | `gpu.odin` | instance, adapter, limits, features, device, error callbacks, surface format and present mode | on the Mac |
 | `grid.odin` | the grid and axes: one pipeline, one uniform buffer | on the Mac |
 | `splats.odin` | the splat storage buffer and its upload; for now the point pipeline that draws the centres | on the Mac |
-| `project.odin` | the project pass, GPU timing, `--check` | `--check` |
+| `project.odin` | the project pass, the game camera's reproject kernel, GPU timing, `--check` | `--check` |
+| `game.odin` | the game camera's art target, the upscale over the window, the reproject check | `--check` |
 | `sort.odin` | the GPU radix sort and its check | `--check` |
 | `scan.odin` | GPU exclusive prefix sum in levels | via the sort and tile checks |
 | `tiles.odin` | the tile rasteriser and its check | `--check` |
@@ -226,5 +336,5 @@ Frame time is the wall clock between presents, and p50 / p95 / p99 use the same 
 | `main.odin` | flags, window, input, frame loop, readout | on the Mac |
 
 ```
-odin test cpu   # 27: the box of kept pixels holds every pixel the soft draw keeps (3000 random splats) and is tighter than the quad for most; tile rectangles cover every quad pixel (on borders, off the target), the reference rasteriser (one splat, order, far-to-near equal to front-to-back); radix sort equal to a stable comparison sort (random keys, many duplicates, 16 and 24 bits), depth keys back to front; projection of a round splat (3σ, conic) and an elongated one turned, orthographic size, the four culls, radius clamps, depth keys; header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
+odin test cpu   # 38: pruning: a concave footprint at any height, exactly the share kept and in order (ties included), importance by opacity and the two largest axes, the footprint argument parsed and refused; a ground point shown in the window and picked back with K; the game camera: sandtable's framing, the window showing view height and centred at any turn, the target covering the window, the pan holding the ground under the cursor, the controls and their clamps, the re-sort at 2.30° of azimuth (not 2.25), 2% zoom and half the margin of pan, the margin cull and the reproject's keeping of splats off the target; the box of kept pixels holds every pixel the soft draw keeps (3000 random splats) and is tighter than the quad for most; tile rectangles cover every quad pixel (on borders, off the target), the reference rasteriser (one splat, order, far-to-near equal to front-to-back); radix sort equal to a stable comparison sort (random keys, many duplicates, 16 and 24 bits), depth keys back to front; projection of a round splat (3σ, conic) and an elongated one turned, orthographic size, the four culls, radius clamps, depth keys; header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
 ```
