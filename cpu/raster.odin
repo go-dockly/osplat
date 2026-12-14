@@ -102,3 +102,131 @@ raster_reference :: proc(projected: []Projected, order: []u32, w, h: int, backgr
 	}
 	return out
 }
+
+// What the tile raster does in one frame (--stats), counted over the whole
+// image. The GPU's counting build (tiles.odin) counts the same.
+//   loaded   entries read from the tile lists into workgroup memory: whole
+//            batches, until the batch after which every pixel of the tile
+//            is opaque
+//   walked   entries a pixel went through: those in its sub-tile's list
+//            (every entry, with no lists), up to the one that made it opaque
+//   blended  of those, the fragments kept (inside the box, power <= 0,
+//            alpha >= 1/255): the work of blending
+//   opaque   pixels that reached T < 1e-4 and stopped early
+Raster_Counts :: struct {
+	loaded, walked, blended, opaque: u64,
+}
+
+// The sub-tiles of side subw (4 or 8) whose pixel centres a box can reach;
+// bit s is sub-tile s, row-major. tiles.odin's sub_mask.
+sub_tile_mask :: proc(c, e: [2]f32, origin: [2]f32, subw: int) -> u32 {
+	sx := TILE / subw
+	xm, ym: u32
+	for q in 0 ..< sx {
+		lo := origin + f32(q * subw) + 0.5
+		hi := lo + f32(subw - 1)
+		if c.x + e.x >= lo.x && c.x - e.x <= hi.x do xm |= 1 << uint(q)
+		if c.y + e.y >= lo.y && c.y - e.y <= hi.y do ym |= 1 << uint(q)
+	}
+	mask: u32
+	for q in 0 ..< sx do if (ym >> uint(q)) & 1 != 0 do mask |= xm << uint(sx * q)
+	return mask
+}
+
+// The tile raster's walk on the CPU, for one raster variant: tiles of 16 x 16,
+// lists near to far, batches of `batch`, sub-tiles of `subw` (16: no lists).
+// `order`: indices into `projected`, far to near, as for raster_reference.
+// Binning as count_tiles does it: splat_extent, tile_rect.
+raster_counts :: proc(projected: []Projected, order: []u32, w, h, batch, subw: int) -> (n: Raster_Counts) {
+	tiles_x, tiles_y := (w + TILE - 1) / TILE, (h + TILE - 1) / TILE
+	screen := [2]f32{f32(w), f32(h)}
+	n_tiles := tiles_x * tiles_y
+	// the tile lists, near to far: count, prefix sum, fill
+	starts := make([]int, n_tiles + 1, context.temp_allocator)
+	for k := len(order) - 1; k >= 0; k -= 1 {
+		p := projected[order[k]]
+		c, e := splat_pixel_centre(p.ndc, screen), splat_extent(p)
+		if e.x <= 0 do continue
+		x0, y0, x1, y1 := tile_rect(c, e, i32(tiles_x), i32(tiles_y))
+		for ty in y0 ..= y1 do for tx in x0 ..= x1 do starts[int(ty) * tiles_x + int(tx) + 1] += 1
+	}
+	for t in 0 ..< n_tiles do starts[t + 1] += starts[t]
+	lists := make([]u32, starts[n_tiles], context.temp_allocator)
+	at := make([]int, n_tiles, context.temp_allocator)
+	copy(at, starts[:n_tiles])
+	for k := len(order) - 1; k >= 0; k -= 1 {
+		p := projected[order[k]]
+		c, e := splat_pixel_centre(p.ndc, screen), splat_extent(p)
+		if e.x <= 0 do continue
+		x0, y0, x1, y1 := tile_rect(c, e, i32(tiles_x), i32(tiles_y))
+		for ty in y0 ..= y1 do for tx in x0 ..= x1 {
+			t := int(ty) * tiles_x + int(tx)
+			lists[at[t]] = order[k]
+			at[t] += 1
+		}
+	}
+
+	sx := TILE / subw
+	nsub := sx * sx
+	for t in 0 ..< n_tiles {
+		list := lists[starts[t]:starts[t + 1]]
+		if len(list) == 0 do continue
+		tx, ty := t % tiles_x, t / tiles_x
+		origin := [2]f32{f32(tx * TILE), f32(ty * TILE)}
+		T: [TILE * TILE]f32
+		done: [TILE * TILE]bool
+		left_in: [16]int // pixels not yet opaque, per sub-tile
+		left := 0
+		for y in 0 ..< TILE do for x in 0 ..< TILE {
+			i := y * TILE + x
+			T[i] = 1
+			if tx * TILE + x < w && ty * TILE + y < h {
+				left_in[(y / subw) * sx + x / subw] += 1
+				left += 1
+			} else {
+				done[i] = true // outside the image: done from the start, as on the GPU
+			}
+		}
+		last := -1 // the entry after which every pixel was opaque
+		for slot, k in list {
+			p := projected[slot]
+			c, e := splat_pixel_centre(p.ndc, screen), splat_extent(p)
+			mask := u32(1) if nsub == 1 else sub_tile_mask(c, e, origin, subw)
+			for s in 0 ..< nsub do if (mask >> uint(s)) & 1 != 0 do n.walked += u64(left_in[s])
+			// the pixels of this tile whose centres can be inside the box;
+			// the test itself is the GPU's, below
+			lo_x := max(int(math.floor(c.x - e.x)) - 1, tx * TILE)
+			hi_x := min(int(math.ceil(c.x + e.x)) + 1, tx * TILE + TILE - 1)
+			lo_y := max(int(math.floor(c.y - e.y)) - 1, ty * TILE)
+			hi_y := min(int(math.ceil(c.y + e.y)) + 1, ty * TILE + TILE - 1)
+			opacity := f32(p.rgba >> 24) / 255
+			for py in lo_y ..= hi_y do for px in lo_x ..= hi_x {
+				i := (py - ty * TILE) * TILE + (px - tx * TILE)
+				if done[i] do continue
+				// tiles.odin's blend_one
+				d := [2]f32{f32(px) + 0.5, f32(py) + 0.5} - c
+				if abs(d.x) > e.x || abs(d.y) > e.y do continue
+				dx, dy := d.x, -d.y
+				power := -0.5 * (p.conic[0] * dx * dx + p.conic[2] * dy * dy) - p.conic[1] * dx * dy
+				if power > 0 do continue
+				alpha := math.exp(power) * opacity
+				if alpha < 1.0 / 255.0 do continue
+				n.blended += 1
+				T[i] *= 1 - alpha
+				if T[i] < 1e-4 {
+					done[i] = true
+					n.opaque += 1
+					left_in[((py - ty * TILE) / subw) * sx + (px - tx * TILE) / subw] -= 1
+					left -= 1
+				}
+			}
+			if left == 0 {
+				last = k
+				break
+			}
+		}
+		// whole batches up to the one in which the last pixel turned opaque
+		n.loaded += u64(len(list) if last < 0 else min(len(list), (last / batch + 1) * batch))
+	}
+	return
+}

@@ -120,3 +120,54 @@ extent_holds_every_kept_pixel :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, smaller > 1500, "the box is tighter than the quad for most splats")
 }
+
+// One 16 x 16 image, one tile. 300 copies of a flat splat of opacity 128/255
+// over the whole tile (alpha 0.502 within 1.2e-4 everywhere): each pixel is
+// opaque after 14 (0.498^13 = 1.2e-4, 0.498^14 = 5.8e-5), so 14 blended and
+// 14 walked a pixel in every variant, and the walk stops in the first batch:
+// 256 of the 300 entries loaded with batches of 256, 64 with batches of 64.
+@(test)
+raster_counts_early_stop :: proc(t: ^testing.T) {
+	flat := Projected{ndc = {0, 0}, conic = {1e-6, 0, 1e-6}, radius = 20, rgba = 0x80_808080}
+	projected := make([]Projected, 300)
+	defer delete(projected)
+	order := make([]u32, 300)
+	defer delete(order)
+	for i in 0 ..< 300 {
+		projected[i] = flat
+		order[i] = u32(i)
+	}
+	for subw in ([]int{4, 8, 16}) {
+		n := raster_counts(projected, order, 16, 16, 256, subw)
+		testing.expect_value(t, n, Raster_Counts{loaded = 256, walked = 14 * 256, blended = 14 * 256, opaque = 256})
+	}
+	n := raster_counts(projected, order, 16, 16, 64, 4)
+	testing.expect_value(t, n.loaded, 64)
+	// 13 copies: never opaque, so the whole list is loaded and walked
+	n = raster_counts(projected, order[:13], 16, 16, 256, 4)
+	testing.expect_value(t, n, Raster_Counts{loaded = 13, walked = 13 * 256, blended = 13 * 256, opaque = 0})
+}
+
+// One small splat at (2, 2), box 1.5 px: it touches sub-tile 0 only, so the
+// 16 pixels of that 4 x 4 sub-tile walk it (64 of the 8 x 8 one, all 256 with
+// no lists); the 16 pixels in its box blend it (alpha >= exp(-2.25) = 0.105);
+// none is opaque (alpha <= exp(-0.25) = 0.78).
+@(test)
+raster_counts_sub_tiles :: proc(t: ^testing.T) {
+	p := Projected{ndc = {2.0 / 16 * 2 - 1, 1 - 2.0 / 16 * 2}, conic = {1, 0, 1}, radius = 1.5, rgba = 0xff_808080}
+	order := []u32{0}
+	for c in ([]struct {
+			subw:   int,
+			walked: u64,
+		}{{4, 16}, {8, 64}, {16, 256}}) {
+		n := raster_counts({p}, order, 16, 16, 256, c.subw)
+		testing.expect_value(t, n, Raster_Counts{loaded = 1, walked = c.walked, blended = 16, opaque = 0})
+	}
+	testing.expect_value(t, sub_tile_mask({2, 2}, {1.5, 1.5}, {0, 0}, 4), 1)
+	// on the border of sub-tiles 0 and 1 of the first row, and 4 and 5 below
+	testing.expect_value(t, sub_tile_mask({4, 4}, {1, 1}, {0, 0}, 4), 0b11_0011)
+	// its left edge, 3.8, is past sub-tile 0's last pixel centre (3.5): sub-tile 1 only
+	testing.expect_value(t, sub_tile_mask({5, 2}, {1.2, 1.2}, {0, 0}, 4), 0b10)
+	// the same in the second tile of a row: origin 16
+	testing.expect_value(t, sub_tile_mask({21, 2}, {1.2, 1.2}, {16, 0}, 4), 0b10)
+}

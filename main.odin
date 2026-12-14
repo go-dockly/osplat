@@ -66,6 +66,7 @@ Options :: struct {
 	raster:        Raster_Variant, // the tile raster's batch and sub-tiles
 	bin:           Bin_Variant,    // where binning gets each splat's tiles
 	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
+	stats:         bool,           // count what the raster did in the last frame (tiles_count)
 }
 
 // How long each sweep phase settles (pipeline switch, readbacks of the
@@ -105,7 +106,9 @@ usage :: proc() {
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
   --bin MODE     count (default: binning works out each splat's tiles) or folded (the project pass stored them)
-  --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit`)
+  --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit
+  --stats        tiles mode: at the end, count the entries the raster loaded and walked and the fragments it blended
+                 in the last frame, and divide the run's raster time by them (with --sweep: for every variant)`)
 }
 
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
@@ -193,6 +196,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			case "folded": o.bin = .Folded
 			case:          return o, false
 			}
+		case "--stats":
+			o.stats = true
 		case "--sweep":
 			v := next(args, &i) or_return
 			o.sweep = strconv.parse_f64(v) or_return
@@ -452,6 +457,8 @@ main :: proc() {
 	// the raster variants to compile: all of them to check or sweep them
 	want_variants := bit_set[Raster_Variant]{opts.raster}
 	if opts.check || opts.sweep > 0 do want_variants = ~bit_set[Raster_Variant]{}
+	// the counting build of each of them: to check it, or to count with it
+	want_stats := opts.check || opts.stats
 	tiles: Tiles
 	defer tiles_destroy(&tiles)
 	mode := opts.draw
@@ -474,7 +481,7 @@ main :: proc() {
 		}
 		if sorter.scatter != nil {
 			// the tiles at the window's size, for the orbit and the inside view
-			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, g.config.width, g.config.height, want_variants) do os.exit(1)
+			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, g.config.width, g.config.height, want_variants, want_stats) do os.exit(1)
 			tiles_choose(&tiles, opts.raster, opts.bin)
 			for c in cams[:2] {
 				cc := c
@@ -516,7 +523,7 @@ main :: proc() {
 			fmt.eprintln("check: the reproject kernel does not match the CPU reference")
 		}
 		if sorter.scatter != nil {
-			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, u32(art_px.x), u32(art_px.y), want_variants) do os.exit(1)
+			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, u32(art_px.x), u32(art_px.y), want_variants, want_stats) do os.exit(1)
 			tiles_choose(&tiles, opts.raster, opts.bin)
 			if !tiles_check(&g, &project, &sorter, &tiles, now, "game", reproject = true) {
 				fmt.eprintln("check: the tiles drawn from the reprojected splats do not match the CPU reference")
@@ -805,7 +812,7 @@ main :: proc() {
 		if project.pipeline != nil do project_set_camera(&g, &project, pcam, write_src = camera == .Game, reset = resort)
 		if draw.soft != nil do draw_set_frame(&g, &draw, pcam.screen)
 		if mode == .Tiles && sorter.scatter != nil {
-			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, u32(pcam.screen.x), u32(pcam.screen.y), want_variants) do os.exit(1)
+			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, u32(pcam.screen.x), u32(pcam.screen.y), want_variants, want_stats) do os.exit(1)
 			if sweep_phase >= 0 {
 				tiles_choose(&tiles, sweep_phases[sweep_phase].variant, sweep_phases[sweep_phase].bin)
 			} else {
@@ -893,6 +900,7 @@ main :: proc() {
 			)
 		}
 	}
+	if opts.stats do print_stats(&g, &tiles, mode, sweep_phases[:], &timer)
 	if game_frames > 0 {
 		_, scale := cpu.cover({f32(g.config.width), f32(g.config.height)}, art_px)
 		fmt.printfln(
@@ -905,6 +913,68 @@ main :: proc() {
 		fmt.println("note: the window was hidden or covered for part of the run; macOS gives no frames then, and those times are not in the summary")
 	}
 	wgpu.DevicePoll(g.device, true) // let in-flight work finish before releasing
+}
+
+// --stats: what the raster did in the last frame (tiles_count), and the
+// run's mean raster time divided by it. The counts are of one frame, the
+// time is the mean of every frame timed: the same thing for a still camera,
+// an approximation with --turn. The raster time includes find_ranges, a
+// small share. With --sweep, one row per phase, each with its own variant's
+// counts and that phase's raster time.
+print_stats :: proc(g: ^Gpu, tl: ^Tiles, mode: Draw_Mode, phases: []Sweep_Phase, timer: ^Gpu_Timer) {
+	if mode != .Tiles || tl.raster == nil || !tl.stats {
+		fmt.println("stats: only the tiles mode is counted, and the run ended in another (P)")
+		return
+	}
+	px := f64(tl.w * tl.h)
+	ns :: proc(ms: f64, n: u64) -> f64 {return ms * 1e6 / f64(n) if n > 0 && ms > 0 else 0}
+	if len(phases) == 0 {
+		n, pairs, ok := tiles_count(g, tl, tl.variant)
+		if !ok do return
+		fmt.printfln(
+			"stats: %s (%s binning), %dx%d px, the last frame: %.2f M pairs  |  loaded %.2f M (%.2f a pair)  |  walked %.2f M (%.1f a px, %.1f a loaded)  |  blended %.2f M (%.1f a px, %.0f%% of walked)  |  opaque %.1f%% of px",
+			RASTER_SHAPES[tl.variant].name, "folded" if tl.bin == .Folded else "count", tl.w, tl.h, f64(pairs) / 1e6,
+			f64(n.loaded) / 1e6, f64(n.loaded) / max(f64(pairs), 1),
+			f64(n.walked) / 1e6, f64(n.walked) / px, f64(n.walked) / max(f64(n.loaded), 1),
+			f64(n.blended) / 1e6, f64(n.blended) / px, 100 * f64(n.blended) / max(f64(n.walked), 1),
+			100 * f64(n.opaque) / px,
+		)
+		if timer.queries == nil {
+			fmt.println("stats: no timestamp queries, so no time per entry")
+			return
+		}
+		r := cpu.summarize(timer.all[.Raster][:])
+		fmt.printfln(
+			"stats: raster %.2f ms (mean of %d frames): %.2f ns a loaded entry, %.3f ns a walked, %.3f ns a blended",
+			r.mean_ms, r.frames, ns(r.mean_ms, n.loaded), ns(r.mean_ms, n.walked), ns(r.mean_ms, n.blended),
+		)
+		return
+	}
+	// --sweep: counts per variant (binning does not change them), times per phase
+	counted: [Raster_Variant]Maybe(cpu.Raster_Counts)
+	pairs: u32
+	fmt.printfln("stats: %dx%d px, the last frame's pairs; counts per variant, the raster time of each sweep phase", tl.w, tl.h)
+	fmt.println("stats raster    bin      loaded M  walked/px  blended/px  raster ms  ns/loaded  ns/walked  ns/blended")
+	for ph, k in phases {
+		if counted[ph.variant] == nil {
+			n, p, ok := tiles_count(g, tl, ph.variant)
+			if !ok do return
+			counted[ph.variant], pairs = n, p
+		}
+		n := counted[ph.variant].?
+		sum, cnt := 0.0, 0
+		for tt in timer.tagged do if tt.tag == k && tt.which == .Raster {
+			sum += tt.ms
+			cnt += 1
+		}
+		ms := sum / f64(cnt) if cnt > 0 else 0
+		fmt.printfln(
+			"stats %-9s %-7s %9.2f  %9.1f  %10.1f  %9.2f  %9.2f  %9.3f  %10.3f",
+			RASTER_SHAPES[ph.variant].name, "folded" if ph.bin == .Folded else "count",
+			f64(n.loaded) / 1e6, f64(n.walked) / px, f64(n.blended) / px, ms, ns(ms, n.loaded), ns(ms, n.walked), ns(ms, n.blended),
+		)
+	}
+	fmt.printfln("stats: %.2f M pairs in the last frame", f64(pairs) / 1e6)
 }
 
 // The size the surface renders at. sandtable is raylib on OpenGL without

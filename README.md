@@ -59,6 +59,7 @@ Without a file it shows the grid alone.
 | `--raster NAME` | the tile raster variant (see *Raster variants and the sweep*), default `b256s4` |
 | `--bin MODE` | `count` (default) or `folded`: where binning gets each splat's tiles |
 | `--sweep S` | tiles mode: time every raster variant, then the other binning, S seconds each (the first 0.5 s left out), print a table and quit |
+| `--stats` | tiles mode: at the end, count what the raster did in the last frame and divide the run's raster time by it; with `--sweep`, for every variant (see *Fragment count*) |
 | `--turn DEG` | the game camera turns DEG degrees a second by itself, as sandtable's bench turns 6 |
 
 | Key / mouse | Does |
@@ -315,6 +316,51 @@ check tiles    9 more variants on the same splats  |  worst max 1/255, worst 0.0
 
 A broken variant is named: walking a neighbouring sub-tile's list in the batch-128 variants only gives `MISMATCH: b128s4/count b128s8/count`; a stored rectangle one tile short gives `MISMATCH: b256s4/folded`; dropping the scan's sixth counter word fails the three 4 x 4 variants and no other.
 
+## Fragment count
+
+Where does the raster's time go: walking the sub-tile lists, loading batches from scattered splats, or blending? `--stats` counts, for the last frame of the run:
+
+| Count | What |
+|-------|------|
+| loaded | entries read from the tile lists into workgroup memory: whole batches, until the batch after which every pixel of the tile is opaque |
+| walked | entries a pixel's thread went through: those in its sub-tile's list (every entry with no lists), up to the one that made it opaque |
+| blended | of those, the fragments kept (inside the box, power ≤ 0, alpha ≥ 1/255): the blending work |
+| opaque | pixels that reached T < 1e-4 and stopped early |
+
+The counts come from a *counting build* of each raster variant: the same WGSL with the lines marked `[count]` kept. Each thread counts in registers, the workgroup adds up once at the end, and one thread per tile adds into 64-bit counters (two words, with a carry). The timed build drops those lines, so it compiles from the same text as before and its times are not changed by the count. The counting build runs once after the timed frames, on the pairs the last frame left, and draws the same image again. So the counts are one frame's and the raster time is the run's mean: the same thing for a still camera, an approximation with `--turn`. The raster time includes `find_ranges`, a small share.
+
+```
+odin run . -out:splatview -o:speed -- --camera game --view $V --bin folded --stats --seconds 15 $F
+```
+
+prints, here for the 500 k synthetic scene in the orbit view:
+
+```
+stats: b256s4 (count binning), 1280x720 px, the last frame: 0.94 M pairs  |  loaded 0.68 M (0.72 a pair)  |  walked 13.11 M (14.2 a px, 19.4 a loaded)  |  blended 4.56 M (4.9 a px, 35% of walked)  |  opaque 8.5% of px
+stats: raster 269.32 ms (mean of 4 frames): 397.53 ns a loaded entry, 20.537 ns a walked, 59.057 ns a blended
+```
+
+With `--sweep S --stats`, one row per sweep phase: that variant's counts and that phase's raster time. Blended is the same for every variant (the image is), walked depends on the sub-tile size only, loaded on the batch size only:
+
+```
+stats raster    bin      loaded M  walked/px  blended/px  raster ms  ns/loaded  ns/walked  ns/blended
+stats b256s4    count        0.72       24.4         7.2     214.36     296.97     19.169      64.597
+stats b256s8    count        0.72       59.0         7.2     226.03     313.14      8.350      68.114
+stats b256all   count        0.72      204.9         7.2     297.33     411.92      3.163      89.601
+…
+```
+
+(the sandbox's software GPU: the mechanics, not the times). How to read it: if the raster time follows blended (the same ns a blended fragment in every view and variant, and nothing left over), blending is the cost and fewer splats in view is the lever. If it follows loaded, the scattered reads at the start of each batch are, and a gather pass writing each tile's splats in order is next. Walked is the list overhead: the sub-tile variants trade it against list building.
+
+**--check** compiles the counting build of every variant and compares each one's counts with `cpu.raster_counts`, the walk modelled on the CPU per tile (sub-tile masks, batches, the early stop), to a relative 1e-4:
+
+```
+check tiles    b256s4   counts  loaded 1011051 (cpu +0), walked 101269604 (-4), blended 69290741 (+0), opaque px 838508 (+0)  |  109.9 walked, 75.2 blended a px  |  worst 3.9e-08  |  ok
+check tiles    counts of 9 more variants vs cpu.raster_counts  |  worst 4.5e-08  |  ok
+```
+
+The few entries apart are rounding (the GPU's `exp` and `unpack4x8unorm` against the CPU's): a pixel turns opaque one entry earlier or later. It fails when the entry that makes a pixel opaque goes uncounted (1 to 3% off) or every thread counts the batch (260 times). The counting build adds binding 12 to the tiles' bind group layout and 16 bytes of workgroup memory to the counting raster only.
+
 ## Draw
 
 `draw.odin`: one quad per visible splat, a 4-vertex strip, by `drawIndirect` on the arguments the project pass counted into, so the CPU never learns the visible count. Instance i reads `projected[values[i]]`, back to front once sorted. The shaders are sandtable's with the per-splat work already done:
@@ -381,7 +427,7 @@ Frame time is the wall clock between presents, and p50 / p95 / p99 use the same 
 
 | File | Holds | Tests |
 |------|-------|-------|
-| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, pruning (crop and keep), the CPU references of the project pass, the radix sort and the soft draw, the orbit camera and the game camera (sandtable's controls, cull margin and re-sort rule), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
+| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, pruning (crop and keep), the CPU references of the project pass, the radix sort, the soft draw and the raster's fragment count, the orbit camera and the game camera (sandtable's controls, cull margin and re-sort rule), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
 | `gpu.odin` | instance, adapter, limits, features, device, error callbacks, surface format and present mode | on the Mac |
 | `grid.odin` | the grid and axes: one pipeline, one uniform buffer | on the Mac |
 | `splats.odin` | the splat storage buffer and its upload; for now the point pipeline that draws the centres | on the Mac |
@@ -389,7 +435,7 @@ Frame time is the wall clock between presents, and p50 / p95 / p99 use the same 
 | `game.odin` | the game camera's art target, the upscale over the window, the reproject check | `--check` |
 | `sort.odin` | the GPU radix sort and its check | `--check` |
 | `scan.odin` | GPU exclusive prefix sum in levels | via the sort and tile checks |
-| `tiles.odin` | the tile rasteriser and its check | `--check` |
+| `tiles.odin` | the tile rasteriser, its counting build (`--stats`) and their checks | `--check` |
 | `draw.odin` | the hardware Gaussian draw, soft and crisp, and the depth target | on the Mac |
 | `spz/` | `.spz` loading and export through ospz (the one package with a dependency) | `odin test spz` |
 | `tools/synth/` | the synthetic scene generator | |
@@ -397,5 +443,5 @@ Frame time is the wall clock between presents, and p50 / p95 / p99 use the same 
 
 ```
 odin test spz   # 2: a .spz loads as the .ply it was made from (2000 random splats, turned and stretched); a .spz cut loads as exactly the points of the whole the cut keeps, and ply_to_spz converts as ospz's cli
-odin test cpu   # 45: the export (only the kept records, byte for byte with a property the viewer never reads, the header's count and comment, what the loader drops left out, the file loading back), whole splats (a faint streak across the edge gone, a small splat beside it kept, an invisible one by its centre, the extent along y, the flag); the cut as a volume (the top and bottom kept, above and under gone, the heights staying apart, the argument with heights round trip), a world point to the window and back; the cut: axes along the view, rectangle against ellipse at a corner, any height kept, drawing from corner to corner, moving from inside, resizing an edge with the opposite one fixed and a corner both, a click not making an empty cut, the --cut argument round trip; pruning: a concave footprint at any height, exactly the share kept and in order (ties included), importance by opacity and the two largest axes, the footprint argument parsed and refused; a ground point shown in the window and picked back from there; the game camera: sandtable's framing, the window showing view height and centred at any turn, the target covering the window, the pan holding the ground under the cursor, the controls and their clamps, the re-sort at 2.30° of azimuth (not 2.25), 2% zoom and half the margin of pan, the margin cull and the reproject's keeping of splats off the target; the box of kept pixels holds every pixel the soft draw keeps (3000 random splats) and is tighter than the quad for most; tile rectangles cover every quad pixel (on borders, off the target), the reference rasteriser (one splat, order, far-to-near equal to front-to-back); radix sort equal to a stable comparison sort (random keys, many duplicates, 16 and 24 bits), depth keys back to front; projection of a round splat (3σ, conic) and an elongated one turned, orthographic size, the four culls, radius clamps, depth keys; header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
+odin test cpu   # 47: the fragment count's reference (a pixel opaque after 14 entries stopping the batch, 256 or 64 loaded, a list never opaque loaded whole; one small splat walked by its 4 x 4, 8 x 8 or whole tile's pixels, sub-tile masks at a pixel centre's edge); the export (only the kept records, byte for byte with a property the viewer never reads, the header's count and comment, what the loader drops left out, the file loading back), whole splats (a faint streak across the edge gone, a small splat beside it kept, an invisible one by its centre, the extent along y, the flag); the cut as a volume (the top and bottom kept, above and under gone, the heights staying apart, the argument with heights round trip), a world point to the window and back; the cut: axes along the view, rectangle against ellipse at a corner, any height kept, drawing from corner to corner, moving from inside, resizing an edge with the opposite one fixed and a corner both, a click not making an empty cut, the --cut argument round trip; pruning: a concave footprint at any height, exactly the share kept and in order (ties included), importance by opacity and the two largest axes, the footprint argument parsed and refused; a ground point shown in the window and picked back from there; the game camera: sandtable's framing, the window showing view height and centred at any turn, the target covering the window, the pan holding the ground under the cursor, the controls and their clamps, the re-sort at 2.30° of azimuth (not 2.25), 2% zoom and half the margin of pan, the margin cull and the reproject's keeping of splats off the target; the box of kept pixels holds every pixel the soft draw keeps (3000 random splats) and is tighter than the quad for most; tile rectangles cover every quad pixel (on borders, off the target), the reference rasteriser (one splat, order, far-to-near equal to front-to-back); radix sort equal to a stable comparison sort (random keys, many duplicates, 16 and 24 bits), depth keys back to front; projection of a round splat (3σ, conic) and an elongated one turned, orthographic size, the four culls, radius clamps, depth keys; header in Brush's order and in any other with extras, 12 refused headers, values through conversion, the frame change against covariances, a 200 k file across chunk boundaries with drops and a truncated copy; look-at, orbit round trip and controls, sandtable's framing and clip planes, perspective and ortho depth 0..1, quantiles as sandtable's bench
 ```
