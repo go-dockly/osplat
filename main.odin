@@ -105,15 +105,14 @@ usage :: proc() {
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
-                 and each with z (b256s4z ...): the threads take the pixels in blocks, a SIMD group per sub-tile
-  --bin MODE     count (default: binning works out each splat's tiles) or folded (the project pass stored them)
+  --bin MODE     folded (default: the project pass stored each splat's tiles) or count (binning works them out)
   --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit
   --stats        tiles mode: at the end, count the entries the raster loaded and walked and the fragments it blended
                  in the last frame, and divide the run's raster time by them (with --sweep: for every variant)`)
 }
 
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
-	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1}
+	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1, bin = .Folded}
 	// A refusal names the flag and the value it took: the usage alone did
 	// not say which, and an empty shell variable makes a flag take the next
 	// flag as its value (--view $V --sweep 3 with V unset).
@@ -940,6 +939,15 @@ print_stats :: proc(g: ^Gpu, tl: ^Tiles, mode: Draw_Mode, phases: []Sweep_Phase,
 	if mode != .Tiles || tl.raster == nil || !tl.stats {
 		fmt.println("stats: only the tiles mode is counted, and the run ended in another (P)")
 		return
+	}
+	// how the pairs spread over the tiles: a long list runs its batches one
+	// after another in one workgroup, perhaps while the rest of the GPU idles
+	if lengths, ok := tiles_lengths(g, tl, context.temp_allocator); ok {
+		d := cpu.tile_spread(lengths)
+		fmt.printfln(
+			"stats tiles: %d tiles, %d with pairs  |  pairs a tile: mean %.0f, p50 %d, p90 %d, p99 %d, max %d (%.1f x the mean, %d batches of 256)  |  the heaviest 1%% (%d tiles) hold %.1f%% of the pairs",
+			d.tiles, d.used, d.mean, d.p50, d.p90, d.p99, d.max, f64(d.max) / max(d.mean, 1), (d.max + 255) / 256, d.top_n, 100 * d.top_share,
+		)
 	}
 	px := f64(tl.w * tl.h)
 	ns :: proc(ms: f64, n: u64) -> f64 {return ms * 1e6 / f64(n) if n > 0 && ms > 0 else 0}

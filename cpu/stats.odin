@@ -59,3 +59,35 @@ rolling_clear :: proc(r: ^Rolling) {
 rolling_summary :: proc(r: ^Rolling) -> Summary {
 	return summarize(r.buf[:r.n])
 }
+
+// How a frame's tile pairs spread over the tiles (--stats): list lengths
+// over every tile, empty ones included, and the share of all pairs in the
+// heaviest 1% of tiles (at least one tile).
+Tile_Spread :: struct {
+	tiles, used:             int,
+	mean:                    f64,
+	p50, p90, p99, max:      int,
+	top_n:                   int,
+	top_share:               f64,
+}
+
+tile_spread :: proc(lengths: []u32) -> (d: Tile_Spread) {
+	d.tiles = len(lengths)
+	if d.tiles == 0 do return
+	sorted := slice.clone(lengths, context.temp_allocator)
+	slice.sort(sorted)
+	total := 0
+	for l in sorted {
+		total += int(l)
+		if l > 0 do d.used += 1
+	}
+	d.mean = f64(total) / f64(d.tiles)
+	at :: proc(s: []u32, q: f64) -> int {return int(s[min(int(q * f64(len(s))), len(s) - 1)])}
+	d.p50, d.p90, d.p99 = at(sorted, 0.5), at(sorted, 0.9), at(sorted, 0.99)
+	d.max = int(sorted[len(sorted) - 1])
+	d.top_n = max((d.tiles + 99) / 100, 1)
+	top := 0
+	for l in sorted[len(sorted) - d.top_n:] do top += int(l)
+	d.top_share = f64(top) / f64(max(total, 1))
+	return
+}
