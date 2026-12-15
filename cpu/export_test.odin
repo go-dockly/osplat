@@ -50,7 +50,7 @@ export_keeps_records_whole :: proc(t: ^testing.T) {
 	defer os.remove(dst)
 
 	cut := Cut{kind = .Rect, centre = {0, 0}, half = {5, 5}, heights = true, bottom = -1, top = 10}
-	info, err := export_cut_ply(src, dst, cut)
+	info, err := export_ply(src, dst, {cut = cut})
 	testing.expectf(t, err == "", "export: %s", err)
 	testing.expect(t, info.total == 5 && info.kept == 2, "two of five")
 	testing.expect(t, info.seconds > 0, "timed")
@@ -106,4 +106,46 @@ contain_takes_the_streaks :: proc(t: ^testing.T) {
 	testing.expect(t, ok && back == c, "contain round trips")
 	plain, ok2 := parse_cut("rect,0,0,1,1,0,contain")
 	testing.expect(t, ok2 && plain.contain && !plain.heights)
+}
+
+// --keep (and --crop) exported: the file loads back as exactly the splats
+// the viewer keeps (load, crop, keep_most), in order, ties included, and
+// the header says how it was pruned.
+@(test)
+export_keeps_the_share_the_viewer_keeps :: proc(t: ^testing.T) {
+	records := make([dynamic][]f64, context.temp_allocator)
+	for i in 0 ..< 60 {
+		// opacity and size vary; every 7th is a tie of the same importance
+		op := 1.0 + f64(i % 11) * 0.3
+		ls := -4.0 + f64(i % 5) * 0.4
+		if i % 7 == 0 do op, ls = 2.0, -3.2
+		append(&records, rec(f64(i % 10) - 5, 1, f64(i / 10) - 3, f64(i), op, ls))
+	}
+	append(&records, rec(0, 1, 0, 99, -9)) // transparent: the loader drops it
+	src := temp("keep_src")
+	dst := temp("keep_dst")
+	data := make_ply(PROPS, records[:])
+	testing.expect(t, os.write_entire_file(src, data) == nil)
+	defer os.remove(src)
+	defer os.remove(dst)
+
+	poly := [][2]f32{{-4.5, -10}, {10, -10}, {10, 10}, {-4.5, 10}} // drops x = -5
+	for keep in ([]f32{0.5, 0.35, 1}) {
+		info, err := export_ply(src, dst, {crop = poly, keep = keep})
+		testing.expectf(t, err == "", "export: %s", err)
+
+		all, _, lerr, _ := load_ply(src, context.temp_allocator)
+		testing.expect(t, lerr == .None)
+		want, _ := keep_most(crop(all, poly), keep)
+		back, _, berr, _ := load_ply(dst, context.temp_allocator)
+		testing.expect(t, berr == .None)
+		testing.expectf(t, len(back) == len(want) && info.kept == len(want), "keep %v: %d exported, the viewer keeps %d", keep, len(back), len(want))
+		if len(back) != len(want) do continue
+		for i in 0 ..< len(want) do testing.expectf(t, back[i] == want[i], "keep %v: splat %d is the viewer's", keep, i)
+
+		out, _ := os.read_entire_file(dst, context.temp_allocator)
+		h, _, _ := ply_parse_header(out)
+		testing.expect_value(t, bytes.contains(out[:h.data_offset], transmute([]u8)fmt.tprintf("--keep %g", keep)), keep < 1)
+		testing.expect(t, bytes.contains(out[:h.data_offset], transmute([]u8)string("--crop \"-4.5,-10;")), "the header names the crop")
+	}
 }

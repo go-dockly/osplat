@@ -1,12 +1,14 @@
 package cpu
 
-// Export of the cut (X in the viewer, --export): the source .ply again, with
-// only the records the viewer keeps under the cut, byte for byte. Every
+// Export of the cut and the pruning (X in the viewer, --export): the source
+// .ply again, with only the records the viewer keeps, byte for byte. Every
 // property survives (all of Brush's 59: spherical harmonics, normals, what
 // the viewer never reads), so the file is the capture, cut, not the
-// viewer's 32-byte copy of it. A record is kept when the loader keeps it
-// (pack_splat: finite, not transparent) and the cut keeps that packed splat
-// (inside_cut_splat): the same test as --cut, in the same frame.
+// viewer's 32-byte copy of it. A record is kept as the viewer keeps it
+// (export_select): the loader keeps it (pack_splat: finite, not
+// transparent), --cut and --crop keep that packed splat, --keep keeps it
+// among those (keep_mask, ties in order as keep_most), and the cut applied
+// live in the window keeps it: the same tests, in the same frame and order.
 //
 // Two passes over the source: one to count what is kept (the header comes
 // first and gives the count), one to copy. Elements after the vertices
@@ -20,6 +22,39 @@ import "core:os"
 import "core:strings"
 import "core:time"
 
+// What the viewer kept: the load's --cut, --crop and --keep, in that order,
+// then the cut applied live in the window (Enter).
+Export_Filter :: struct {
+	cut:  Cut,
+	crop: [][2]f32, // at least 3 points; nil: none
+	keep: f32,      // the share of what the cut and crop leave; 0 or 1: all
+	live: Cut,
+}
+
+// Which splats an export keeps: `loaded[i]` says whether the loader kept
+// splat i (its packed form is splats[i]). Returns a mask in `allocator`.
+export_select :: proc(splats: []Packed_Splat, loaded: []bool, f: Export_Filter, allocator := context.allocator) -> []bool {
+	n := len(splats)
+	keep := make([]bool, n, allocator)
+	cand := make([dynamic]int, 0, n, context.temp_allocator)
+	for p, i in splats {
+		if !loaded[i] do continue
+		if f.cut.kind != .None && !inside_cut_splat(f.cut, p) do continue
+		if len(f.crop) >= 3 && !inside_footprint(f.crop, p.pos.x, p.pos.z) do continue
+		append(&cand, i)
+	}
+	if f.keep > 0 && f.keep < 1 {
+		scores := make([]f32, len(cand), context.temp_allocator)
+		for c, k in cand do scores[k] = importance(splats[c])
+		mask, _ := keep_mask(scores, f.keep, context.temp_allocator)
+		for c, k in cand do keep[c] = mask[k]
+	} else {
+		for c in cand do keep[c] = true
+	}
+	if f.live.kind != .None do for p, i in splats do if keep[i] && !inside_cut_splat(f.live, p) do keep[i] = false
+	return keep
+}
+
 Export_Info :: struct {
 	total:   int, // records in the source
 	kept:    int,
@@ -27,7 +62,7 @@ Export_Info :: struct {
 	seconds: f64,
 }
 
-export_cut_ply :: proc(src, dst: string, cuts: ..Cut) -> (info: Export_Info, err: string) {
+export_ply :: proc(src, dst: string, filter: Export_Filter) -> (info: Export_Info, err: string) {
 	t0 := time.tick_now()
 	f, oerr := os.open(src)
 	if oerr != nil do return info, fmt.tprintf("%s: %v", src, oerr)
@@ -43,8 +78,11 @@ export_cut_ply :: proc(src, dst: string, cuts: ..Cut) -> (info: Export_Info, err
 	if records_end < size do return info, "the source has data after the vertices (another element): not exported"
 	info.total = h.count
 
-	keep := make([]bool, h.count)
-	defer delete(keep)
+	// every record packed, as the loader does, then chosen as the viewer does
+	packed := make([]Packed_Splat, h.count)
+	defer delete(packed)
+	loaded := make([]bool, h.count)
+	defer delete(loaded)
 	buf := make([]u8, CHUNK_RECORDS * h.stride)
 	defer delete(buf)
 	for first := 0; first < h.count; first += CHUNK_RECORDS {
@@ -53,16 +91,14 @@ export_cut_ply :: proc(src, dst: string, cuts: ..Cut) -> (info: Export_Info, err
 		if !read_full(f, chunk, i64(h.data_offset) + i64(first) * i64(h.stride)) do return info, "read failed"
 		for i in 0 ..< n {
 			p, drop := pack_splat(ply_read_record(chunk[i * h.stride:], &h))
-			inside := drop == .Kept
-			for c in cuts do inside = inside && inside_cut_splat(c, p)
-			if inside {
-				keep[first + i] = true
-				info.kept += 1
-			}
+			packed[first + i], loaded[first + i] = p, drop == .Kept
 		}
 	}
+	keep := export_select(packed, loaded, filter)
+	defer delete(keep)
+	for k in keep do if k do info.kept += 1
 
-	header, herr := export_header(string(head[:h.data_offset]), info.kept, ..cuts)
+	header, herr := export_header(string(head[:h.data_offset]), info.kept, filter)
 	if herr != "" do return info, herr
 	out, cerr := os.create(dst)
 	if cerr != nil do return info, fmt.tprintf("%s: %v", dst, cerr)
@@ -92,15 +128,21 @@ export_cut_ply :: proc(src, dst: string, cuts: ..Cut) -> (info: Export_Info, err
 }
 
 // The source header with the vertex count changed and a comment naming the
-// cut; every other line as it was.
-export_header :: proc(src_header: string, count: int, cuts: ..Cut) -> (string, string) {
+// cut and the pruning; every other line as it was.
+export_header :: proc(src_header: string, count: int, f: Export_Filter) -> (string, string) {
 	b := strings.builder_make(context.temp_allocator)
 	rest := src_header
 	found := false
 	for line in strings.split_lines_iterator(&rest) {
 		words := strings.fields(line, context.temp_allocator)
 		if len(words) == 3 && words[0] == "element" && words[1] == "vertex" {
-			for c in cuts do if c.kind != .None do fmt.sbprintf(&b, "comment cut by owgpu splatview: --cut \"%s\"\n", format_cut(c))
+			for c in ([]Cut{f.cut, f.live}) do if c.kind != .None do fmt.sbprintf(&b, "comment cut by owgpu splatview: --cut \"%s\"\n", format_cut(c))
+			if len(f.crop) >= 3 {
+				strings.write_string(&b, "comment cropped by owgpu splatview: --crop \"")
+				for q, k in f.crop do fmt.sbprintf(&b, "%s%g,%g", ";" if k > 0 else "", q.x, q.y)
+				strings.write_string(&b, "\"\n")
+			}
+			if f.keep > 0 && f.keep < 1 do fmt.sbprintf(&b, "comment pruned by owgpu splatview: --keep %g\n", f.keep)
 			fmt.sbprintf(&b, "element vertex %d\n", count)
 			found = true
 			continue

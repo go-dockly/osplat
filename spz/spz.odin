@@ -82,7 +82,7 @@ load_spz_bytes :: proc(data: []u8, allocator := context.allocator) -> (splats: [
 // ---- export --------------------------------------------------------------
 
 // A .ply to .spz, as ospz's cli converts it (cli/main.odin: load to RUB, save
-// from RUB): the second half of X for a .ply source, after cpu.export_cut_ply.
+// from RUB): the second half of X for a .ply source, after cpu.export_ply.
 ply_to_spz :: proc(ply_path, spz_path: string) -> (points: int, err: string) {
 	cloud, e := ospz.load_splat_from_ply(ply_path, {to = .RUB})
 	if e != .None do return 0, fmt.tprintf("ospz: %v", e)
@@ -94,7 +94,7 @@ ply_to_spz :: proc(ply_path, spz_path: string) -> (points: int, err: string) {
 // The cut of a .spz, as a .spz: the points the loader keeps (pack_splat) and
 // every cut keeps, with all their attributes, SH included, in the source's
 // frame. X for a .spz source.
-export_cut_spz :: proc(src, dst: string, cuts: ..cpu.Cut) -> (kept, total: int, err: string) {
+export_spz :: proc(src, dst: string, filter: cpu.Export_Filter) -> (kept, total: int, err: string) {
 	data, rerr := os.read_entire_file(src, context.allocator)
 	if rerr != nil do return 0, 0, fmt.tprint(rerr)
 	defer delete(data)
@@ -105,7 +105,11 @@ export_cut_spz :: proc(src, dst: string, cuts: ..cpu.Cut) -> (kept, total: int, 
 	sh_per := 0
 	if total > 0 do sh_per = len(cloud.sh) / total
 
-	out := cloud // the same arrays, compacted in place
+	// every point packed as the loader does, then chosen as the viewer does
+	packed := make([]cpu.Packed_Splat, total)
+	defer delete(packed)
+	loaded := make([]bool, total)
+	defer delete(loaded)
 	for i in 0 ..< total {
 		r := cpu.Raw_Splat{
 			pos     = {cloud.positions[3 * i], cloud.positions[3 * i + 1], cloud.positions[3 * i + 2]},
@@ -115,9 +119,14 @@ export_cut_spz :: proc(src, dst: string, cuts: ..cpu.Cut) -> (kept, total: int, 
 			rot     = {cloud.rotations[4 * i + 3], cloud.rotations[4 * i], cloud.rotations[4 * i + 1], cloud.rotations[4 * i + 2]},
 		}
 		p, drop := cpu.pack_splat(r)
-		inside := drop == .Kept
-		for c in cuts do inside = inside && cpu.inside_cut_splat(c, p)
-		if !inside do continue
+		packed[i], loaded[i] = p, drop == .Kept
+	}
+	keep := cpu.export_select(packed, loaded, filter)
+	defer delete(keep)
+
+	out := cloud // the same arrays, compacted in place
+	for i in 0 ..< total {
+		if !keep[i] do continue
 		k := kept
 		copy(out.positions[3 * k:3 * k + 3], cloud.positions[3 * i:3 * i + 3])
 		copy(out.scales[3 * k:3 * k + 3], cloud.scales[3 * i:3 * i + 3])

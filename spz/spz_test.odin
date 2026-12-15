@@ -123,8 +123,8 @@ spz_cut_and_convert :: proc(t: ^testing.T) {
 	testing.expectf(t, err == "" && n == 3000, "ply_to_spz: %s %d", err, n)
 
 	cut := cpu.Cut{kind = .Ellipse, centre = {1, -2}, half = {6, 4}, angle = 30, heights = true, bottom = -5, top = 4, contain = true}
-	kept, total, cerr := export_cut_spz(spz_path, cut_path, cut)
-	testing.expectf(t, cerr == "" && total == 3000 && kept > 100 && kept < 1500, "export_cut_spz: %s kept %d of %d", cerr, kept, total)
+	kept, total, cerr := export_spz(spz_path, cut_path, {cut = cut})
+	testing.expectf(t, cerr == "" && total == 3000 && kept > 100 && kept < 1500, "export_spz: %s kept %d of %d", cerr, kept, total)
 
 	whole, _, e1 := load_spz(spz_path)
 	defer delete(whole)
@@ -139,4 +139,34 @@ spz_cut_and_convert :: proc(t: ^testing.T) {
 	for i in 0 ..< len(want) do worst = max(worst, linalg.length(part[i].pos - want[i].pos))
 	testing.expectf(t, worst < 5e-4, "same splats, in order: %v m", worst)
 	testing.expect_value(t, info.sh_degree, i32(0)) // random_ply has no SH: none invented
+}
+
+// --keep exported from a .spz: it loads back as exactly the splats the
+// viewer keeps of the .spz (load, keep_most), in order.
+@(test)
+spz_export_keeps_the_share :: proc(t: ^testing.T) {
+	dir := os.temp_directory(context.temp_allocator) or_else "/tmp"
+	ply_path := fmt.tprintf("%s/owgpu_spz_keep.ply", dir)
+	spz_path := fmt.tprintf("%s/owgpu_spz_keep.spz", dir)
+	out_path := fmt.tprintf("%s/owgpu_spz_keep_out.spz", dir)
+	defer os.remove(ply_path)
+	defer os.remove(spz_path)
+	defer os.remove(out_path)
+	testing.expect(t, os.write_entire_file(ply_path, random_ply(2000)) == nil)
+	_, err := ply_to_spz(ply_path, spz_path)
+	testing.expect_value(t, err, "")
+
+	kept, total, kerr := export_spz(spz_path, out_path, {keep = 0.4})
+	testing.expectf(t, kerr == "" && total == 2000 && kept == 800, "export_spz: %s kept %d of %d", kerr, kept, total)
+	whole, _, e1 := load_spz(spz_path)
+	defer delete(whole)
+	want, _ := cpu.keep_most(whole, 0.4)
+	part, _, e2 := load_spz(out_path)
+	defer delete(part)
+	testing.expect(t, e1 == "" && e2 == "")
+	testing.expectf(t, len(part) == len(want), "exported %d, the viewer keeps %d", len(part), len(want))
+	if len(part) != len(want) do return
+	worst: f32
+	for i in 0 ..< len(want) do worst = max(worst, linalg.length(part[i].pos - want[i].pos))
+	testing.expectf(t, worst < 5e-4, "same splats, in order: %v m", worst)
 }

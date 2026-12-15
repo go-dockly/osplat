@@ -101,7 +101,7 @@ usage :: proc() {
   --view X,Y,Z,AZ,H  the game camera's start: a sandtable level's "view" (target, azimuth, viewHeight)
   --turn DEG     the game camera turns DEG degrees a second by itself (sandtable's bench turns 6)
   --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
-  --export OUT     with --cut: write the cut to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
+  --export OUT     with --cut, --crop or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
@@ -276,11 +276,11 @@ main :: proc() {
 	// window should not sit frozen for the seconds a big file takes.
 	// --export reads the source itself: no load, no window
 	if opts.export != "" {
-		if opts.cut.kind == .None {
-			fmt.eprintln("export: give the cut with --cut")
+		if opts.cut.kind == .None && opts.crop == nil && opts.keep >= 1 {
+			fmt.eprintln("export: give what to keep with --cut, --crop or --keep")
 			os.exit(1)
 		}
-		if !export_cut(opts.path, opts.export, opts.cut) do os.exit(1)
+		if !export_cut(opts.path, opts.export, {cut = opts.cut, crop = opts.crop, keep = opts.keep}) do os.exit(1)
 		os.exit(0)
 	}
 
@@ -703,12 +703,10 @@ main :: proc() {
 				fmt.printfln("cut: %s (Enter applies)", "whole splats only: a splat's visible extent must fit inside" if sel.contain else "by the splat's centre")
 			}
 			if input.export {
-				// X: what is on screen: the cut applied live, and --cut if
-				// the file was cut at load
-				if applied.kind == .None && opts.cut.kind == .None {
-					fmt.println("export: no cut applied (B, draw, Enter)")
-				} else if opts.crop != nil || opts.keep < 1 {
-					fmt.println("export: --crop and --keep are not exported; run with --cut alone")
+				// X: what is on screen: the cut applied live, and --cut,
+				// --crop and --keep if the file was pruned at load
+				if applied.kind == .None && opts.cut.kind == .None && opts.crop == nil && opts.keep >= 1 {
+					fmt.println("export: nothing cut or pruned (B, draw, Enter; or --cut, --crop, --keep)")
 				} else {
 					// <source>_cut.ply and .spz from a .ply, _cut.spz from a .spz
 					base := cpu.export_path(opts.path)
@@ -717,7 +715,7 @@ main :: proc() {
 						trimmed := strings.trim_suffix(strings.trim_suffix(opts.path, ".spz"), ".SPZ")
 						spz_out = fmt.tprintf("%s_cut.spz", trimmed)
 					}
-					export_cut(opts.path, spz_out, opts.cut, applied)
+					export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, keep = opts.keep, live = applied})
 				}
 			}
 			if selecting && sel.kind != .None && (input.top_steps != 0 || input.bottom_steps != 0) {
@@ -1128,10 +1126,11 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 	return .Presented
 }
 
-// Writes the cut of the source to `dst`: a .ply copies the source's records
-// (cpu.export_cut_ply) and, for a .spz, ospz converts that .ply as its cli
-// does; a .spz source is cut as a .spz (spz.export_cut_spz).
-export_cut :: proc(src, dst: string, cuts: ..cpu.Cut) -> bool {
+// Writes what the viewer keeps of the source (cut, crop, keep, the live cut)
+// to `dst`: a .ply copies the source's records (cpu.export_ply) and, for a
+// .spz, ospz converts that .ply as its cli does; a .spz source is written
+// as a .spz (spz.export_spz).
+export_cut :: proc(src, dst: string, filter: cpu.Export_Filter) -> bool {
 	lower := strings.to_lower(dst, context.temp_allocator)
 	want_spz := strings.has_suffix(lower, ".spz")
 	abs :: proc(p: string) -> string {return os.get_absolute_path(p, context.temp_allocator) or_else p}
@@ -1142,7 +1141,7 @@ export_cut :: proc(src, dst: string, cuts: ..cpu.Cut) -> bool {
 		}
 		fmt.printfln("export: reading %s again for every attribute...", src)
 		t0 := time.tick_now()
-		kept, total, err := spz.export_cut_spz(src, dst, ..cuts)
+		kept, total, err := spz.export_spz(src, dst, filter)
 		if err != "" {
 			fmt.eprintfln("export: %s", err)
 			return false
@@ -1153,7 +1152,7 @@ export_cut :: proc(src, dst: string, cuts: ..cpu.Cut) -> bool {
 	ply := dst
 	if want_spz do ply = fmt.tprintf("%s.ply", strings.trim_suffix(strings.trim_suffix(dst, ".spz"), ".SPZ"))
 	fmt.printfln("export: reading %s again for the full records...", src)
-	info, err := cpu.export_cut_ply(src, ply, ..cuts)
+	info, err := cpu.export_ply(src, ply, filter)
 	if err != "" {
 		fmt.eprintfln("export: %s", err)
 		return false

@@ -14,6 +14,7 @@ package cpu
 //
 // Both compact the array in place and keep the splats' order.
 
+import "core:math"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -57,14 +58,34 @@ importance :: proc(s: Packed_Splat) -> f32 {
 // Keeps exactly ceil(fraction × n) splats, those of the highest importance,
 // in their order. Returns the kept part and the smallest importance kept.
 keep_most :: proc(splats: []Packed_Splat, fraction: f32) -> (kept: []Packed_Splat, threshold: f32) {
-	n := len(splats)
-	want := min(n, int(f64(fraction) * f64(n) + 0.999999))
-	if want >= n || n == 0 do return splats, 0
-	if want <= 0 do return splats[:0], max(f32)
-
-	scores := make([]f32, n)
+	scores := make([]f32, len(splats))
 	defer delete(scores)
 	for s, i in splats do scores[i] = importance(s)
+	mask: []bool
+	mask, threshold = keep_mask(scores, fraction)
+	defer delete(mask)
+	k := 0
+	for s, i in splats do if mask[i] {
+		splats[k] = s
+		k += 1
+	}
+	return splats[:k], threshold
+}
+
+// keep_most's choice as a mask over the scores: exactly ceil(fraction × n)
+// true, the highest, ties taken in order. The export (cpu/export.odin) makes
+// the same choice, so a pruned file holds the splats the viewer showed.
+keep_mask :: proc(scores: []f32, fraction: f32, allocator := context.allocator) -> (mask: []bool, threshold: f32) {
+	n := len(scores)
+	mask = make([]bool, n, allocator)
+	// ceil, forgiving the f32's rounding: 0.4 as an f32 is 0.40000001, and
+	// 0.4 of 2000 is 800, not 801
+	want := min(n, int(math.ceil(f64(fraction) * f64(n) - 1e-7 * f64(n))))
+	if want >= n || n == 0 {
+		for &m in mask do m = true
+		return mask, 0
+	}
+	if want <= 0 do return mask, max(f32)
 	sorted := slice.clone(scores)
 	defer delete(sorted)
 	slice.sort(sorted)
@@ -72,17 +93,13 @@ keep_most :: proc(splats: []Packed_Splat, fraction: f32) -> (kept: []Packed_Spla
 	above := 0
 	for v in scores do if v > threshold do above += 1
 	ties := want - above // splats at exactly the threshold that still fit
-
-	k := 0
-	for s, i in splats {
-		v := scores[i]
+	for v, i in scores {
 		if v > threshold || (v == threshold && ties > 0) {
 			if v == threshold do ties -= 1
-			splats[k] = s
-			k += 1
+			mask[i] = true
 		}
 	}
-	return splats[:k], threshold
+	return mask, threshold
 }
 
 // The height under most of the cloud: the q quantile of y over every 8th
