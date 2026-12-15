@@ -64,7 +64,7 @@ BLEND_PARAMS :: 9
 
 // What the forward keeps per pixel for the backward.
 Blend_Pixel :: struct {
-	last: i32, // entries of the near-to-far walk up to and including the last kept fragment; 0 if none
+	last: i32, // entries of the pixel's tile list walked, up to and including the last kept fragment; 0 if none
 	T:    f64, // transmittance after the walk
 }
 
@@ -106,20 +106,80 @@ blend_fragment :: proc(s: Blend_Splat, pixel: [2]f64, alpha_max: f64) -> (f: Ble
 	return f, true
 }
 
+// Half-extents of the box holding every pixel where a splat's fragment is
+// kept (inside the quad, alpha before the clamp >= 1/255): splat_extent in
+// floats. Zero if it is kept nowhere.
+blend_extent :: proc(s: Blend_Splat) -> [2]f64 {
+	if s.opacity * 255 < 1 do return {}
+	a, b, c := s.conic[0], s.conic[1], s.conic[2]
+	det := a * c - b * b
+	if det <= 0 do return {s.radius, s.radius}
+	m := math.sqrt(2 * math.ln(255 * s.opacity))
+	e := [2]f64{m * math.sqrt(c / det), m * math.sqrt(a / det)} * (1 + 1e-9) + 1e-9
+	return {min(e.x, s.radius), min(e.y, s.radius)}
+}
+
+// Per 16 x 16 tile, the splats whose box touches it, near to far: what a
+// pixel walks. The same binning as the GPU's, in floats; it only spares the
+// walk splats that cannot be kept at the pixel, so nothing changes.
+Blend_Lists :: struct {
+	tiles_x: int,
+	starts:  []int, // per tile, into items; one more at the end
+	items:   []u32, // indices into the splats
+}
+
+blend_lists :: proc(splats: []Blend_Splat, order: []u32, w, h: int, allocator := context.allocator) -> (l: Blend_Lists) {
+	tx, ty := (w + TILE - 1) / TILE, (h + TILE - 1) / TILE
+	l.tiles_x = tx
+	l.starts = make([]int, tx * ty + 1, allocator)
+	rect :: proc(s: Blend_Splat, tx, ty: int) -> (x0, y0, x1, y1: int, ok: bool) {
+		e := blend_extent(s)
+		if e.x <= 0 do return
+		x0 = max(int(math.floor((s.centre.x - e.x) / TILE)), 0)
+		y0 = max(int(math.floor((s.centre.y - e.y) / TILE)), 0)
+		x1 = min(int(math.floor((s.centre.x + e.x) / TILE)), tx - 1)
+		y1 = min(int(math.floor((s.centre.y + e.y) / TILE)), ty - 1)
+		return x0, y0, x1, y1, x1 >= x0 && y1 >= y0
+	}
+	for slot in order {
+		x0, y0, x1, y1 := rect(splats[slot], tx, ty) or_continue
+		for y in y0 ..= y1 do for x in x0 ..= x1 do l.starts[y * tx + x + 1] += 1
+	}
+	for t in 0 ..< tx * ty do l.starts[t + 1] += l.starts[t]
+	l.items = make([]u32, l.starts[tx * ty], allocator)
+	fill := make([]int, tx * ty, context.temp_allocator)
+	copy(fill, l.starts[:tx * ty])
+	for k := len(order) - 1; k >= 0; k -= 1 { 	// near to far
+		x0, y0, x1, y1 := rect(splats[order[k]], tx, ty) or_continue
+		for y in y0 ..= y1 do for x in x0 ..= x1 {
+			t := y * tx + x
+			l.items[fill[t]] = order[k]
+			fill[t] += 1
+		}
+	}
+	return
+}
+
+// The list pixel (x, y) walks, near to far.
+blend_list_at :: proc(l: Blend_Lists, x, y: int) -> []u32 {
+	t := (y / TILE) * l.tiles_x + x / TILE
+	return l.items[l.starts[t]:l.starts[t + 1]]
+}
+
 // `order`: indices into `splats`, far to near, as for raster_reference.
 // Returns the image (row-major, y down, with the background) and what the
 // backward needs per pixel.
 blend_forward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background: [3]f64, alpha_max: f64, allocator := context.allocator) -> (image: [][3]f64, pixels: []Blend_Pixel) {
 	image = make([][3]f64, w * h, allocator)
 	pixels = make([]Blend_Pixel, w * h, allocator)
-	n := len(order)
+	lists := blend_lists(splats, order, w, h, context.temp_allocator)
 	for y in 0 ..< h do for x in 0 ..< w {
 		pc := [2]f64{f64(x) + 0.5, f64(y) + 0.5}
 		c: [3]f64
 		T := 1.0
 		last := 0
-		for k in 0 ..< n { 	// near to far
-			s := splats[order[n - 1 - k]]
+		for slot, k in blend_list_at(lists, x, y) { 	// near to far
+			s := splats[slot]
 			f, ok := blend_fragment(s, pc, alpha_max)
 			if !ok do continue
 			c += T * f.alpha * s.colour
@@ -136,15 +196,16 @@ blend_forward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background
 // Adds dL/d(parameters) into `grads` (indexed like `splats`), given dL/dC per
 // pixel and the forward's `pixels` from the same splats, order and alpha_max.
 blend_backward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background: [3]f64, alpha_max: f64, pixels: []Blend_Pixel, dL_dC: [][3]f64, grads: []Blend_Grad) {
-	n := len(order)
+	lists := blend_lists(splats, order, w, h, context.temp_allocator)
 	for y in 0 ..< h do for x in 0 ..< w {
 		i := y * w + x
 		pc := [2]f64{f64(x) + 0.5, f64(y) + 0.5}
 		g := dL_dC[i]
 		T := pixels[i].T
 		acc := background // the colour behind the fragment, unoccluded
+		list := blend_list_at(lists, x, y)
 		for k := int(pixels[i].last) - 1; k >= 0; k -= 1 { 	// far to near
-			slot := order[n - 1 - k]
+			slot := list[k]
 			s := splats[slot]
 			f, ok := blend_fragment(s, pc, alpha_max)
 			if !ok do continue

@@ -116,13 +116,14 @@ scene_loss :: proc(sc: Scene) -> (l: f64, structure: u64) {
 // which clamped, where each pixel stopped. Also train_project_test.odin's.
 @(private)
 blend_structure :: proc(splats: []Blend_Splat, order: []u32, px: []Blend_Pixel, w: int, alpha_max: f64) -> u64 {
-	n := len(order)
+	lists := blend_lists(splats, order, w, len(px) / w, context.temp_allocator)
 	bits := make([dynamic]u8, 0, len(px) * 8, context.temp_allocator)
 	for p, i in px {
 		pc := [2]f64{f64(i % w) + 0.5, f64(i / w) + 0.5}
+		list := blend_list_at(lists, i % w, i / w)
 		append(&bits, u8(p.last))
 		for k in 0 ..< int(p.last) {
-			f, ok := blend_fragment(splats[order[n - 1 - k]], pc, alpha_max)
+			f, ok := blend_fragment(splats[list[k]], pc, alpha_max)
 			append(&bits, u8(ok) | u8(f.clamped) << 1)
 		}
 	}
@@ -186,11 +187,12 @@ run_scenes :: proc(t: ^testing.T, name: string, seeds: int, n: int, sigma_lo, si
 		worst = max(worst, wr)
 		// what the scene exercised
 		_, px := blend_forward(sc.splats, sc.order, sc.w, sc.h, sc.bg, sc.alpha_max, context.temp_allocator)
+		lists := blend_lists(sc.splats, sc.order, sc.w, sc.h, context.temp_allocator)
 		for p, i in px {
 			pc := [2]f64{f64(i % sc.w) + 0.5, f64(i / sc.w) + 0.5}
 			if p.T < BLEND_T_STOP do stopped += 1
-			for k in 0 ..< len(sc.order) {
-				f, ok := blend_fragment(sc.splats[sc.order[len(sc.order) - 1 - k]], pc, sc.alpha_max)
+			for slot, k in blend_list_at(lists, i % sc.w, i / sc.w) {
+				f, ok := blend_fragment(sc.splats[slot], pc, sc.alpha_max)
 				if !ok do continue
 				if k >= int(p.last) {
 					cut_short += 1 // a kept fragment the stop left out
@@ -232,4 +234,42 @@ blend_gradients_clamp :: proc(t: ^testing.T) {
 blend_gradients_stop :: proc(t: ^testing.T) {
 	_, stopped, cut_short := run_scenes(t, "stop", 6, 14, 3, 6, 0.9, 0.98, {0.5, 0.5, 0.5})
 	testing.expectf(t, stopped > 0 && cut_short > 0, "stop: %d pixels stopped, %d with kept fragments left behind", stopped, cut_short)
+}
+
+// Every fragment the rule keeps is inside its splat's box and in its pixel's tile list, also for thin
+// splats, faint ones and ones off the image; and the lists are near to far.
+@(test)
+blend_lists_hold_every_kept_fragment :: proc(t: ^testing.T) {
+	rng := rand.create(31)
+	context.random_generator = rand.default_random_generator(&rng)
+	w, h := 70, 50
+	splats := make([]Blend_Splat, 400, context.temp_allocator)
+	order := make([]u32, len(splats), context.temp_allocator)
+	for &s, i in splats {
+		conic, radius := random_shape(0.3, 9)
+		s = {
+			centre  = {rand.float64_range(-10, f64(w) + 10), rand.float64_range(-10, f64(h) + 10)},
+			conic   = conic,
+			opacity = rand.float64_range(0, 1) if i % 3 != 0 else rand.float64_range(0, 0.02),
+			radius  = radius,
+		}
+		order[i] = u32(len(splats) - 1 - i) // far to near: index 0 nearest
+	}
+	lists := blend_lists(splats, order, w, h, context.temp_allocator)
+	kept, missing, outside := 0, 0, 0
+	for y in 0 ..< h do for x in 0 ..< w {
+		list := blend_list_at(lists, x, y)
+		for k in 1 ..< len(list) do testing.expect(t, list[k - 1] < list[k], "near to far")
+		for s, si in splats {
+			pc := [2]f64{f64(x) + 0.5, f64(y) + 0.5}
+			if _, ok := blend_fragment(s, pc, 1); !ok do continue
+			kept += 1
+			e := blend_extent(s)
+			if abs(pc.x - s.centre.x) > e.x || abs(pc.y - s.centre.y) > e.y do outside += 1
+			found := false
+			for v in list do if int(v) == si do found = true
+			if !found do missing += 1
+		}
+	}
+	testing.expectf(t, kept > 10000 && missing == 0 && outside == 0, "%d kept fragments, %d outside their splat's box, %d not in their pixel's list", kept, outside, missing)
 }

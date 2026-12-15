@@ -497,11 +497,16 @@ main :: proc() {
 			// the tiles at the window's size, for the orbit and the inside view
 			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, g.config.width, g.config.height, want_variants, want_stats) do os.exit(1)
 			tiles_choose(&tiles, opts.raster, opts.bin)
-			for c in cams[:2] {
+			for c, ci in cams[:2] {
 				cc := c
 				cc.screen = {f32(g.config.width), f32(g.config.height)}
 				if !tiles_check(&g, &project, &sorter, &tiles, cc) {
 					fmt.eprintln("check: the tile rasteriser does not match the CPU reference")
+				}
+				// training's blend on the frame just drawn; inside with a lower
+				// clamp, which the synthetic scene's opacities do not reach at 0.99
+				if !train_check(&g, &project, &sorter, &tiles, names[ci], 0.99 if ci == 0 else 0.9) {
+					fmt.eprintln("check: the training blend does not match the CPU reference")
 				}
 			}
 		}
@@ -541,6 +546,9 @@ main :: proc() {
 			tiles_choose(&tiles, opts.raster, opts.bin)
 			if !tiles_check(&g, &project, &sorter, &tiles, now, "game", reproject = true) {
 				fmt.eprintln("check: the tiles drawn from the reprojected splats do not match the CPU reference")
+			}
+			if !train_check(&g, &project, &sorter, &tiles, "game") {
+				fmt.eprintln("check: the training blend does not match the CPU reference")
 			}
 		}
 	}
