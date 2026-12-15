@@ -108,7 +108,7 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 		fmt.eprintln("wgpu: could not read the adapter's limits")
 		return
 	}
-	fmt.printfln(
+	if print_setup do fmt.printfln(
 		"limits: maxBufferSize %v MiB, maxStorageBufferBindingSize %v MiB, maxComputeWorkgroupsPerDimension %v, maxComputeInvocationsPerWorkgroup %v, maxComputeWorkgroupStorageSize %v B",
 		adapter_limits.maxBufferSize >> 20,
 		adapter_limits.maxStorageBufferBindingSize >> 20,
@@ -210,7 +210,7 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 		alphaMode   = alpha,
 	}
 	wgpu.SurfaceConfigure(g.surface, &g.config)
-	fmt.printfln("surface: %v, present %v (offered %v), %d x %d px", format, present, caps.presentModes[:caps.presentModeCount], fw, fh)
+	if print_setup do fmt.printfln("surface: %v, present %v (offered %v), %d x %d px", format, present, caps.presentModes[:caps.presentModeCount], fw, fh)
 	return g, true
 }
 

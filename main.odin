@@ -50,7 +50,8 @@ Options :: struct {
 	hidpi:         bool,
 	seconds:       f64, // > 0: quit after this long and print the summary
 	path:          string, // the .ply; none: the grid alone
-	check:         bool,   // compare the project pass with the CPU reference at start
+	check:         Check_Groups, // compare these GPU stages with their CPU references at start (check.odin)
+	verbose:       bool,   // every check's detail lines, and the set-up lines
 	draw:          Draw_Mode,
 	crisp:         bool,
 	no_sort:       bool,   // draw in the project pass's order, to measure the sort
@@ -91,7 +92,10 @@ usage :: proc() {
   --vsync        cap at the display's refresh (default: uncapped, to measure)
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
   --seconds S    quit after S seconds and print the frame-time summary
-  --check        compare the GPU project pass with the CPU reference for three cameras, then run
+  --check [G,..] compare GPU stages with their CPU references, print one line each, then quit (keep
+                 running with --seconds); groups: step (the default), trainproj, train, tiles, view,
+                 all; a failing check prints its details and the exit code is 1
+  --verbose      every check's detail lines, and the set-up lines --check leaves out
   --draw MODE    tiles (default), gaussians, points or none: what is drawn of the splats
   --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)
   --no-sort      skip the sort: soft splats blend in the wrong order, but the sort's cost shows by difference
@@ -138,7 +142,21 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 		case "--hidpi":
 			o.hidpi = true
 		case "--check":
-			o.check = true
+			// an optional list of groups; without one, CHECK_DEFAULT
+			o.check = CHECK_DEFAULT
+			if i + 1 < len(args) {
+				v := args[i + 1]
+				if gs, gok := parse_check_groups(v); gok {
+					o.check = gs
+					i += 1
+				} else if !strings.has_prefix(v, "-") && !strings.contains_any(v, "/.") {
+					fmt.eprintfln("splatview: --check: %q is not a group (view, tiles, train, trainproj, step, all; comma-separated)", v)
+					flag = -1
+					return o, false
+				}
+			}
+		case "--verbose":
+			o.verbose = true
 		case "--crisp":
 			o.crisp = true
 		case "--no-sort":
@@ -271,6 +289,8 @@ main :: proc() {
 		usage()
 		os.exit(2)
 	}
+	check_verbose = opts.verbose
+	print_setup = opts.check == {} || opts.verbose
 
 	// Load first: a bad file should fail before a window opens, and the
 	// window should not sit frozen for the seconds a big file takes.
@@ -321,7 +341,7 @@ main :: proc() {
 				sinfo.points, sinfo.version, sinfo.sh_degree, f64(info.file_bytes) / 1e6, info.kept, info.dropped[.Transparent], info.dropped[.Not_Finite], info.seconds,
 			)
 		}
-		fmt.printfln("bounds: centre %.2f, extent %.2f m (2nd-98th percentile, RUB)", info.center, info.extent)
+		if print_setup do fmt.printfln("bounds: centre %.2f, extent %.2f m (2nd-98th percentile, RUB)", info.center, info.extent)
 
 		// Pruning, in place: the crop, then the share kept. The framing
 		// follows what is left.
@@ -349,7 +369,7 @@ main :: proc() {
 			if opts.crop != nil do fmt.printf(", %d inside the %d-point crop (%.1f%%)", cropped, len(opts.crop), 100 * f64(cropped) / f64(max(before, 1)))
 			if opts.keep < 1 do fmt.printf(", %d kept of those at --keep %.3g (importance >= %.3g)", len(cloud), opts.keep, threshold)
 			fmt.printfln("  |  %.2f M left (%.1f%%)", f64(len(cloud)) / 1e6, 100 * f64(len(cloud)) / f64(max(before, 1)))
-			fmt.printfln("bounds: centre %.2f, extent %.2f m after pruning", info.center, info.extent)
+			if print_setup do fmt.printfln("bounds: centre %.2f, extent %.2f m after pruning", info.center, info.extent)
 			if len(cloud) == 0 {
 				fmt.eprintln("prune: nothing left")
 				os.exit(1)
@@ -368,6 +388,9 @@ main :: proc() {
 	defer glfw.Terminate()
 
 	glfw.WindowHint(glfw.CLIENT_API, glfw.NO_API) // wgpu owns the surface, no GL context
+	// checks only: no window to show (the checks draw into their own buffers)
+	checks_only := opts.check != {} && opts.seconds == 0 && opts.sweep == 0
+	if checks_only do glfw.WindowHint(glfw.VISIBLE, glfw.FALSE)
 	window := glfw.CreateWindow(opts.width, opts.height, "splatview", nil, nil)
 	if window == nil {
 		fmt.eprintln("glfw: no window")
@@ -470,9 +493,9 @@ main :: proc() {
 	art_px := [2]f32{f32(opts.art.x * opts.ss), f32(opts.art.y * opts.ss)}
 	// the raster variants to compile: all of them to check or sweep them
 	want_variants := bit_set[Raster_Variant]{opts.raster}
-	if opts.check || opts.sweep > 0 do want_variants = ~bit_set[Raster_Variant]{}
+	if opts.check & {.Tiles, .Train} != {} || opts.sweep > 0 do want_variants = ~bit_set[Raster_Variant]{}
 	// the counting build of each of them: to check it, or to count with it
-	want_stats := opts.check || opts.stats
+	want_stats := opts.check & {.Tiles, .Train} != {} || opts.stats
 	tiles: Tiles
 	defer tiles_destroy(&tiles)
 	mode := opts.draw
@@ -484,88 +507,85 @@ main :: proc() {
 	timer_init(&g, &timer)
 	defer timer_destroy(&timer)
 
-	if opts.check && splats.count > 0 {
+	if opts.check != {} && splats.count > 0 {
+		C := opts.check
+		check_begin()
 		cams, names := check_cameras(info.center, info.extent, {f32(g.config.width), f32(g.config.height)})
-		if !project_check(&g, &project, cloud, cams[:], names[:]) {
-			fmt.eprintln("check: the project pass does not match the CPU reference")
-		}
-		// orbit: every splat visible; inside: a fraction, so blocks past the count are exercised
-		for c in cams[:2] do if sorter.scatter != nil && !sort_check(&g, &project, &sorter, c) {
-			fmt.eprintln("check: the GPU sort does not match the CPU reference")
-		}
-		if sorter.scatter != nil {
-			// the tiles at the window's size, for the orbit and the inside view
-			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, g.config.width, g.config.height, want_variants, want_stats) do os.exit(1)
-			tiles_choose(&tiles, opts.raster, opts.bin)
-			for c, ci in cams[:2] {
-				cc := c
-				cc.screen = {f32(g.config.width), f32(g.config.height)}
-				if !tiles_check(&g, &project, &sorter, &tiles, cc) {
-					fmt.eprintln("check: the tile rasteriser does not match the CPU reference")
-				}
-				// training's blend on the frame just drawn; inside with a lower
-				// clamp, which the synthetic scene's opacities do not reach at 0.99
-				if !train_check(&g, &project, &sorter, &tiles, names[ci], 0.99 if ci == 0 else 0.9) {
-					fmt.eprintln("check: the training blend does not match the CPU reference")
-				}
-			}
-		}
 		// The game camera, zoomed in to about sandtable's zoom-in end so the
-		// margin has splats to keep: its project pass (the margin cull), then
-		// a frame between re-sorts (turned 2°, panned) through the reproject
-		// kernel, and the tiles drawn from what that left, at the art size.
+		// margin has splats to keep, and a frame of it between re-sorts
+		// (turned 2°, panned).
 		gc := cpu.game_frame(info.center, info.extent)
 		gc.view_height *= 0.3
 		win := [2]f32{f32(g.config.width), f32(g.config.height)}
 		at := cpu.game_camera(gc, art_px, win, info.extent)
-		if !project_check(&g, &project, cloud, {at}, {"game"}) {
-			fmt.eprintln("check: the project pass with the game camera's margin does not match the CPU reference")
-		}
-		// training's projection and its backward, splat by splat
-		if !train_project_check(&g, cloud, {cams[0], cams[1], cams[2], at}, {names[0], names[1], names[2], "game"}) {
-			fmt.eprintln("check: the training projection does not match the CPU reference")
-		}
-		// a whole training step on the GPU against cpu.train_step: the orbit and
-		// inside views at the window's size (inside with the lower clamp, as
-		// check train), the game camera at the art size
-		{
-			step_cams := [3]cpu.Project_Camera{cams[0], cams[1], at}
-			for &c in step_cams[:2] do c.screen = {f32(g.config.width), f32(g.config.height)}
-			step_names := [3]string{names[0], names[1], "game"}
-			for c, ci in step_cams do if !train_step_check(&g, cloud, c, step_names[ci], 0.9 if ci == 1 else 0.99) {
-				fmt.eprintln("check: the training step does not match the CPU reference")
-			}
-		}
-		// the cut, live in the project pass: an ellipse round the middle
-		cut_cam := at
-		cut_cam.cut = {
-			kind = .Ellipse, centre = {info.center.x, info.center.z}, half = {info.extent * 0.2, info.extent * 0.12}, angle = 30,
-			heights = true, bottom = info.center.y - 0.08 * info.extent, top = info.center.y + 0.08 * info.extent,
-		}
-		whole_cam := cut_cam
-		whole_cam.cut.contain = true
-		if !project_check(&g, &project, cloud, {cut_cam, whole_cam}, {"cut", "whole"}) {
-			fmt.eprintln("check: the project pass with a cut does not match the CPU reference")
-		}
 		moved := gc
 		cpu.game_turn(&moved, 2)
 		cpu.game_pan(&moved, 30, -15, win.y)
 		half := cpu.game_half_size(gc, art_px, win)
 		assert(!cpu.game_needs_sort(cpu.game_sorted_now(gc, half), moved, half), "the check's second camera must not need a re-sort")
 		now := cpu.game_camera(moved, art_px, win, info.extent)
-		if !game_check(&g, &project, &sorter, cloud, at, now) {
-			fmt.eprintln("check: the reproject kernel does not match the CPU reference")
+
+		if .View in C {
+			check_done("view projection orbit, inside, ortho", project_check(&g, &project, cloud, cams[:], names[:]))
+			// orbit: every splat visible; inside: a fraction, so blocks past the count are exercised
+			if sorter.scatter != nil do for c, ci in cams[:2] {
+				check_done(fmt.tprintf("view sort %s", names[ci]), sort_check(&g, &project, &sorter, c))
+			}
 		}
-		if sorter.scatter != nil {
+		// the tiles at the window's size, for the orbit and the inside view;
+		// training's blend on each frame just drawn, inside with a lower
+		// clamp, which the synthetic scene's opacities do not reach at 0.99
+		if C & {.Tiles, .Train} != {} && sorter.scatter != nil {
+			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, g.config.width, g.config.height, want_variants, want_stats) do os.exit(1)
+			tiles_choose(&tiles, opts.raster, opts.bin)
+			for c, ci in cams[:2] {
+				cc := c
+				cc.screen = {f32(g.config.width), f32(g.config.height)}
+				check_done(fmt.tprintf("tiles %s", names[ci]), tiles_check(&g, &project, &sorter, &tiles, cc))
+				if .Train in C do check_done(fmt.tprintf("train %s", names[ci]), train_check(&g, &project, &sorter, &tiles, names[ci], 0.99 if ci == 0 else 0.9))
+			}
+		}
+		if .View in C {
+			check_done("view projection game", project_check(&g, &project, cloud, {at}, {"game"}))
+		}
+		// training's projection and its backward, splat by splat
+		if .Trainproj in C {
+			check_done("trainproj orbit, inside, ortho, game", train_project_check(&g, cloud, {cams[0], cams[1], cams[2], at}, {names[0], names[1], names[2], "game"}))
+		}
+		// a whole training step on the GPU against cpu.train_step: the orbit and
+		// inside views at the window's size (inside with the lower clamp, as
+		// check train), the game camera at the art size
+		if .Step in C {
+			step_cams := [3]cpu.Project_Camera{cams[0], cams[1], at}
+			for &c in step_cams[:2] do c.screen = {f32(g.config.width), f32(g.config.height)}
+			step_names := [3]string{names[0], names[1], "game"}
+			for c, ci in step_cams {
+				check_done(fmt.tprintf("step %s", step_names[ci]), train_step_check(&g, cloud, c, step_names[ci], 0.9 if ci == 1 else 0.99))
+			}
+		}
+		if .View in C {
+			// the cut, live in the project pass: an ellipse round the middle
+			cut_cam := at
+			cut_cam.cut = {
+				kind = .Ellipse, centre = {info.center.x, info.center.z}, half = {info.extent * 0.2, info.extent * 0.12}, angle = 30,
+				heights = true, bottom = info.center.y - 0.08 * info.extent, top = info.center.y + 0.08 * info.extent,
+			}
+			whole_cam := cut_cam
+			whole_cam.cut.contain = true
+			check_done("view projection cut, whole", project_check(&g, &project, cloud, {cut_cam, whole_cam}, {"cut", "whole"}))
+		}
+		// the reproject kernel; the game's tiles are drawn from what it leaves
+		if C & {.View, .Tiles, .Train} != {} {
+			check_done("view reproject", game_check(&g, &project, &sorter, cloud, at, now))
+		}
+		if C & {.Tiles, .Train} != {} && sorter.scatter != nil {
 			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, u32(art_px.x), u32(art_px.y), want_variants, want_stats) do os.exit(1)
 			tiles_choose(&tiles, opts.raster, opts.bin)
-			if !tiles_check(&g, &project, &sorter, &tiles, now, "game", reproject = true) {
-				fmt.eprintln("check: the tiles drawn from the reprojected splats do not match the CPU reference")
-			}
-			if !train_check(&g, &project, &sorter, &tiles, "game") {
-				fmt.eprintln("check: the training blend does not match the CPU reference")
-			}
+			check_done("tiles game", tiles_check(&g, &project, &sorter, &tiles, now, "game", reproject = true))
+			if .Train in C do check_done("train game", train_check(&g, &project, &sorter, &tiles, "game"))
 		}
+		all_ok := check_summary(C)
+		if checks_only do os.exit(0 if all_ok else 1)
 	}
 	delete(cloud_alloc if cloud_alloc != nil else cloud) // the GPU has its copy
 

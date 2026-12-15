@@ -47,7 +47,8 @@ Without a file it shows the grid alone.
 | `--draw MODE` | `tiles` (default: the compute tile rasteriser), `gaussians` (hardware quads), `points` (one point per splat, all of them) or `none` (project only): comparing frame times between modes measures each |
 | `--crisp` | start in sandtable's crisp mode |
 | `--no-sort` | skip the sort: soft splats blend in the wrong order, but its cost shows by difference |
-| `--check` | before the first frame, compare the project pass with the CPU reference for three cameras (see *Project pass*) |
+| `--check [GROUPS]` | compare GPU stages with their CPU references, one line each, then quit (see *Checks*); with `--seconds`, run on after them |
+| `--verbose` | with `--check`: every check's detail lines, and the set-up lines it leaves out |
 | `--camera KIND` | `orbit` (default) or `game`: sandtable's game camera (see *Game camera*) |
 | `--art WxH` | the game camera's art target in art pixels, default 448x256 |
 | `--ss N` | and its supersampling, 1 to 4, default 2: the splats are drawn at 896 x 512 |
@@ -531,7 +532,7 @@ Stage 3c: a whole training step on the GPU, in `train_step.odin`: from training'
 
 The compaction is a scan, not the viewer's atomic append: with an append the order of equal keys changes from run to run, and the CPU could only replay the GPU's order. With the scan equal keys keep splat order through the stable sort, so `cpu.train_step` (the same chain in f64: `project_train`, `train_depth_key`, `radix_sort_pairs`, `blend_forward` and `blend_backward`, `project_train_backward`) gets the same order by itself. `train_blend_init_on` builds the blend on buffers it is given (the step's splats, tile lists and gradient sums) instead of the viewer's.
 
-`--check` runs a step for the orbit and inside views (window size; inside at alpha_max 0.9) and the game camera (art size), on the whole cloud when its parameters fit one binding, with the splats `check trainproj` uses (long and short quaternions, every other splat thin) and `check train`'s dL/dC. The checked step is the second of two, so it starts from what a step leaves:
+`--check step` (the default group) runs a step for the orbit and inside views (window size; inside at alpha_max 0.9) and the game camera (art size), on the whole cloud when its parameters fit one binding, with the splats `check trainproj` uses (long and short quaternions, every other splat thin) and `check train`'s dL/dC. The checked step is the second of two, so it starts from what a step leaves:
 
 ```
 check step     orbit    400000 splats (every 1), visible gpu 400000 cpu 400000, culls differ 0  |  keys vs cpu.train_depth_key: 520 differ (0.130%, by at most 1)  |  order: sorted true, stable true, equal to the CPU's sort of the same keys  |  730342 pairs (capacity 1600000)  |  ok
@@ -540,11 +541,37 @@ check step     orbit    gradients vs cpu.train_step on the same keys: 46 splats 
 check step     orbit    gpu ms (mean of 10): project 9.27, compact 39.34, depth sort 45.22, bin 38.93, tile sort 79.70, forward 439.71, backward 910.78, project back 13.43, total 1576.38  |  wall 1580.29 ms a step  |  cpu.train_step 2187 ms (f64, for scale)
 ```
 
-The keys are judged on their own: the GPU's f32 `log` puts 0.05 to 0.4% of the synthetic scene's keys one step from the CPU's, and a key a step off moves a splat past the few whose keys it crosses, which changes the blend where they overlap. So the line fails if more than 1% of the keys differ or any by more than one step; the GPU's order must be sorted, stable, and entry for entry what the CPU's stable sort makes of the GPU's keys; and the image and gradients are compared with `cpu.train_step` on those same keys. Gradients are judged per splat as vectors as in `check trainproj` (at most 0.2% of splats 1% off), and each group's L2 error must stay under 1e-2, not 1e-3: here the blend draws the GPU's own f32 projection, so a fragment near a hard edge (the quad's radius, the 1/255 cut) can be kept on one side only and a few splats carry a whole fragment's difference (L2 up to 7e-4 for the position on the synthetic scene; a broken stage is off by order 1). A pair overflow fails too.
+The keys are judged on their own: the GPU's f32 `log` puts 0.05 to 0.4% of the synthetic scene's keys one step from the CPU's, and a key a step off moves a splat past the few whose keys it crosses, which changes the blend where they overlap. So the line fails if more than 1% of the keys differ or any by more than one step; the GPU's order must be sorted, stable, and entry for entry what the CPU's stable sort makes of the GPU's keys; and the image and gradients are compared with `cpu.train_step` on those same keys. Gradients are judged per splat as vectors as in `check trainproj` (at most 0.2% of splats 1% off), and each group's L2 error is printed but not judged, unlike `check train`'s and `check trainproj`'s: here the blend draws the GPU's own f32 projection, so a fragment near a hard edge (the quad's radius, the 1/255 cut) can be kept on one side only, and a few splats then carry a whole fragment's difference, which decides the L2 alone. It was 7e-4 for the position on the synthetic scene and 1.2e-2 for the rotation in the home capture's inside view at `--keep 0.5`, with 0.055% of splats off; every break below fails the share instead, the closest at 3%. A pair overflow fails too.
 
 Each of these breaks fails it: the depth key reversed (the keys, every view), the compaction writing the slot instead of the splat (inside and game; in the orbit view every splat is visible and they are the same), the compaction's slots reversed as an unstable append would leave them (order and gradients, every view), the tile rectangle one tile short (image and gradients, every view), the gradient sums not cleared between steps (gradients, every view). Not clearing the ranges between steps cannot be seen: a stale range points at splats binned to other tiles, which the fragment rule drops at every pixel of this one; it only costs time.
 
 The last line is the step's time per pass on the GPU, the mean of ten steps after two; on the M4 Pro at `--keep 0.5` it says where a training step goes, and whether the backward's atomics (option A) need a sum per tile first (B). lavapipe's times are meaningless.
+
+On the M4 Pro at `--keep 0.5` (2.03 M splats), a step takes 37.2 ms in the orbit view, 20.5 inside and 42.6 in the game camera; the backward is 19.5 ms of the orbit's, twice the forward (9.9), and project, compact, both sorts and binning are 7.8 together. Option A stays: a sum per tile first could at best bring the backward near the forward.
+
+## Checks
+
+`--check` compares GPU stages with their CPU references and quits, with exit code 1 if any failed; `--seconds S` runs the viewer on after them. Without `--seconds` (or `--sweep`) the window stays hidden: the checks draw into their own buffers, and a window that handles no events for the half minute the CPU references take looks hung. The groups:
+
+| Group | Checks |
+|-------|--------|
+| `step` (default) | a whole training step against `cpu.train_step`: orbit, inside, game; timed per pass |
+| `trainproj` | training's projection and its backward, splat by splat (four cameras) |
+| `train` | training's blend on the viewer's tile frames (runs the tiles too) |
+| `tiles` | the tile raster: every variant and the other binning, and their counts (orbit, inside, game) |
+| `view` | the project pass (orbit, inside, ortho, game margin, cut, whole), the depth sort, the reproject kernel |
+| `all` | all of them |
+
+A bare `--check` runs `step`, which takes the training chain end to end; name the others (`--check trainproj,train`) to find which stage a failing step breaks, or after a change to the viewer's shaders (`--check all`). A check that passes prints one line (`step` prints its summary and its pass times); one that fails prints every detail line, as `--verbose` does for all. The set-up lines (bounds, limits, surface, upload) are left out under `--check` unless `--verbose`. The last line counts them:
+
+```
+check step     orbit    ok  |  50000 splats, 50000 visible, 91281 pairs  |  keys 0.138% a step off, order equal  |  image max 1.6e-03  |  grads 0.018% of splats off, L2 at most 4.4e-04 (rotation)
+check step     orbit    gpu ms (mean of 10): project 1.13, compact 5.46, depth sort 6.45, bin 5.18, tile sort 9.32, forward 109.12, backward 185.87, project back 1.69, total 324.22  |  wall 326.18 ms a step  |  cpu.train_step 331 ms (f64, for scale)
+…
+check: all 3 ok (step) in 28 s
+```
+
+Real captures that may be shared: the two samples in [nianticlabs/spz](https://github.com/nianticlabs/spz) (`samples/hornedlizard.spz`, 786 k splats, and `samples/racoonfamily.spz`, 920 k; the repository is MIT-licensed). They fit the sandbox's 128 MiB bindings whole, and `--check all` passes on both: 0.001 to 0.031% of splats off in the step, largest step L2 6e-4. A `.ply` needs a splat's properties (scale, rotation, opacity, colour); a mesh scan or a plain point cloud with only position and colour does not load.
 
 Next (step 2, stage 4): the loss (L1 + SSIM against a target image) and Adam, on the GPU.
 
@@ -556,6 +583,7 @@ Next (step 2, stage 4): the loss (L1 + SSIM against a target image) and Adam, on
 | `gpu.odin` | instance, adapter, limits, features, device, error callbacks, surface format and present mode | on the Mac |
 | `grid.odin` | the grid and axes: one pipeline, one uniform buffer | on the Mac |
 | `splats.odin` | the splat storage buffer and its upload; for now the point pipeline that draws the centres | on the Mac |
+| `check.odin` | `--check`'s groups, its quiet output and the summary line | |
 | `project.odin` | the project pass, the game camera's reproject kernel, GPU timing, `--check` | `--check` |
 | `game.odin` | the game camera's art target, the upscale over the window, the reproject check | `--check` |
 | `sort.odin` | the GPU radix sort and its check | `--check` |

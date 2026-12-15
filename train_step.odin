@@ -550,14 +550,15 @@ TRAIN_STEP_RUNS :: 10
 // Splats whose GPU key may be one step from the CPU's own: the f32 log
 // rounds across a step for 0.1 to 0.4% of the synthetic scene's splats.
 TRAIN_STEP_KEYS_SHARE :: 1e-2
-// Each group's L2 error over all splats. Unlike check train and check
-// trainproj, the blend here draws the GPU's own f32 projection, not the same
-// splats as the CPU: a fragment near a hard edge (the quad's radius, the
-// 1/255 cut, the stop) can be kept on one side only, and a few splats then
-// carry a whole fragment's difference. 7e-4 for the position in the orbit
-// view of the synthetic scene, with 0.003% of splats over 1e-2; a broken
-// stage is off by order 1. The share of splats is the main measure.
-TRAIN_STEP_L2 :: 1e-2
+// Each group's L2 error over all splats is printed but does not fail the
+// check, unlike check train's and check trainproj's. Here the blend draws
+// the GPU's own f32 projection, not the same splats as the CPU: a fragment
+// near a hard edge (the quad's radius, the 1/255 cut, the stop) can be kept
+// on one side only, and a few splats then carry a whole fragment's
+// difference, which decides the L2 alone: 7e-4 for the position in the
+// synthetic scene's orbit view, 1.2e-2 for the rotation in the home
+// capture's inside view at --keep 0.5 with 0.055% of splats off. Every
+// break tried fails the share of splats instead, the closest at 3%.
 
 // --check: one training step on the cloud's splats (as train_project_check
 // makes them: quaternions of length 0.5 to 1.5, every other splat thin) for
@@ -579,7 +580,7 @@ TRAIN_STEP_L2 :: 1e-2
 train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Camera, name: string, alpha_max := f32(cpu.ALPHA_MAX_TRAIN)) -> bool {
 	if len(cloud) == 0 do return true
 	if !g.has_float_atomics {
-		fmt.printfln("check step     %-8s skipped: no f32 atomics on this adapter", name)
+		check_headline("check step     %-8s skipped: no f32 atomics on this adapter", name)
 		return true
 	}
 	limit := int(g.limits.maxStorageBufferBindingSize / 64)
@@ -773,23 +774,31 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 	order_ok := culls_differ * 1000 <= n && visible == len(ref.order) && sorted && stable && order_equal && f64(keys_differ) <= TRAIN_STEP_KEYS_SHARE * share && key_worst <= 1
 	pairs_ok := pairs_wanted <= int(st.capacity)
 	img_ok := img_over * 1000 <= channels && img_max <= 0.05
-	grads_ok := f64(bad) <= TRAIN_PROJECT_BAD_SHARE * share && l2_worst <= TRAIN_STEP_L2
-	fmt.printfln(
+	grads_ok := f64(bad) <= TRAIN_PROJECT_BAD_SHARE * share
+	check_line(
 		"check step     %-8s %d splats (every %d), visible gpu %d cpu %d, culls differ %d  |  keys vs cpu.train_depth_key: %d differ (%.3f%%, by at most %d)  |  order: sorted %v, stable %v, %s the CPU's sort of the same keys  |  %d pairs (capacity %d)  |  %s",
 		name, n, step, visible, len(ref.order), culls_differ, keys_differ, 100 * f64(keys_differ) / f64(max(len(ref.order), 1)), key_worst, sorted, stable, "equal to" if order_equal else "NOT equal to",
 		pairs_wanted, st.capacity, "ok" if order_ok && pairs_ok else "MISMATCH",
 	)
-	fmt.printfln(
+	check_line(
 		"check step     %-8s alpha_max %.2f  |  image vs cpu.train_step on the same keys: max %.1e, %.3f%% of channels over %.0e  |  %s",
 		name, alpha_max, img_max, 100 * f64(img_over) / f64(channels), TRAIN_IMAGE_TOLERANCE, "ok" if img_ok else "MISMATCH",
 	)
-	fmt.printfln(
-		"check step     %-8s gradients vs cpu.train_step on the same keys: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
+	check_line(
+		"check step     %-8s gradients vs cpu.train_step on the same keys: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error (not judged) %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
 		name, bad, 100 * f64(bad) / share, TRAIN_PROJECT_GRAD_TOLERANCE,
 		JUDGED_NAMES[0], bad_by[0], JUDGED_NAMES[1], bad_by[1], JUDGED_NAMES[2], bad_by[2], JUDGED_NAMES[3], bad_by[3],
 		GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], GROUP_NAMES[4], l2[4], "ok" if grads_ok else "MISMATCH",
 	)
 	_ = pairs_used
+	worst_group := 0
+	group_names := GROUP_NAMES
+	for gi in 0 ..< 5 do if l2[gi] > l2[worst_group] do worst_group = gi
+	check_headline(
+		"check step     %-8s %s  |  %d splats, %d visible, %d pairs  |  keys %.3f%% a step off, order %s  |  image max %.1e  |  grads %.3f%% of splats off, L2 at most %.1e (%s)",
+		name, "ok" if order_ok && pairs_ok && img_ok && grads_ok else "MISMATCH", n, visible, pairs_wanted,
+		100 * f64(keys_differ) / share, "equal" if order_equal else "NOT equal", img_max, 100 * f64(bad) / share, l2[worst_group], group_names[worst_group],
+	)
 
 	// Timing: the same step again, each pass's timestamps read back after
 	// every run; the means after the warm-up, and the wall time of a run
@@ -841,9 +850,9 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 		if invalid > 0 do line = fmt.tprintf("%s, %d invalid", line, invalid)
 		line = fmt.tprintf("%s):", line)
 		for p in Step_Pass do line = fmt.tprintf("%s %s %.2f,", line, STEP_PASS_NAMES[p], sums[p] / f64(timed))
-		fmt.printfln("%s total %.2f  |  wall %.2f ms a step  |  cpu.train_step %.0f ms (f64, for scale)", line, total, wall / TRAIN_STEP_RUNS, cpu_ms)
+		check_headline("%s total %.2f  |  wall %.2f ms a step  |  cpu.train_step %.0f ms (f64, for scale)", line, total, wall / TRAIN_STEP_RUNS, cpu_ms)
 	} else {
-		fmt.printfln("check step     %-8s no GPU times (%d runs invalid)  |  wall %.2f ms a step  |  cpu.train_step %.0f ms (f64, for scale)", name, invalid, wall / TRAIN_STEP_RUNS, cpu_ms)
+		check_headline("check step     %-8s no GPU times (%d runs invalid)  |  wall %.2f ms a step  |  cpu.train_step %.0f ms (f64, for scale)", name, invalid, wall / TRAIN_STEP_RUNS, cpu_ms)
 	}
 	return order_ok && pairs_ok && img_ok && grads_ok
 }

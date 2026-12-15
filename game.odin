@@ -374,7 +374,7 @@ game_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cloud: []cpu.Packed_Splat, at
 	count_diff := abs(int(sorted) - cpu_sorted)
 	ok := count_diff <= max(10, cpu_sorted / 100_000) && after == sorted && e.bad_src == 0 && e.not_zeroed == 0 &&
 	      e.rgba == 0 && e.over <= int(n) / 10_000 && e.ndc < 1e-4 && moved > int(n) / 2
-	fmt.printfln(
+	check_line(
 		"check reproject  sorted with the margin gpu %d cpu %d (%+d), %d in the exact view  |  count after %d  |  %d compared, %d moved: ndc %.1e  radius %.1e  conic %.1e  over 1e-3: %d  colour %d  not zeroed %d  |  %s",
 		sorted, cpu_sorted, int(sorted) - cpu_sorted, cpu_in_view, after, n, moved, e.ndc, e.radius, e.conic, e.over, e.rgba, e.not_zeroed,
 		"ok" if ok else "MISMATCH",

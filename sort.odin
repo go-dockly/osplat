@@ -357,7 +357,7 @@ sort_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cam: cpu.Project_Camera) -> b
 		break
 	}
 	ok := wrong == 0 && ordered
-	fmt.printfln(
+	check_line(
 		"check sort     %d pairs  |  %d differ from the CPU's stable radix sort%s  |  keys ascending (back to front): %v  |  %s",
 		count, wrong, fmt.tprintf(" (first at %d)", first_wrong) if wrong > 0 else "", ordered, "ok" if ok else "MISMATCH",
 	)

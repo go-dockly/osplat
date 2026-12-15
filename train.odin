@@ -426,7 +426,7 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 	tb, ok := train_blend_init(g, p, tl)
 	defer train_blend_destroy(&tb)
 	if !ok {
-		fmt.printfln("check train    %-8s skipped: no f32 atomics on this adapter", name)
+		check_headline("check train    %-8s skipped: no f32 atomics on this adapter", name)
 		return true
 	}
 	bg8 := BACKGROUND
@@ -553,11 +553,11 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 	channels := w * h * 3
 	img_ok := img_over * 1000 <= channels && img_max <= 0.05
 	grads_ok := f64(bad) <= TRAIN_BAD_SHARE * f64(max(count, 1)) && l2_worst <= 1e-3
-	fmt.printfln(
+	check_line(
 		"check train    %-8s alpha_max %.2f, %d splats, %d px stopped, %d fragments clamped  |  image vs cpu.blend_forward: max %.1e, %.3f%% of channels over %.0e  |  %s",
 		name, alpha_max, count, stopped, clamped, img_max, 100 * f64(img_over) / f64(channels), TRAIN_IMAGE_TOLERANCE, "ok" if img_ok else "MISMATCH",
 	)
-	fmt.printfln(
+	check_line(
 		"check train    %-8s gradients vs cpu.blend_backward: %d splats (%.3f%%) over %.0e relative; L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
 		name, bad, 100 * f64(bad) / f64(max(count, 1)), TRAIN_GRAD_TOLERANCE,
 		GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], "ok" if grads_ok else "MISMATCH",
@@ -577,6 +577,6 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 		wgpu.CommandBufferRelease(c)
 		wgpu.CommandEncoderRelease(e)
 	}
-	fmt.printfln("check train    %-8s forward and backward: %.2f ms (wall, best of 5)", name, best)
+	check_line("check train    %-8s forward and backward: %.2f ms (wall, best of 5)", name, best)
 	return img_ok && grads_ok
 }

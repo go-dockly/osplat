@@ -718,7 +718,7 @@ project_check :: proc(g: ^Gpu, p: ^Project, cloud: []cpu.Packed_Splat, cams: []c
 		count_diff := abs(int(gpu_visible) - cpu_visible)
 		ok := count_diff <= max(10, cpu_visible / 100_000) && e.rgba == 0 && e.bad_src == 0 && e.over <= int(n) / 10_000 && e.key <= int(n) / 10_000 && e.ndc < 1e-4 && e.depth < 1e-4
 		all_ok &&= ok
-		fmt.printfln(
+		check_line(
 			"check %-8s visible gpu %d cpu %d (%+d)  |  %d compared: ndc %.1e  depth %.1e  radius %.1e  conic %.1e (max errors; radius and conic relative)  over 1e-3: %d  colour %d  key %d  culled on cpu %d  |  %s",
 			names[ci], gpu_visible, cpu_visible, int(gpu_visible) - cpu_visible, n,
 			e.ndc, e.depth, e.radius, e.conic, e.over, e.rgba, e.key, e.culled, "ok" if ok else "MISMATCH",

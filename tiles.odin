@@ -1000,7 +1000,7 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 		ok := pairs_wanted <= pairs_fit && over2 <= px / 1000 && max_diff <= 24
 		all_ok &&= ok
 		if ci == 0 {
-			fmt.printfln(
+			check_line(
 				"check %-8s %-8s %-6s %d splats, %d pairs (%.2f a splat, capacity %d)%s  |  image vs CPU reference: max %d/255, mean %.3f, %.3f%% of channels over 2/255  |  %s",
 				name, RASTER_SHAPES[combo.variant].name, "folded" if combo.bin == .Folded else "count", count, pairs_wanted, f64(pairs_wanted) / max(f64(count), 1), tl.capacity,
 				"  OVERFLOW" if pairs_wanted > pairs_fit else "",
@@ -1028,7 +1028,7 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 		all_ok &&= c_ok
 		if ci == 0 {
 			px := f64(tl.w * tl.h)
-			fmt.printfln(
+			check_line(
 				"check %-8s %-8s counts  loaded %d (cpu %+d), walked %d (%+d), blended %d (%+d), opaque px %d (%+d)  |  %.1f walked, %.1f blended a px  |  worst %.1e  |  %s",
 				name, sh.name, got.loaded, i64(got.loaded) - i64(ref.loaded), got.walked, i64(got.walked) - i64(ref.walked),
 				got.blended, i64(got.blended) - i64(ref.blended), got.opaque, i64(got.opaque) - i64(ref.opaque),
@@ -1041,14 +1041,14 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 		}
 	}
 	if rest_n > 0 {
-		fmt.printfln(
+		check_line(
 			"check %-8s %d more variants on the same splats  |  worst max %d/255, worst %.3f%% of channels over 2/255  |  %s%s",
 			name, rest_n, rest_worst, 100 * f64(rest_over) / f64(int(tl.w * tl.h) * 3),
 			"ok" if len(rest_bad) == 0 else "MISMATCH: ", strings.join(rest_bad[:], " ", context.temp_allocator),
 		)
 	}
 	if counts_n > 0 {
-		fmt.printfln(
+		check_line(
 			"check %-8s counts of %d more variants vs cpu.raster_counts  |  worst %.1e  |  %s%s",
 			name, counts_n, counts_worst, "ok" if len(counts_bad) == 0 else "MISMATCH: ", strings.join(counts_bad[:], " ", context.temp_allocator),
 		)

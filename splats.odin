@@ -84,7 +84,7 @@ splats_init :: proc(g: ^Gpu, data: []cpu.Packed_Splat, uniforms: wgpu.Buffer) ->
 	// Wait for the copies so the time printed is the upload, not the queueing.
 	wgpu.QueueSubmit(g.queue, {})
 	wgpu.DevicePoll(g.device, true)
-	fmt.printfln("upload: %v MiB in %.0f ms", s.bytes >> 20, time.duration_milliseconds(time.tick_since(t0)))
+	if print_setup do fmt.printfln("upload: %v MiB in %.0f ms", s.bytes >> 20, time.duration_milliseconds(time.tick_since(t0)))
 
 	s.module = wgpu.DeviceCreateShaderModule(g.device, &{
 		label = "points.wgsl",

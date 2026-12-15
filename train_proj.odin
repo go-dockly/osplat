@@ -559,11 +559,11 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 		fwd_ok := cull_differ * 1000 <= n && f64(fwd_over) <= TRAIN_PROJECT_BAD_SHARE * share
 		back_ok := f64(bad) <= TRAIN_PROJECT_BAD_SHARE * share && l2_worst <= 1e-3
 		all_ok &&= fwd_ok && back_ok
-		fmt.printfln(
+		check_line(
 			"check trainproj %-7s %d splats (every %d), %d visible, culls differ %d  |  worst centre %.1e px, covariance %.1e, radius %.1e, opacity %.1e; %d over %.0e  |  %s",
 			names[ci], n, step, visible, cull_differ, worst_centre, worst_cov, worst_radius, worst_opacity, fwd_over, TRAIN_PROJECT_TOLERANCE, "ok" if fwd_ok else "MISMATCH",
 		)
-		fmt.printfln(
+		check_line(
 			"check trainproj %-7s gradients vs cpu.project_train_backward: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
 			names[ci], bad, 100 * f64(bad) / share, TRAIN_PROJECT_GRAD_TOLERANCE,
 			JUDGED_NAMES[0], bad_by[0], JUDGED_NAMES[1], bad_by[1], JUDGED_NAMES[2], bad_by[2], JUDGED_NAMES[3], bad_by[3],
