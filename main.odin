@@ -521,6 +521,10 @@ main :: proc() {
 		if !project_check(&g, &project, cloud, {at}, {"game"}) {
 			fmt.eprintln("check: the project pass with the game camera's margin does not match the CPU reference")
 		}
+		// training's projection and its backward, splat by splat
+		if !train_project_check(&g, cloud, {cams[0], cams[1], cams[2], at}, {names[0], names[1], names[2], "game"}) {
+			fmt.eprintln("check: the training projection does not match the CPU reference")
+		}
 		// the cut, live in the project pass: an ellipse round the middle
 		cut_cam := at
 		cut_cam.cut = {

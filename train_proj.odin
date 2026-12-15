@@ -1,0 +1,524 @@
+package main
+
+// Training's projection on the GPU: next step 2, stage 3b. One thread per
+// splat, in f32, cpu/train_project.odin's maths:
+//   project   Train_Splat (position, log scale, quaternion of any length,
+//             opacity logit, colour) to the float splat the training blend
+//             draws (train.odin's Splat), and a cull code per splat
+//             (cpu.Cull); a culled splat gets radius and opacity 0
+//   back      the blend's nine gradients of each splat (centre, conic,
+//             colour, opacity: train.odin's grads) to its fourteen
+//             (Train_Grad), recomputing the forward's intermediates
+// Indexed by splat, not compacted as the viewer's project pass is: stage 3c
+// chains these with the depth sort, the binning and the blend.
+//
+// --check (train_project_check) runs both on the loaded cloud for the check
+// cameras, with fixed random blend gradients, against cpu.project_train and
+// cpu.project_train_backward in f64.
+
+import "core:fmt"
+import "core:math"
+import "core:math/rand"
+
+import "vendor:wgpu"
+
+import "cpu"
+
+TRAIN_PROJ_WGSL :: `
+// cpu.Train_Splat in f32, and Train_Grad in the same layout
+struct Train_Splat {
+	pos: vec3<f32>,
+	opacity_logit: f32,
+	log_scale: vec3<f32>,
+	_a: f32,
+	rot: vec4<f32>,       // x, y, z, w; any length but zero
+	colour: vec3<f32>,
+	_b: f32,
+}
+
+// train.odin's Splat
+struct Splat {
+	centre: vec2<f32>,
+	opacity: f32,
+	radius: f32,
+	conic: vec4<f32>,
+	colour: vec4<f32>,
+}
+
+struct Camera {
+	view: mat4x4<f32>,
+	proj: mat4x4<f32>,
+	screen: vec2<f32>,
+	ortho: u32,
+	margin: f32,
+	n: u32,
+	_a: u32,
+	_b: u32,
+	_c: u32,
+}
+
+@group(0) @binding(0) var<uniform> C: Camera;
+@group(0) @binding(1) var<storage, read> params: array<Train_Splat>;
+@group(0) @binding(2) var<storage, read_write> splats: array<Splat>;
+@group(0) @binding(3) var<storage, read_write> culls: array<u32>;
+@group(0) @binding(4) var<storage, read> blend_grads: array<f32>; // 9 per splat
+@group(0) @binding(5) var<storage, read_write> grads: array<Train_Splat>;
+
+// cpu.quat_mat, rows as there; WGSL builds by columns
+fn quat_mat(q: vec4<f32>) -> mat3x3<f32> {
+	let x = q.x; let y = q.y; let z = q.z; let w = q.w;
+	return transpose(mat3x3<f32>(
+		vec3<f32>(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)),
+		vec3<f32>(2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)),
+		vec3<f32>(2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)),
+	));
+}
+
+// project_train_full's intermediates
+struct Proj {
+	cull: u32,
+	q: vec4<f32>,
+	q_len: f32,
+	R: mat3x3<f32>,
+	M: mat3x3<f32>,
+	W: mat3x3<f32>,
+	Sv: mat3x3<f32>,
+	s: vec3<f32>,
+	t: vec4<f32>,
+	clip: vec4<f32>,
+	J: mat3x2<f32>, // 2 rows, 3 columns
+	fx: f32,
+	fy: f32,
+	c: vec3<f32>,   // c00, c01, c11
+	det: f32,
+	det_clamped: bool,
+	out: Splat,
+}
+
+// cpu.Cull
+const VISIBLE: u32 = 0u;
+const BEHIND: u32 = 1u;
+const NEAR_FAR: u32 = 2u;
+const OFF_SCREEN: u32 = 3u;
+
+fn project_full(sp: Train_Splat) -> Proj {
+	var k: Proj;
+	k.t = C.view * vec4<f32>(sp.pos, 1.0);
+	k.clip = C.proj * k.t;
+	if (k.t.z >= -1e-4 || k.clip.w <= 0.0) { k.cull = BEHIND; return k; }
+	let depth = k.clip.z / k.clip.w;
+	if (depth < 0.0 || depth > 1.0) { k.cull = NEAR_FAR; return k; }
+
+	k.q_len = length(sp.rot);
+	k.q = sp.rot / k.q_len;
+	k.R = quat_mat(k.q);
+	k.s = exp(sp.log_scale);
+	k.M = mat3x3<f32>(k.R[0] * k.s.x, k.R[1] * k.s.y, k.R[2] * k.s.z); // column j times s_j
+	let sigma = k.M * transpose(k.M);
+	k.W = mat3x3<f32>(C.view[0].xyz, C.view[1].xyz, C.view[2].xyz);
+	k.Sv = k.W * sigma * transpose(k.W);
+
+	k.fx = C.proj[0][0] * C.screen.x * 0.5;
+	k.fy = C.proj[1][1] * C.screen.y * 0.5;
+	if (C.ortho != 0u) {
+		k.J = mat3x2<f32>(vec2<f32>(k.fx, 0.0), vec2<f32>(0.0, k.fy), vec2<f32>(0.0, 0.0));
+	} else {
+		let tz = k.t.z;
+		k.J = mat3x2<f32>(vec2<f32>(k.fx / tz, 0.0), vec2<f32>(0.0, k.fy / tz), vec2<f32>(-k.fx * k.t.x / (tz * tz), -k.fy * k.t.y / (tz * tz)));
+	}
+	let cov = k.J * k.Sv * transpose(k.J);
+	k.c = vec3<f32>(cov[0][0] + 0.3, cov[1][0], cov[1][1] + 0.3);
+	k.det = k.c.x * k.c.z - k.c.y * k.c.y;
+	if (k.det < 1e-6) {
+		k.det = 1e-6;
+		k.det_clamped = true;
+	}
+	k.out.conic = vec4<f32>(k.c.z / k.det, -k.c.y / k.det, k.c.x / k.det, 0.0);
+	let mid = 0.5 * (k.c.x + k.c.z);
+	let disc = max(0.0, mid * mid - k.det);
+	k.out.radius = clamp(3.0 * sqrt(mid + sqrt(disc)), 0.5, 1024.0);
+
+	let ndc = k.clip.xy / k.clip.w;
+	let half = C.screen * 0.5;
+	let px = ndc * half;
+	let reach = half * (1.0 + C.margin);
+	if (abs(px.x) - k.out.radius > reach.x || abs(px.y) - k.out.radius > reach.y) { k.cull = OFF_SCREEN; return k; }
+
+	k.out.centre = vec2<f32>((ndc.x + 1.0) * half.x, (1.0 - ndc.y) * half.y);
+	k.out.opacity = 1.0 / (1.0 + exp(-sp.opacity_logit));
+	k.out.colour = vec4<f32>(sp.colour, 0.0);
+	k.cull = VISIBLE;
+	return k;
+}
+
+@compute @workgroup_size(256)
+fn project(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	let i = gid.x + gid.y * nwg.x * 256u;
+	if (i >= C.n) { return; }
+	let k = project_full(params[i]);
+	var out = k.out;
+	if (k.cull != VISIBLE) {
+		out = Splat();
+	}
+	splats[i] = out;
+	culls[i] = k.cull;
+}
+
+@compute @workgroup_size(256)
+fn back(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	let i = gid.x + gid.y * nwg.x * 256u;
+	if (i >= C.n) { return; }
+	let sp = params[i];
+	let k = project_full(sp);
+	var out: Train_Splat;
+	if (k.cull != VISIBLE) {
+		grads[i] = out;
+		return;
+	}
+	let b = i * 9u;
+	let g_centre = vec2<f32>(blend_grads[b], blend_grads[b + 1u]);
+	let ga = blend_grads[b + 2u];
+	let gb = blend_grads[b + 3u];
+	let gc = blend_grads[b + 4u];
+	out.colour = vec3<f32>(blend_grads[b + 5u], blend_grads[b + 6u], blend_grads[b + 7u]);
+	let o = k.out.opacity;
+	out.opacity_logit = blend_grads[b + 8u] * o * (1.0 - o);
+
+	// conic = (c11, -c01, c00) / det
+	let D = k.det;
+	var gc00 = gc / D;
+	var gc01 = -gb / D;
+	var gc11 = ga / D;
+	if (!k.det_clamped) {
+		let gdet = -(ga * k.c.z - gb * k.c.y + gc * k.c.x) / (D * D);
+		gc00 += gdet * k.c.z;
+		gc11 += gdet * k.c.x;
+		gc01 += gdet * -2.0 * k.c.y;
+	}
+	// cov = J Sv Jᵀ; c01 stands for both off-diagonal entries
+	let G2 = mat2x2<f32>(vec2<f32>(gc00, 0.5 * gc01), vec2<f32>(0.5 * gc01, gc11));
+	let gSv = transpose(k.J) * G2 * k.J;
+	let gJ = 2.0 * G2 * k.J * k.Sv; // gJ[column][row]
+
+	// centre = ((x/w + 1) w_px/2, (1 - y/w) h_px/2), clip = P t
+	let hw = 0.5 * C.screen.x;
+	let hh = 0.5 * C.screen.y;
+	let cw = k.clip.w;
+	let gclip = vec4<f32>(g_centre.x * hw / cw, -g_centre.y * hh / cw, 0.0, -(g_centre.x * hw * k.clip.x - g_centre.y * hh * k.clip.y) / (cw * cw));
+	var gt = transpose(C.proj) * gclip;
+	if (C.ortho == 0u) {
+		let tx = k.t.x; let ty = k.t.y; let tz = k.t.z;
+		gt.x += gJ[2][0] * -k.fx / (tz * tz);
+		gt.y += gJ[2][1] * -k.fy / (tz * tz);
+		gt.z += gJ[0][0] * -k.fx / (tz * tz) + gJ[2][0] * 2.0 * k.fx * tx / (tz * tz * tz);
+		gt.z += gJ[1][1] * -k.fy / (tz * tz) + gJ[2][1] * 2.0 * k.fy * ty / (tz * tz * tz);
+	}
+	out.pos = (transpose(C.view) * gt).xyz;
+
+	// Σv = W Σ Wᵀ, Σ = M Mᵀ, M = R S
+	let gSigma = transpose(k.W) * gSv * k.W;
+	let gM = 2.0 * gSigma * k.M;
+	let gR = mat3x3<f32>(gM[0] * k.s.x, gM[1] * k.s.y, gM[2] * k.s.z);
+	out.log_scale = vec3<f32>(dot(gM[0], k.R[0]) * k.s.x, dot(gM[1], k.R[1]) * k.s.y, dot(gM[2], k.R[2]) * k.s.z);
+
+	// R = quat_mat(q̂); r(i, j) is row i, column j: gR[j][i]
+	let x = k.q.x; let y = k.q.y; let z = k.q.z; let w = k.q.w;
+	var gq: vec4<f32>;
+	gq.x = 2.0 * (y * gR[1][0] + z * gR[2][0] + y * gR[0][1] - 2.0 * x * gR[1][1] - w * gR[2][1] + z * gR[0][2] + w * gR[1][2] - 2.0 * x * gR[2][2]);
+	gq.y = 2.0 * (-2.0 * y * gR[0][0] + x * gR[1][0] + w * gR[2][0] + x * gR[0][1] + z * gR[2][1] - w * gR[0][2] + z * gR[1][2] - 2.0 * y * gR[2][2]);
+	gq.z = 2.0 * (-2.0 * z * gR[0][0] - w * gR[1][0] + x * gR[2][0] + w * gR[0][1] - 2.0 * z * gR[1][1] + y * gR[2][1] + x * gR[0][2] + y * gR[1][2]);
+	gq.w = 2.0 * (-z * gR[1][0] + y * gR[2][0] + z * gR[0][1] - x * gR[2][1] - y * gR[0][2] + x * gR[1][2]);
+	// q̂ = q / |q|
+	out.rot = (gq - dot(gq, k.q) * k.q) / k.q_len;
+	grads[i] = out;
+}
+`
+
+// cpu.Train_Splat in f32: position and opacity logit, log scale, rotation,
+// colour (64 bytes); Train_Grad the same.
+Train_Splat_32 :: struct {
+	pos:           [3]f32,
+	opacity_logit: f32,
+	log_scale:     [3]f32,
+	_a:            f32,
+	rot:           [4]f32,
+	colour:        [3]f32,
+	_b:            f32,
+}
+#assert(size_of(Train_Splat_32) == 64)
+
+train_splat_32 :: proc(s: cpu.Train_Splat) -> Train_Splat_32 {
+	return {
+		pos           = {f32(s.pos.x), f32(s.pos.y), f32(s.pos.z)},
+		opacity_logit = f32(s.opacity_logit),
+		log_scale     = {f32(s.log_scale.x), f32(s.log_scale.y), f32(s.log_scale.z)},
+		rot           = {f32(s.rot[0]), f32(s.rot[1]), f32(s.rot[2]), f32(s.rot[3])},
+		colour        = {f32(s.colour.x), f32(s.colour.y), f32(s.colour.z)},
+	}
+}
+
+train_splat_64 :: proc(s: Train_Splat_32) -> cpu.Train_Splat {
+	return {
+		pos           = {f64(s.pos.x), f64(s.pos.y), f64(s.pos.z)},
+		opacity_logit = f64(s.opacity_logit),
+		log_scale     = {f64(s.log_scale.x), f64(s.log_scale.y), f64(s.log_scale.z)},
+		rot           = {f64(s.rot[0]), f64(s.rot[1]), f64(s.rot[2]), f64(s.rot[3])},
+		colour        = {f64(s.colour.x), f64(s.colour.y), f64(s.colour.z)},
+	}
+}
+
+Train_Camera :: struct {
+	view, proj: cpu.Mat4,
+	screen:     [2]f32,
+	ortho:      u32,
+	margin:     f32,
+	n:          u32,
+	_pad:       [3]u32,
+}
+#assert(size_of(Train_Camera) == 160)
+
+Train_Project :: struct {
+	n:           u32,
+	camera:      wgpu.Buffer,
+	params:      wgpu.Buffer, // Train_Splat_32 per splat
+	splats:      wgpu.Buffer, // train.odin's Splat per splat
+	culls:       wgpu.Buffer,
+	blend_grads: wgpu.Buffer, // 9 per splat
+	grads:       wgpu.Buffer, // Train_Splat_32 per splat
+	module:      wgpu.ShaderModule,
+	bgl:         wgpu.BindGroupLayout,
+	pl:          wgpu.PipelineLayout,
+	project, back: wgpu.ComputePipeline,
+	group:       wgpu.BindGroup,
+}
+
+train_project_init :: proc(g: ^Gpu, n: u32) -> (tp: Train_Project, ok: bool) {
+	tp.n = n
+	nn := u64(n)
+	tp.camera = wgpu.DeviceCreateBuffer(g.device, &{label = "train camera", usage = {.Uniform, .CopyDst}, size = size_of(Train_Camera)})
+	tp.params = wgpu.DeviceCreateBuffer(g.device, &{label = "train parameters", usage = {.Storage, .CopyDst, .CopySrc}, size = nn * 64})
+	tp.splats = wgpu.DeviceCreateBuffer(g.device, &{label = "train projected", usage = {.Storage, .CopySrc}, size = nn * TRAIN_SPLAT_BYTES})
+	tp.culls = wgpu.DeviceCreateBuffer(g.device, &{label = "train culls", usage = {.Storage, .CopySrc}, size = nn * 4})
+	tp.blend_grads = wgpu.DeviceCreateBuffer(g.device, &{label = "train blend gradients", usage = {.Storage, .CopyDst, .CopySrc}, size = nn * GRAD_FLOATS * 4})
+	tp.grads = wgpu.DeviceCreateBuffer(g.device, &{label = "train parameter gradients", usage = {.Storage, .CopySrc}, size = nn * 64})
+	tp.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_proj.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_PROJ_WGSL}})
+	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
+		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
+	}
+	entries := [6]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .Storage), buf(3, .Storage), buf(4, .ReadOnlyStorage), buf(5, .Storage)}
+	tp.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "train project", entryCount = len(entries), entries = &entries[0]})
+	tp.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "train project", bindGroupLayoutCount = 1, bindGroupLayouts = &tp.bgl})
+	tp.project = wgpu.DeviceCreateComputePipeline(g.device, &{label = "train project", layout = tp.pl, compute = {module = tp.module, entryPoint = "project"}})
+	tp.back = wgpu.DeviceCreateComputePipeline(g.device, &{label = "train project back", layout = tp.pl, compute = {module = tp.module, entryPoint = "back"}})
+	if tp.project == nil || tp.back == nil {
+		fmt.eprintln("train project: no pipeline (the error is printed above)")
+		return tp, false
+	}
+	e := [6]wgpu.BindGroupEntry{
+		{binding = 0, buffer = tp.camera, size = size_of(Train_Camera)},
+		{binding = 1, buffer = tp.params, size = nn * 64},
+		{binding = 2, buffer = tp.splats, size = nn * TRAIN_SPLAT_BYTES},
+		{binding = 3, buffer = tp.culls, size = nn * 4},
+		{binding = 4, buffer = tp.blend_grads, size = nn * GRAD_FLOATS * 4},
+		{binding = 5, buffer = tp.grads, size = nn * 64},
+	}
+	tp.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "train project", layout = tp.bgl, entryCount = len(e), entries = &e[0]})
+	return tp, true
+}
+
+train_project_set_camera :: proc(g: ^Gpu, tp: ^Train_Project, cam: cpu.Project_Camera) {
+	c := Train_Camera{view = cam.view, proj = cam.proj, screen = cam.screen, ortho = u32(cam.ortho), margin = cam.margin, n = tp.n}
+	wgpu.QueueWriteBuffer(g.queue, tp.camera, 0, &c, size_of(c))
+}
+
+// back: also the gradients, from what tp.blend_grads holds.
+train_project_encode :: proc(tp: ^Train_Project, enc: wgpu.CommandEncoder, back: bool) {
+	pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "train project"})
+	wgpu.ComputePassEncoderSetBindGroup(pass, 0, tp.group)
+	x, y := dispatch_2d(tp.n, 256)
+	wgpu.ComputePassEncoderSetPipeline(pass, tp.project)
+	wgpu.ComputePassEncoderDispatchWorkgroups(pass, x, y, 1)
+	if back {
+		wgpu.ComputePassEncoderSetPipeline(pass, tp.back)
+		wgpu.ComputePassEncoderDispatchWorkgroups(pass, x, y, 1)
+	}
+	wgpu.ComputePassEncoderEnd(pass)
+	wgpu.ComputePassEncoderRelease(pass)
+}
+
+train_project_destroy :: proc(tp: ^Train_Project) {
+	if tp.group != nil do wgpu.BindGroupRelease(tp.group)
+	for pp in ([]wgpu.ComputePipeline{tp.project, tp.back}) do if pp != nil do wgpu.ComputePipelineRelease(pp)
+	if tp.pl != nil do wgpu.PipelineLayoutRelease(tp.pl)
+	if tp.bgl != nil do wgpu.BindGroupLayoutRelease(tp.bgl)
+	if tp.module != nil do wgpu.ShaderModuleRelease(tp.module)
+	for b in ([]wgpu.Buffer{tp.camera, tp.params, tp.splats, tp.culls, tp.blend_grads, tp.grads}) do release_buffer(b)
+	tp^ = {}
+}
+
+// Splats the check takes from the cloud, every k-th: enough to cover every
+// kind of splat, few enough for the CPU's f64.
+TRAIN_PROJECT_CHECK_MAX :: 500_000
+
+// Tolerances: f32 on the GPU, f64 on the CPU. A conic is compared through
+// the covariance it inverts (a thin splat's conic is ill-conditioned), the
+// gradients per splat and group as in train_check.
+TRAIN_PROJECT_TOLERANCE :: 1e-3  // centre in px, covariance and radius relative
+TRAIN_PROJECT_GRAD_TOLERANCE :: 1e-2
+TRAIN_PROJECT_BAD_SHARE :: 2e-3
+
+// --check: the training projection and its backward on the cloud's splats
+// (as cpu.train_splat_from_packed makes them, with quaternions of length
+// 0.5 to 1.5) for each camera, the blend's gradients random but fixed,
+// against the CPU.
+train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string) -> (all_ok: bool) {
+	if len(cloud) == 0 do return true
+	step := max(1, (len(cloud) + TRAIN_PROJECT_CHECK_MAX - 1) / TRAIN_PROJECT_CHECK_MAX)
+	n := (len(cloud) + step - 1) / step
+	params := make([]Train_Splat_32, n)
+	defer delete(params)
+	for i in 0 ..< n {
+		s := cpu.train_splat_from_packed(cloud[i * step])
+		s.rot *= 0.5 + 0.5 * f64(i % 3) // the normalisation's gradient
+		params[i] = train_splat_32(s)
+	}
+	rng := rand.create(41)
+	context.random_generator = rand.default_random_generator(&rng)
+	blend := make([]f32, n * GRAD_FLOATS)
+	defer delete(blend)
+	for &v in blend do v = rand.float32_range(-1, 1)
+
+	tp, ok := train_project_init(g, u32(n))
+	defer train_project_destroy(&tp)
+	if !ok do return false
+	wgpu.QueueWriteBuffer(g.queue, tp.params, 0, raw_data(params), uint(n * 64))
+	wgpu.QueueWriteBuffer(g.queue, tp.blend_grads, 0, raw_data(blend), uint(n * GRAD_FLOATS * 4))
+
+	nn := u64(n)
+	off_splats := u64(0)
+	off_culls := off_splats + nn * TRAIN_SPLAT_BYTES
+	off_grads := off_culls + nn * 4
+	size := off_grads + nn * 64
+	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "train project readback", usage = {.MapRead, .CopyDst}, size = size})
+	defer release_buffer(rb)
+
+	all_ok = true
+	for cam, ci in cams {
+		train_project_set_camera(g, &tp, cam)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_project_encode(&tp, enc, back = true)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.splats, 0, rb, off_splats, nn * TRAIN_SPLAT_BYTES)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.culls, 0, rb, off_culls, nn * 4)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.grads, 0, rb, off_grads, nn * 64)
+		cmd := wgpu.CommandEncoderFinish(enc, nil)
+		wgpu.QueueSubmit(g.queue, {cmd})
+		wgpu.CommandBufferRelease(cmd)
+		wgpu.CommandEncoderRelease(enc)
+		mapped := false
+		wgpu.BufferMapAsync(rb, {.Read}, 0, uint(size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
+			(^bool)(ud1)^ = status == .Success
+		}, userdata1 = &mapped})
+		wgpu.DevicePoll(g.device, true)
+		wgpu.InstanceProcessEvents(g.instance)
+		if !mapped {
+			fmt.eprintln("train project check: readback failed")
+			return false
+		}
+		bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
+		Gpu_Splat :: struct {
+			centre:  [2]f32,
+			opacity: f32,
+			radius:  f32,
+			conic:   [4]f32,
+			colour:  [4]f32,
+		}
+		#assert(size_of(Gpu_Splat) == TRAIN_SPLAT_BYTES)
+		gs := ([^]Gpu_Splat)(&bytes[off_splats])[:n]
+		gcull := ([^]u32)(&bytes[off_culls])[:n]
+		ggrad := ([^]Train_Splat_32)(&bytes[off_grads])[:n]
+
+		// forward
+		visible, cull_differ := 0, 0
+		worst_centre, worst_cov, worst_radius, worst_opacity: f64
+		fwd_over := 0
+		// gradients: position, log scale, rotation, opacity logit, colour
+		GROUPS :: [5][2]int{{0, 3}, {3, 6}, {6, 10}, {10, 11}, {11, 14}}
+		GROUP_NAMES :: [5]string{"position", "log scale", "rotation", "opacity", "colour"}
+		cpu_grads := make([]cpu.Train_Grad, n, context.temp_allocator)
+		big: [5]f64
+		for i in 0 ..< n {
+			s := train_splat_64(params[i])
+			b, c := cpu.project_train(s, cam)
+			if u32(c) != gcull[i] {
+				cull_differ += 1
+				continue
+			}
+			if c != .Visible do continue
+			visible += 1
+			gb := gs[i]
+			dc := max(abs(f64(gb.centre.x) - b.centre.x), abs(f64(gb.centre.y) - b.centre.y))
+			cov :: proc(c: [3]f64) -> [3]f64 {
+				det := c[0] * c[2] - c[1] * c[1]
+				return {c[2] / det, -c[1] / det, c[0] / det}
+			}
+			cg := cov({f64(gb.conic[0]), f64(gb.conic[1]), f64(gb.conic[2])})
+			cc := cov(b.conic)
+			scale := max(cc[0], cc[2])
+			dv: f64
+			for k in 0 ..< 3 do dv = max(dv, abs(cg[k] - cc[k]) / scale)
+			dr := abs(f64(gb.radius) - b.radius) / b.radius
+			do_ := abs(f64(gb.opacity) - b.opacity)
+			worst_centre = max(worst_centre, dc)
+			worst_cov = max(worst_cov, dv)
+			worst_radius = max(worst_radius, dr)
+			worst_opacity = max(worst_opacity, do_)
+			if dc > TRAIN_PROJECT_TOLERANCE || dv > TRAIN_PROJECT_TOLERANCE || dr > TRAIN_PROJECT_TOLERANCE || do_ > 1e-6 do fwd_over += 1
+
+			bg: cpu.Blend_Grad
+			bv := ([^]f64)(&bg)
+			for j in 0 ..< GRAD_FLOATS do bv[j] = f64(blend[i * GRAD_FLOATS + j])
+			cpu_grads[i] = cpu.project_train_backward(s, cam, bg)
+			v := ([^]f64)(&cpu_grads[i])
+			for gr, gi in GROUPS do for j in gr[0] ..< gr[1] do big[gi] = max(big[gi], abs(v[j]))
+		}
+		// backward, over the splats both call visible
+		diff2, ref2: [5]f64
+		bad := 0
+		for i in 0 ..< n {
+			if gcull[i] != 0 do continue
+			if _, c := cpu.project_train(train_splat_64(params[i]), cam); c != .Visible do continue
+			gg := train_splat_64(ggrad[i])
+			got := ([^]f64)(&gg)
+			want := ([^]f64)(&cpu_grads[i])
+			splat_bad := false
+			for gr, gi in GROUPS do for j in gr[0] ..< gr[1] {
+				d := abs(got[j] - want[j])
+				diff2[gi] += d * d
+				ref2[gi] += want[j] * want[j]
+				if d / max(abs(want[j]), 1e-3 * big[gi], 1e-30) > TRAIN_PROJECT_GRAD_TOLERANCE do splat_bad = true
+			}
+			if splat_bad do bad += 1
+		}
+		wgpu.BufferUnmap(rb)
+		l2: [5]f64
+		l2_worst: f64
+		for gi in 0 ..< 5 {
+			l2[gi] = math.sqrt(diff2[gi] / max(ref2[gi], 1e-300))
+			l2_worst = max(l2_worst, l2[gi])
+		}
+		share := f64(max(visible, 1))
+		fwd_ok := cull_differ * 1000 <= n && f64(fwd_over) <= TRAIN_PROJECT_BAD_SHARE * share
+		back_ok := f64(bad) <= TRAIN_PROJECT_BAD_SHARE * share && l2_worst <= 1e-3
+		all_ok &&= fwd_ok && back_ok
+		fmt.printfln(
+			"check trainproj %-7s %d splats (every %d), %d visible, culls differ %d  |  worst centre %.1e px, covariance %.1e, radius %.1e, opacity %.1e; %d over %.0e  |  %s",
+			names[ci], n, step, visible, cull_differ, worst_centre, worst_cov, worst_radius, worst_opacity, fwd_over, TRAIN_PROJECT_TOLERANCE, "ok" if fwd_ok else "MISMATCH",
+		)
+		fmt.printfln(
+			"check trainproj %-7s gradients vs cpu.project_train_backward: %d splats (%.3f%%) over %.0e relative; L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
+			names[ci], bad, 100 * f64(bad) / share, TRAIN_PROJECT_GRAD_TOLERANCE,
+			GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], GROUP_NAMES[4], l2[4], "ok" if back_ok else "MISMATCH",
+		)
+	}
+	return
+}

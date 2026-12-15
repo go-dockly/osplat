@@ -85,11 +85,11 @@ train_sigmoid :: proc(x: f64) -> f64 {
 	return 1 / (1 + math.exp(-x))
 }
 
-// The training parameters of a packed splat, for checking against
-// project_splat: opacity 0 and 255 have no finite logit.
+// The training parameters of a packed splat. Opacity 0 and 255 have no
+// finite logit: they are taken half a step inside, 0.5/255 and 254.5/255.
 train_splat_from_packed :: proc(p: Packed_Splat) -> Train_Splat {
 	c := unpack_color(p)
-	a := f64(c[3])
+	a := clamp(f64(c[3]), 0.5 / 255, 254.5 / 255)
 	return {
 		pos           = {f64(p.pos.x), f64(p.pos.y), f64(p.pos.z)},
 		log_scale     = {math.ln(f64(p.scale[0])), math.ln(f64(p.scale[1])), math.ln(f64(p.scale[2]))},

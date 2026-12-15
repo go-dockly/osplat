@@ -499,7 +499,22 @@ check train    inside   forward and backward: 3004.60 ms (wall, best of 5)
 
 A splat counts as over when one of its gradients differs by more than 1% of the larger of the CPU's value and a thousandth of that group's largest; the check fails if more than 0.2% of the splats are over or a group's L2 error exceeds 1e-3. Each of these breaks fails it on every view it can reach: the colour behind without (1 − α), the sign of the centre's y, the backward ignoring a pixel's last fragment, gradient through the clamp, T not recovered, no clamp in the forward (only the inside view clamps), the last fragment one entry off, a colour gradient added into the opacity's slot. The time is wall time from submit to done; lavapipe's is meaningless.
 
-Next (stage 3b): the projection's training forward and backward on the GPU, from `cpu.Train_Splat`.
+## Training projection (GPU)
+
+Stage 3b: `cpu/train_project.odin` on the GPU, in `train_proj.odin`, one thread per splat in f32. `project` takes each splat's training parameters (`Train_Splat_32`: position and opacity logit, log scale, quaternion of any length, colour; 64 bytes) to the float splat the training blend draws, and a cull code (`cpu.Cull`); a culled splat gets radius and opacity 0. `back` takes the blend's nine gradients of each splat to its fourteen, recomputing the forward's intermediates. Both are indexed by splat, not compacted as the viewer's project pass is.
+
+WGSL builds matrices by columns: `quat_mat` is written in rows as on the CPU and transposed, W is the view's first three columns as they are, J is a `mat3x2` (three columns of two), and a gradient written as gR(i, j) on the CPU is `gR[j][i]` here.
+
+`--check` runs both on the loaded cloud (every k-th splat, at most 500 k, as `cpu.train_splat_from_packed` makes them, with quaternions of length 0.5 to 1.5 and opacity 0 and 255 taken half a step inside) for the orbit, inside, orthographic and game cameras, with fixed random blend gradients, against `cpu.project_train` and `cpu.project_train_backward` in f64:
+
+```
+check trainproj inside  300000 splats (every 1), 62628 visible, culls differ 0  |  worst centre 1.5e-03 px, covariance 2.7e-06, radius 2.5e-05, opacity 6.5e-08; 5 over 1e-03  |  ok
+check trainproj inside  gradients vs cpu.project_train_backward: 0 splats (0.000%) over 1e-02 relative; L2 error position 2.9e-07, log scale 5.0e-07, rotation 6.9e-07, opacity 2.3e-07, colour 0.0e+00  |  ok
+```
+
+The forward fails if more than 1 in 1,000 culls differ or more than 0.2% of the visible splats are over 1e-3 (centre in pixels; covariance, the conic's inverse, and radius relative; opacity over 1e-6); the gradients as the blend's are judged, per group: position, log scale, rotation, opacity, colour. Each of these breaks fails it: the normalisation's gradient left out, a sign in the quaternion's w, the det's c01 factor, the off-diagonal counted twice, the log scale without its s, the sigmoid's derivative (all four views); the perspective divide's w term (the two perspective views), the 2 of the Jacobian's 1/tz³ term (the close inside view only: from afar the term is small); W taken from the view's rows instead of its columns (every line, forward too); the sign of the conic's b in the forward (the forward lines).
+
+Next (stage 3c): a training frame on the GPU: project, depth sort and binning from the float splats, the blend forward and backward, back through the projection; checked end to end against the CPU.
 
 ## Code
 
@@ -515,6 +530,7 @@ Next (stage 3b): the projection's training forward and backward on the GPU, from
 | `scan.odin` | GPU exclusive prefix sum in levels | via the sort and tile checks |
 | `tiles.odin` | the tile rasteriser, its counting build and tile lengths (`--stats`) and their checks | `--check` |
 | `train.odin` | training's blend on the GPU: forward and backward on the tile lists, f32 atomics, and its check | `--check` |
+| `train_proj.odin` | training's projection on the GPU: forward and backward per splat, and its check | `--check` |
 | `draw.odin` | the hardware Gaussian draw, soft and crisp, and the depth target | on the Mac |
 | `spz/` | `.spz` loading and export through ospz (the one package with a dependency) | `odin test spz` |
 | `tools/synth/` | the synthetic scene generator | |
