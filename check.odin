@@ -18,6 +18,7 @@ Check_Group :: enum {
 	Train,     // training's blend on the tiles' frames (runs the tiles too)
 	Trainproj, // training's projection and its backward
 	Step,      // a whole training step against cpu.train_step, timed per pass
+	Fit,       // the loss and Adam against the CPU's, and a short fit whose loss must fall
 }
 Check_Groups :: bit_set[Check_Group]
 
@@ -27,12 +28,14 @@ CHECK_GROUP_NAMES := [Check_Group]string {
 	.Train     = "train",
 	.Trainproj = "trainproj",
 	.Step      = "step",
+	.Fit       = "fit",
 }
 
-// What a bare --check runs: the training step end to end, the stage the work
-// is on. The others are named to find which stage a failing step breaks, or
-// after a change to the viewer's shaders.
-CHECK_DEFAULT :: Check_Groups{.Step}
+// What a bare --check runs: the training step end to end and the fit (loss,
+// Adam, the loss falling), the stages the work is on. The others are named to
+// find which stage a failing step breaks, or after a change to the viewer's
+// shaders.
+CHECK_DEFAULT :: Check_Groups{.Step, .Fit}
 
 // "step,train", or "all"; false if any name is not a group
 parse_check_groups :: proc(s: string) -> (groups: Check_Groups, ok: bool) {

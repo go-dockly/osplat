@@ -93,8 +93,8 @@ usage :: proc() {
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
   --seconds S    quit after S seconds and print the frame-time summary
   --check [G,..] compare GPU stages with their CPU references, print one line each, then quit (keep
-                 running with --seconds); groups: step (the default), trainproj, train, tiles, view,
-                 all; a failing check prints its details and the exit code is 1
+                 running with --seconds); groups: step and fit (the default), trainproj, train, tiles,
+                 view, all; a failing check prints its details and the exit code is 1
   --verbose      every check's detail lines, and the set-up lines --check leaves out
   --draw MODE    tiles (default), gaussians, points or none: what is drawn of the splats
   --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)
@@ -150,7 +150,7 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 					o.check = gs
 					i += 1
 				} else if !strings.has_prefix(v, "-") && !strings.contains_any(v, "/.") {
-					fmt.eprintfln("splatview: --check: %q is not a group (view, tiles, train, trainproj, step, all; comma-separated)", v)
+					fmt.eprintfln("splatview: --check: %q is not a group (view, tiles, train, trainproj, step, fit, all; comma-separated)", v)
 					flag = -1
 					return o, false
 				}
@@ -562,6 +562,11 @@ main :: proc() {
 			for c, ci in step_cams {
 				check_done(fmt.tprintf("step %s", step_names[ci]), train_step_check(&g, cloud, c, step_names[ci], 0.9 if ci == 1 else 0.99))
 			}
+		}
+		// the loss, Adam and a short fit, at half the window's size
+		if .Fit in C {
+			fit_cams, fit_names := check_cameras(info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})
+			check_done("fit", train_fit_check(&g, cloud, fit_cams[:], fit_names[:], info.extent))
 		}
 		if .View in C {
 			// the cut, live in the project pass: an ellipse round the middle

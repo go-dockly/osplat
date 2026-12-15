@@ -327,7 +327,7 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 	tb.params = wgpu.DeviceCreateBuffer(g.device, &{label = "train params", usage = {.Uniform, .CopyDst}, size = size_of(Train_Params)})
 	tb.pixels = wgpu.DeviceCreateBuffer(g.device, &{label = "train pixels", usage = {.Storage, .CopySrc}, size = px * 8})
 	tb.image = wgpu.DeviceCreateBuffer(g.device, &{label = "train image", usage = {.Storage, .CopySrc}, size = px * 16})
-	tb.dl_dc = wgpu.DeviceCreateBuffer(g.device, &{label = "train dL/dC", usage = {.Storage, .CopyDst}, size = px * 16})
+	tb.dl_dc = wgpu.DeviceCreateBuffer(g.device, &{label = "train dL/dC", usage = {.Storage, .CopyDst, .CopySrc}, size = px * 16})
 
 	tb.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_WGSL}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {

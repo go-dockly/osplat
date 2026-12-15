@@ -1,0 +1,731 @@
+package main
+
+// Next step 2, stage 4: the loss and the optimizer on the GPU, and a fit.
+//
+// Train_Loss: L = (1 − λ) · L1 + λ · (1 − SSIM) of the step's image against
+// a target (cpu.loss_l1_ssim, which has the maths), and its gradient into the
+// blend's dL/dC, in four passes over the pixels:
+//   blur_h   per pixel and channel the window's horizontal sums of x, y, x²,
+//            y², x·y (15 numbers)
+//   ssim     the vertical sums: the means and moments; SSIM; per pixel the
+//            loss's share ((1 − λ)|x − y| + λ (1 − S), over N), summed per
+//            workgroup and added to one f32 with atomicAdd; dL/dS times
+//            SSIM's partials (9 numbers)
+//   dblur_h  the partials' horizontal sums
+//   grad     their vertical sums, then dL/dC with L1's sign term
+// The window is symmetric with zero padding, so taking the partials back
+// through it is the same blur.
+//
+// Train_Adam: Adam per parameter (cpu.adam_step), one thread per splat over
+// its 16 floats (the pads have rate 0), the bias corrections from the CPU.
+//
+// train_step_encode runs the loss after the forward pass and Adam after the
+// projection's backward when given a Train_Fit; each has a timestamp pair.
+//
+// --check fit (train_fit_check): targets rendered from the cloud's splats
+// for three views, the splats perturbed, then FIT_STEPS steps cycling over
+// the views. The first step's loss and dL/dC against cpu.loss_l1_ssim, the
+// first two Adam steps against cpu.adam_step, and the loss of each view
+// must fall.
+
+import "core:fmt"
+import "core:math"
+import "core:math/rand"
+import "core:strings"
+import "core:time"
+
+import "vendor:wgpu"
+
+import "cpu"
+
+TRAIN_LOSS_WGSL :: `
+struct Loss_Params {
+	w: u32,
+	h: u32,
+	inv_n: f32,  // 1 / (3 w h)
+	lambda: f32,
+	c1: f32,
+	c2: f32,
+	_a: u32,
+	_b: u32,
+}
+
+@group(0) @binding(0) var<uniform> P: Loss_Params;
+@group(0) @binding(1) var<storage, read> image: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> tgt: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> dl_dc: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> sums: array<f32>;   // 15 per pixel, then 9
+@group(0) @binding(5) var<storage, read_write> ds: array<f32>;     // 9 per pixel
+@group(0) @binding(6) var<storage, read_write> loss_out: array<atomic<f32>>;
+
+var<private> G: array<f32, 11> = array<f32, 11>(WINDOW);
+
+fn rd3(at: u32) -> vec3<f32> {
+	return vec3<f32>(sums[at], sums[at + 1u], sums[at + 2u]);
+}
+
+fn wr3(at: u32, v: vec3<f32>) {
+	sums[at] = v.x;
+	sums[at + 1u] = v.y;
+	sums[at + 2u] = v.z;
+}
+
+@compute @workgroup_size(16, 16)
+fn blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+	if (gid.x >= P.w || gid.y >= P.h) { return; }
+	let row = gid.y * P.w;
+	var sx = vec3<f32>(0.0);
+	var sy = vec3<f32>(0.0);
+	var sxx = vec3<f32>(0.0);
+	var syy = vec3<f32>(0.0);
+	var sxy = vec3<f32>(0.0);
+	for (var k = -5; k <= 5; k++) {
+		let xx = i32(gid.x) + k;
+		if (xx < 0 || xx >= i32(P.w)) { continue; }
+		let g = G[k + 5];
+		let x = image[row + u32(xx)].rgb;
+		let y = tgt[row + u32(xx)].rgb;
+		sx += g * x;
+		sy += g * y;
+		sxx += g * x * x;
+		syy += g * y * y;
+		sxy += g * x * y;
+	}
+	let at = (row + gid.x) * 15u;
+	wr3(at, sx);
+	wr3(at + 3u, sy);
+	wr3(at + 6u, sxx);
+	wr3(at + 9u, syy);
+	wr3(at + 12u, sxy);
+}
+
+var<workgroup> part: array<f32, 256>;
+
+@compute @workgroup_size(16, 16)
+fn ssim(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+	var contrib = 0.0;
+	if (gid.x < P.w && gid.y < P.h) {
+		var mx = vec3<f32>(0.0);
+		var my = vec3<f32>(0.0);
+		var exx = vec3<f32>(0.0);
+		var eyy = vec3<f32>(0.0);
+		var exy = vec3<f32>(0.0);
+		for (var k = -5; k <= 5; k++) {
+			let yy = i32(gid.y) + k;
+			if (yy < 0 || yy >= i32(P.h)) { continue; }
+			let g = G[k + 5];
+			let at = (u32(yy) * P.w + gid.x) * 15u;
+			mx += g * rd3(at);
+			my += g * rd3(at + 3u);
+			exx += g * rd3(at + 6u);
+			eyy += g * rd3(at + 9u);
+			exy += g * rd3(at + 12u);
+		}
+		let a1 = 2.0 * mx * my + P.c1;
+		let a2 = 2.0 * (exy - mx * my) + P.c2;
+		let b1 = mx * mx + my * my + P.c1;
+		let b2 = exx - mx * mx + eyy - my * my + P.c2;
+		let s = a1 * a2 / (b1 * b2);
+		let dS = -P.lambda * P.inv_n;
+		let p = gid.y * P.w + gid.x;
+		let dm = dS * s * (2.0 * my / a1 - 2.0 * my / a2 - 2.0 * mx / b1 + 2.0 * mx / b2);
+		let dxx = dS * (-s / b2);
+		let dxy = dS * 2.0 * s / a2;
+		let at = p * 9u;
+		ds[at] = dm.x; ds[at + 1u] = dm.y; ds[at + 2u] = dm.z;
+		ds[at + 3u] = dxx.x; ds[at + 4u] = dxx.y; ds[at + 5u] = dxx.z;
+		ds[at + 6u] = dxy.x; ds[at + 7u] = dxy.y; ds[at + 8u] = dxy.z;
+		let d = abs(image[p].rgb - tgt[p].rgb);
+		// λ (1 − S), not λ + Σ −λ S: a sum of small positive terms, whose f32
+		// error follows the loss, not λ (a loss of 0.003 was 5.5e-7 off that way)
+		let one_minus = vec3<f32>(1.0) - s;
+		contrib = P.inv_n * ((1.0 - P.lambda) * (d.x + d.y + d.z) + P.lambda * (one_minus.x + one_minus.y + one_minus.z));
+	}
+	part[li] = contrib;
+	workgroupBarrier();
+	for (var stride = 128u; stride > 0u; stride = stride / 2u) {
+		if (li < stride) { part[li] += part[li + stride]; }
+		workgroupBarrier();
+	}
+	if (li == 0u) { atomicAdd(&loss_out[0], part[0]); }
+}
+
+@compute @workgroup_size(16, 16)
+fn dblur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+	if (gid.x >= P.w || gid.y >= P.h) { return; }
+	let row = gid.y * P.w;
+	var bm = vec3<f32>(0.0);
+	var bxx = vec3<f32>(0.0);
+	var bxy = vec3<f32>(0.0);
+	for (var k = -5; k <= 5; k++) {
+		let xx = i32(gid.x) + k;
+		if (xx < 0 || xx >= i32(P.w)) { continue; }
+		let g = G[k + 5];
+		let at = (row + u32(xx)) * 9u;
+		bm += g * vec3<f32>(ds[at], ds[at + 1u], ds[at + 2u]);
+		bxx += g * vec3<f32>(ds[at + 3u], ds[at + 4u], ds[at + 5u]);
+		bxy += g * vec3<f32>(ds[at + 6u], ds[at + 7u], ds[at + 8u]);
+	}
+	let at = (row + gid.x) * 9u;
+	wr3(at, bm);
+	wr3(at + 3u, bxx);
+	wr3(at + 6u, bxy);
+}
+
+@compute @workgroup_size(16, 16)
+fn grad(@builtin(global_invocation_id) gid: vec3<u32>) {
+	if (gid.x >= P.w || gid.y >= P.h) { return; }
+	var bm = vec3<f32>(0.0);
+	var bxx = vec3<f32>(0.0);
+	var bxy = vec3<f32>(0.0);
+	for (var k = -5; k <= 5; k++) {
+		let yy = i32(gid.y) + k;
+		if (yy < 0 || yy >= i32(P.h)) { continue; }
+		let g = G[k + 5];
+		let at = (u32(yy) * P.w + gid.x) * 9u;
+		bm += g * rd3(at);
+		bxx += g * rd3(at + 3u);
+		bxy += g * rd3(at + 6u);
+	}
+	let p = gid.y * P.w + gid.x;
+	let x = image[p].rgb;
+	let y = tgt[p].rgb;
+	let dl = bm + 2.0 * x * bxx + y * bxy + (1.0 - P.lambda) * P.inv_n * sign(x - y);
+	dl_dc[p] = vec4<f32>(dl, 0.0);
+}
+`
+
+TRAIN_ADAM_WGSL :: `
+struct Adam_Params {
+	lr: array<vec4<f32>, 4>, // per float of a splat's 16
+	beta1: f32,
+	beta2: f32,
+	eps: f32,
+	bc1: f32,  // 1 - beta1^t
+	bc2: f32,  // 1 - beta2^t
+	n: u32,
+	one_minus_beta1: f32, // from the CPU: 1 - f32(0.999) is 1.3e-5 off 0.001
+	one_minus_beta2: f32,
+}
+
+@group(0) @binding(0) var<uniform> A: Adam_Params;
+@group(0) @binding(1) var<storage, read_write> params: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> grads: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> m: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> v: array<vec4<f32>>;
+
+@compute @workgroup_size(256)
+fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+	let i = gid.x + gid.y * nwg.x * 256u;
+	if (i >= A.n) { return; }
+	for (var k = 0u; k < 4u; k++) {
+		let j = i * 4u + k;
+		let g = grads[j];
+		let mj = A.beta1 * m[j] + A.one_minus_beta1 * g;
+		let vj = A.beta2 * v[j] + A.one_minus_beta2 * g * g;
+		m[j] = mj;
+		v[j] = vj;
+		params[j] -= A.lr[k] * (mj / A.bc1) / (sqrt(vj / A.bc2) + A.eps);
+	}
+}
+`
+
+Loss_Params :: struct {
+	w, h:   u32,
+	inv_n:  f32,
+	lambda: f32,
+	c1, c2: f32,
+	_a, _b: u32,
+}
+
+Adam_Params :: struct {
+	lr:           [4][4]f32,
+	beta1, beta2: f32,
+	eps:          f32,
+	bc1, bc2:     f32,
+	n:            u32,
+	one_minus_beta1, one_minus_beta2: f32, // in f64, then rounded: 1 - f32(0.999) is 1.3e-5 off
+}
+#assert(size_of(Adam_Params) == 96)
+
+Fit_Pass :: enum {
+	Loss,
+	Adam,
+}
+
+Train_Fit :: struct {
+	w, h, n:      u32,
+	adam_cfg:     cpu.Adam,
+	loss_params:  wgpu.Buffer,
+	target:       wgpu.Buffer, // w h vec4, the loss's target
+	sums, ds:     wgpu.Buffer,
+	loss_out:     wgpu.Buffer, // one f32: the loss
+	adam_params:  wgpu.Buffer,
+	m, v:         wgpu.Buffer, // n x 16 f32, Adam's moments
+	loss_module:  wgpu.ShaderModule,
+	loss_bgl:     wgpu.BindGroupLayout,
+	loss_pl:      wgpu.PipelineLayout,
+	loss_group:   wgpu.BindGroup,
+	blur_h, ssim, dblur_h, grad: wgpu.ComputePipeline,
+	adam_module:  wgpu.ShaderModule,
+	adam_bgl:     wgpu.BindGroupLayout,
+	adam_pl:      wgpu.PipelineLayout,
+	adam_group:   wgpu.BindGroup,
+	adam:         wgpu.ComputePipeline,
+	queries:      wgpu.QuerySet, // a begin and end per Fit_Pass; nil without timestamps
+	resolve:      wgpu.Buffer,
+}
+
+// The loss on the step's image and dL/dC, Adam on its parameters and
+// gradients; the step's image size and splat count.
+train_fit_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu, adam: cpu.Adam) -> (f: Train_Fit, ok: bool) {
+	f.w, f.h, f.n = st.w, st.h, st.n
+	f.adam_cfg = adam
+	px := u64(f.w * f.h)
+	nn := u64(f.n)
+	f.loss_params = wgpu.DeviceCreateBuffer(g.device, &{label = "loss params", usage = {.Uniform, .CopyDst}, size = size_of(Loss_Params)})
+	lp := Loss_Params{w = f.w, h = f.h, inv_n = f32(1 / f64(3 * px)), lambda = cpu.LOSS_LAMBDA, c1 = cpu.SSIM_C1, c2 = cpu.SSIM_C2}
+	wgpu.QueueWriteBuffer(g.queue, f.loss_params, 0, &lp, size_of(lp))
+	f.target = wgpu.DeviceCreateBuffer(g.device, &{label = "loss target", usage = {.Storage, .CopyDst, .CopySrc}, size = px * 16})
+	f.sums = wgpu.DeviceCreateBuffer(g.device, &{label = "loss sums", usage = {.Storage}, size = px * 15 * 4})
+	f.ds = wgpu.DeviceCreateBuffer(g.device, &{label = "loss partials", usage = {.Storage}, size = px * 9 * 4})
+	f.loss_out = wgpu.DeviceCreateBuffer(g.device, &{label = "loss", usage = {.Storage, .CopySrc, .CopyDst}, size = 16})
+	f.adam_params = wgpu.DeviceCreateBuffer(g.device, &{label = "adam params", usage = {.Uniform, .CopyDst}, size = size_of(Adam_Params)})
+	f.m = wgpu.DeviceCreateBuffer(g.device, &{label = "adam m", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})
+	f.v = wgpu.DeviceCreateBuffer(g.device, &{label = "adam v", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})
+
+	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
+		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
+	}
+	compute :: proc(g: ^Gpu, pl: wgpu.PipelineLayout, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
+		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = pl, compute = {module = module, entryPoint = entry}})
+	}
+	// the window's weights, as the CPU's, into the shader's text
+	gw := cpu.ssim_window()
+	ws := make([dynamic]string, context.temp_allocator)
+	for v in gw do append(&ws, fmt.tprintf("%.9e", v))
+	code, _ := strings.replace_all(TRAIN_LOSS_WGSL, "WINDOW", strings.join(ws[:], ", ", context.temp_allocator), context.temp_allocator)
+	f.loss_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train loss.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = code}})
+	le := [7]wgpu.BindGroupLayoutEntry{
+		buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .Storage), buf(5, .Storage), buf(6, .Storage),
+	}
+	f.loss_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "loss", entryCount = len(le), entries = &le[0]})
+	f.loss_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "loss", bindGroupLayoutCount = 1, bindGroupLayouts = &f.loss_bgl})
+	f.blur_h = compute(g, f.loss_pl, f.loss_module, "blur_h")
+	f.ssim = compute(g, f.loss_pl, f.loss_module, "ssim")
+	f.dblur_h = compute(g, f.loss_pl, f.loss_module, "dblur_h")
+	f.grad = compute(g, f.loss_pl, f.loss_module, "grad")
+	lg := [7]wgpu.BindGroupEntry{
+		{binding = 0, buffer = f.loss_params, size = size_of(Loss_Params)},
+		{binding = 1, buffer = st.tb.image, size = px * 16},
+		{binding = 2, buffer = f.target, size = px * 16},
+		{binding = 3, buffer = st.tb.dl_dc, size = px * 16},
+		{binding = 4, buffer = f.sums, size = px * 15 * 4},
+		{binding = 5, buffer = f.ds, size = px * 9 * 4},
+		{binding = 6, buffer = f.loss_out, size = 16},
+	}
+	f.loss_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "loss", layout = f.loss_bgl, entryCount = len(lg), entries = &lg[0]})
+
+	f.adam_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train adam.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_ADAM_WGSL}})
+	ae := [5]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .Storage), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .Storage)}
+	f.adam_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "adam", entryCount = len(ae), entries = &ae[0]})
+	f.adam_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "adam", bindGroupLayoutCount = 1, bindGroupLayouts = &f.adam_bgl})
+	f.adam = compute(g, f.adam_pl, f.adam_module, "adam")
+	ag := [5]wgpu.BindGroupEntry{
+		{binding = 0, buffer = f.adam_params, size = size_of(Adam_Params)},
+		{binding = 1, buffer = st.tp.params, size = nn * 64},
+		{binding = 2, buffer = st.tp.grads, size = nn * 64},
+		{binding = 3, buffer = f.m, size = nn * 64},
+		{binding = 4, buffer = f.v, size = nn * 64},
+	}
+	f.adam_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "adam", layout = f.adam_bgl, entryCount = len(ag), entries = &ag[0]})
+	if f.blur_h == nil || f.ssim == nil || f.dblur_h == nil || f.grad == nil || f.adam == nil {
+		fmt.eprintln("train fit: no pipeline (the error is printed above)")
+		return f, false
+	}
+	if g.has_timestamps {
+		f.queries = wgpu.DeviceCreateQuerySet(g.device, &{label = "fit pass times", type = .Timestamp, count = 2 * len(Fit_Pass)})
+		f.resolve = wgpu.DeviceCreateBuffer(g.device, &{label = "fit timestamp resolve", usage = {.QueryResolve, .CopySrc}, size = 2 * len(Fit_Pass) * 8})
+	}
+	return f, true
+}
+
+// Adam's moments to zero: a new fit
+train_fit_reset :: proc(enc: wgpu.CommandEncoder, f: ^Train_Fit) {
+	wgpu.CommandEncoderClearBuffer(enc, f.m, 0, u64(f.n) * 64)
+	wgpu.CommandEncoderClearBuffer(enc, f.v, 0, u64(f.n) * 64)
+}
+
+// Adam's step t (from 1): the bias corrections. Written before the submit
+// that runs that step.
+train_fit_set_step :: proc(g: ^Gpu, f: ^Train_Fit, t: int) {
+	lr := cpu.adam_rates(f.adam_cfg)
+	a := Adam_Params{
+		lr = {
+			{f32(lr[0]), f32(lr[1]), f32(lr[2]), f32(lr[10])}, // pos, opacity
+			{f32(lr[3]), f32(lr[4]), f32(lr[5]), 0}, // log scale, pad
+			{f32(lr[6]), f32(lr[7]), f32(lr[8]), f32(lr[9])}, // rotation
+			{f32(lr[11]), f32(lr[12]), f32(lr[13]), 0}, // colour, pad
+		},
+		beta1 = f32(f.adam_cfg.beta1), beta2 = f32(f.adam_cfg.beta2), eps = f32(f.adam_cfg.eps),
+		bc1 = f32(1 - math.pow(f.adam_cfg.beta1, f64(t))), bc2 = f32(1 - math.pow(f.adam_cfg.beta2, f64(t))),
+		n = f.n,
+		one_minus_beta1 = f32(1 - f.adam_cfg.beta1), one_minus_beta2 = f32(1 - f.adam_cfg.beta2),
+	}
+	wgpu.QueueWriteBuffer(g.queue, f.adam_params, 0, &a, size_of(a))
+}
+
+@(private = "file")
+fit_pass :: proc(f: ^Train_Fit, enc: wgpu.CommandEncoder, which: Fit_Pass, writes: ^wgpu.PassTimestampWrites) -> wgpu.ComputePassEncoder {
+	desc := wgpu.ComputePassDescriptor{label = "train fit"}
+	if f.queries != nil {
+		writes^ = {querySet = f.queries, beginningOfPassWriteIndex = u32(2 * int(which)), endOfPassWriteIndex = u32(2 * int(which) + 1)}
+		desc.timestampWrites = writes
+	}
+	return wgpu.CommandEncoderBeginComputePass(enc, &desc)
+}
+
+// the loss of the step's image against f.target, into f.loss_out (cleared
+// here) and the blend's dL/dC
+train_loss_encode :: proc(f: ^Train_Fit, enc: wgpu.CommandEncoder) {
+	wgpu.CommandEncoderClearBuffer(enc, f.loss_out, 0, 16)
+	writes: wgpu.PassTimestampWrites
+	pass := fit_pass(f, enc, .Loss, &writes)
+	wgpu.ComputePassEncoderSetBindGroup(pass, 0, f.loss_group)
+	gx, gy := (f.w + 15) / 16, (f.h + 15) / 16
+	for p in ([]wgpu.ComputePipeline{f.blur_h, f.ssim, f.dblur_h, f.grad}) {
+		wgpu.ComputePassEncoderSetPipeline(pass, p)
+		wgpu.ComputePassEncoderDispatchWorkgroups(pass, gx, gy, 1)
+	}
+	wgpu.ComputePassEncoderEnd(pass)
+	wgpu.ComputePassEncoderRelease(pass)
+}
+
+train_adam_encode :: proc(f: ^Train_Fit, enc: wgpu.CommandEncoder) {
+	writes: wgpu.PassTimestampWrites
+	pass := fit_pass(f, enc, .Adam, &writes)
+	wgpu.ComputePassEncoderSetBindGroup(pass, 0, f.adam_group)
+	wgpu.ComputePassEncoderSetPipeline(pass, f.adam)
+	nx, ny := dispatch_2d(f.n, 256)
+	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
+	wgpu.ComputePassEncoderEnd(pass)
+	wgpu.ComputePassEncoderRelease(pass)
+	if f.queries != nil do wgpu.CommandEncoderResolveQuerySet(enc, f.queries, 0, 2 * len(Fit_Pass), f.resolve, 0)
+}
+
+train_fit_destroy :: proc(f: ^Train_Fit) {
+	for gr in ([]wgpu.BindGroup{f.loss_group, f.adam_group}) do if gr != nil do wgpu.BindGroupRelease(gr)
+	for p in ([]wgpu.ComputePipeline{f.blur_h, f.ssim, f.dblur_h, f.grad, f.adam}) do if p != nil do wgpu.ComputePipelineRelease(p)
+	for pl in ([]wgpu.PipelineLayout{f.loss_pl, f.adam_pl}) do if pl != nil do wgpu.PipelineLayoutRelease(pl)
+	for l in ([]wgpu.BindGroupLayout{f.loss_bgl, f.adam_bgl}) do if l != nil do wgpu.BindGroupLayoutRelease(l)
+	for m in ([]wgpu.ShaderModule{f.loss_module, f.adam_module}) do if m != nil do wgpu.ShaderModuleRelease(m)
+	for b in ([]wgpu.Buffer{f.loss_params, f.target, f.sums, f.ds, f.loss_out, f.adam_params, f.m, f.v, f.resolve}) do release_buffer(b)
+	if f.queries != nil do wgpu.QuerySetRelease(f.queries)
+	f^ = {}
+}
+
+// view k's target into the loss's
+@(private = "file")
+fit_target :: proc(enc: wgpu.CommandEncoder, targets: wgpu.Buffer, f: ^Train_Fit, k: int) {
+	px := u64(f.w * f.h)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, targets, u64(k) * px * 16, f.target, 0, px * 16)
+}
+
+FIT_ROUNDS :: 10 // over every view: 30 steps
+FIT_ZERO :: 1e-5 // the loss of a view against its own target, at the splats that drew it
+FIT_TIMED :: 10
+FIT_LOSS_TOLERANCE :: 1e-4 // the loss, relative
+FIT_GRAD_TOLERANCE :: 1e-3 // dL/dC, of the largest
+FIT_ADAM_TOLERANCE :: 1e-3 // a parameter's change, relative; m and v 1e-5
+FIT_FALL :: 0.8 // each view's last loss under this share of its first
+
+// --check fit: see the top of the file. cams are the views, all at one size.
+train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string, extent: f32) -> bool {
+	if len(cloud) == 0 do return true
+	if !g.has_float_atomics {
+		check_headline("check fit      skipped: no f32 atomics on this adapter")
+		return true
+	}
+	limit := int(g.limits.maxStorageBufferBindingSize / 64)
+	every := max(1, (len(cloud) + limit - 1) / limit)
+	n := (len(cloud) + every - 1) / every
+	w, h := u32(cams[0].screen.x), u32(cams[0].screen.y)
+	px := int(w * h)
+	K := len(cams)
+
+	st, ok := train_step_init(g, u32(n), w, h)
+	defer train_step_destroy(&st)
+	if !ok do return false
+	f: Train_Fit
+	f, ok = train_fit_init(g, &st, cpu.adam_default(f64(extent)))
+	defer train_fit_destroy(&f)
+	if !ok do return false
+	bg8 := BACKGROUND
+	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
+	train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+
+	submit :: proc(g: ^Gpu, enc: wgpu.CommandEncoder) {
+		c := wgpu.CommandEncoderFinish(enc, nil)
+		wgpu.QueueSubmit(g.queue, {c})
+		wgpu.CommandBufferRelease(c)
+		wgpu.CommandEncoderRelease(enc)
+	}
+
+	// targets: the cloud's own splats, each view
+	params := make([]Train_Splat_32, n)
+	defer delete(params)
+	for i in 0 ..< n do params[i] = train_splat_32(cpu.train_splat_from_packed(cloud[i * every]))
+	wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(params), uint(n * 64))
+	targets := wgpu.DeviceCreateBuffer(g.device, &{label = "fit targets", usage = {.Storage, .CopySrc, .CopyDst}, size = u64(K * px * 16)})
+	defer release_buffer(targets)
+	for c, k in cams {
+		train_project_set_camera(g, &st.tp, c)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_step_encode(&st, enc)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, targets, u64(k * px * 16), u64(px * 16))
+		submit(g, enc)
+	}
+
+	// Each view's loss against its own target at the splats that drew it: zero.
+	// The target goes the fit's way (fit_target), so a target taken for the
+	// wrong view, or from the wrong place, fails here; the fit itself would
+	// still lower a loss against any image.
+	zero := wgpu.DeviceCreateBuffer(g.device, &{label = "fit zero losses", usage = {.CopyDst, .MapRead}, size = u64(max(K, 4)) * 4})
+	defer release_buffer(zero)
+	for c, k in cams {
+		train_project_set_camera(g, &st.tp, c)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		fit_target(enc, targets, &f, k)
+		train_step_encode(&st, enc)
+		train_loss_encode(&f, enc)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.loss_out, 0, zero, u64(k) * 4, 4)
+		submit(g, enc)
+	}
+	zero_worst: f64
+	if !map_wait(g, zero, u64(max(K, 4)) * 4) do return false
+	{
+		zl := wgpu.BufferGetConstMappedRangeSlice(zero, 0, uint(K), f32)
+		for k in 0 ..< K do zero_worst = max(zero_worst, abs(f64(zl[k])))
+		wgpu.BufferUnmap(zero)
+	}
+	zero_ok := zero_worst <= FIT_ZERO
+	check_line("check fit      targets  each view's loss at the splats that drew it: at most %.1e (limit %.0e)  |  %s", zero_worst, FIT_ZERO, "ok" if zero_ok else "MISMATCH")
+
+	// perturbed: the fit starts here
+	rng := rand.create(7)
+	context.random_generator = rand.default_random_generator(&rng)
+	u :: proc(a: f32) -> f32 {return a * f32(rand.float64_range(-1, 1))}
+	for &p in params {
+		for j in 0 ..< 3 do p.pos[j] += u(0.002 * extent)
+		for j in 0 ..< 3 do p.log_scale[j] += u(0.2)
+		for j in 0 ..< 4 do p.rot[j] += u(0.05)
+		p.opacity_logit += u(0.5)
+		for j in 0 ..< 3 do p.colour[j] = clamp(p.colour[j] + u(0.1), 0, 1)
+	}
+	start := make([]Train_Splat_32, n)
+	defer delete(start)
+	copy(start, params)
+	wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(params), uint(n * 64))
+
+	// readbacks of the first two steps
+	nn := u64(n)
+	steps := K * FIT_ROUNDS
+	history := wgpu.DeviceCreateBuffer(g.device, &{label = "fit loss history", usage = {.CopyDst, .CopySrc}, size = u64(steps) * 4})
+	defer release_buffer(history)
+	r_img := u64(0)
+	r_tgt := r_img + u64(px) * 16
+	r_dl := r_tgt + u64(px) * 16
+	r_loss := r_dl + u64(px) * 16
+	r_g1 := r_loss + 16
+	r_g2 := r_g1 + nn * 64
+	r_p := r_g2 + nn * 64
+	r_m := r_p + nn * 64
+	r_v := r_m + nn * 64
+	r_hist := r_v + nn * 64
+	r_size := r_hist + u64(steps) * 4
+	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "fit readback", usage = {.MapRead, .CopyDst}, size = r_size})
+	defer release_buffer(rb)
+
+	t0 := time.tick_now()
+	{
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_fit_reset(enc, &f)
+		submit(g, enc)
+	}
+	for s in 0 ..< steps {
+		k := s % K
+		train_project_set_camera(g, &st.tp, cams[k])
+		train_fit_set_step(g, &f, s + 1)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		fit_target(enc, targets, &f, k)
+		train_step_encode(&st, enc, &f)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.loss_out, 0, history, u64(s) * 4, 4)
+		switch s {
+		case 0:
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, rb, r_img, u64(px) * 16)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, f.target, 0, rb, r_tgt, u64(px) * 16)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.dl_dc, 0, rb, r_dl, u64(px) * 16)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, f.loss_out, 0, rb, r_loss, 16)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.grads, 0, rb, r_g1, nn * 64)
+		case 1:
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.grads, 0, rb, r_g2, nn * 64)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, r_p, nn * 64)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, f.m, 0, rb, r_m, nn * 64)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, f.v, 0, rb, r_v, nn * 64)
+		}
+		if s == steps - 1 do wgpu.CommandEncoderCopyBufferToBuffer(enc, history, 0, rb, r_hist, u64(steps) * 4)
+		submit(g, enc)
+	}
+	if !map_wait(g, rb, r_size) {
+		fmt.eprintln("fit check: readback failed")
+		return false
+	}
+	fit_s := time.duration_seconds(time.tick_since(t0))
+	bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(r_size))
+	img := ([^][4]f32)(&bytes[r_img])[:px]
+	tgt := ([^][4]f32)(&bytes[r_tgt])[:px]
+	gdl := ([^][4]f32)(&bytes[r_dl])[:px]
+	gloss := f64(([^]f32)(&bytes[r_loss])[0])
+	g1 := ([^]f32)(&bytes[r_g1])[:n * 16]
+	g2 := ([^]f32)(&bytes[r_g2])[:n * 16]
+	gp := ([^]f32)(&bytes[r_p])[:n * 16]
+	gm := ([^]f32)(&bytes[r_m])[:n * 16]
+	gv := ([^]f32)(&bytes[r_v])[:n * 16]
+	hist := make([]f64, steps)
+	defer delete(hist)
+	for s in 0 ..< steps do hist[s] = f64(([^]f32)(&bytes[r_hist])[s])
+
+	// the loss of step 1 against the CPU's on the same image and target
+	image64 := make([][3]f64, px)
+	target64 := make([][3]f64, px)
+	dl64 := make([][3]f64, px)
+	defer delete(image64)
+	defer delete(target64)
+	defer delete(dl64)
+	for i in 0 ..< px {
+		image64[i] = {f64(img[i].r), f64(img[i].g), f64(img[i].b)}
+		target64[i] = {f64(tgt[i].r), f64(tgt[i].g), f64(tgt[i].b)}
+	}
+	cl := cpu.loss_l1_ssim(image64, target64, int(w), int(h), dl64)
+	loss_err := abs(gloss - cl.loss) / max(cl.loss, 1e-12)
+	dl_big, dl_err: f64
+	for i in 0 ..< px do for c in 0 ..< 3 do dl_big = max(dl_big, abs(dl64[i][c]))
+	for i in 0 ..< px do for c in 0 ..< 3 do dl_err = max(dl_err, abs(f64(gdl[i][c]) - dl64[i][c]))
+	dl_err /= max(dl_big, 1e-300)
+	loss_ok := loss_err <= FIT_LOSS_TOLERANCE && dl_err <= FIT_GRAD_TOLERANCE
+	check_line(
+		"check fit      %-8s step 1: loss gpu %.6f cpu %.6f (L1 %.4f, SSIM %.4f), %.1e relative  |  dL/dC: worst %.1e of the largest  |  %s",
+		names[0], gloss, cl.loss, cl.l1, cl.ssim, loss_err, dl_err, "ok" if loss_ok else "MISMATCH",
+	)
+
+	// Adam's first two steps against the CPU's, on the GPU's gradients (the
+	// 14 parameters of each splat; the pads are not trained)
+	SLOT := [cpu.TRAIN_PARAMS]int{0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 3, 12, 13, 14} // Train_Splat order to the 16 floats
+	cp := make([]f64, n * cpu.TRAIN_PARAMS)
+	cg := make([]f64, n * cpu.TRAIN_PARAMS)
+	cm := make([]f64, n * cpu.TRAIN_PARAMS)
+	cv := make([]f64, n * cpu.TRAIN_PARAMS)
+	defer delete(cp)
+	defer delete(cg)
+	defer delete(cm)
+	defer delete(cv)
+	for i in 0 ..< n do for j in 0 ..< cpu.TRAIN_PARAMS {
+		s := start[i]
+		cp[i * cpu.TRAIN_PARAMS + j] = f64(([^]f32)(&s)[SLOT[j]])
+	}
+	for gs, t in ([][]f32{g1, g2}) {
+		for i in 0 ..< n do for j in 0 ..< cpu.TRAIN_PARAMS do cg[i * cpu.TRAIN_PARAMS + j] = f64(gs[i * 16 + SLOT[j]])
+		cpu.adam_step(f.adam_cfg, t + 1, cp, cg, cm, cv)
+	}
+	lr := cpu.adam_rates(f.adam_cfg)
+	adam_bad, mv_bad := 0, 0
+	adam_worst, mv_worst: f64
+	for i in 0 ..< n do for j in 0 ..< cpu.TRAIN_PARAMS {
+		k := i * cpu.TRAIN_PARAMS + j
+		s := start[i]
+		before := f64(([^]f32)(&s)[SLOT[j]])
+		got := f64(gp[i * 16 + SLOT[j]])
+		// allowed: FIT_ADAM_TOLERANCE of the CPU's change, and the f32
+		// rounding of the parameter (two of its ulps); e is the error over that
+		allowed := FIT_ADAM_TOLERANCE * abs(cp[k] - before) + 2.4e-7 * max(abs(before), abs(cp[k])) + 1e-6 * lr[j]
+		e := abs(got - cp[k]) / allowed
+		adam_worst = max(adam_worst, e)
+		if e > 1 do adam_bad += 1
+		// m against the size of its terms: after two steps it is
+		// b1 (1 - b1) g1 + (1 - b1) g2, which cancels where g2 turns against
+		// g1; v is a sum of positive terms
+		b1 := f.adam_cfg.beta1
+		m_scale := b1 * (1 - b1) * abs(f64(g1[i * 16 + SLOT[j]])) + (1 - b1) * abs(f64(g2[i * 16 + SLOT[j]]))
+		// (values under 1e-30 judged against 1e-30: near f32's smallest
+		// normal a value keeps few bits, and eps (1e-15) outweighs its root)
+		em := abs(f64(gm[i * 16 + SLOT[j]]) - cm[k]) / max(m_scale, 1e-30)
+		ev := abs(f64(gv[i * 16 + SLOT[j]]) - cv[k]) / max(abs(cv[k]), 1e-30)
+		mv_worst = max(mv_worst, em, ev)
+		if em > 1e-5 || ev > 1e-5 do mv_bad += 1
+	}
+	wgpu.BufferUnmap(rb)
+	adam_ok := adam_bad == 0 && mv_bad == 0
+	check_line(
+		"check fit      adam     2 steps on the GPU's gradients, %d parameters: worst error %.2f of allowed (%.0e of the change and two f32 ulps), m and v %.1e (m of its terms)  |  %d off, m or v %d off  |  %s",
+		n * cpu.TRAIN_PARAMS, adam_worst, FIT_ADAM_TOLERANCE, mv_worst, adam_bad, mv_bad, "ok" if adam_ok else "MISMATCH",
+	)
+
+	// the fit: each view's loss in the first round and the last
+	fall_ok := true
+	line := fmt.tprintf("check fit      %s  |  %d splats, %d steps over %d views at %d x %d in %.1f s  |  loss first → last round:", "ok", n, steps, K, w, h, fit_s)
+	for k in 0 ..< K {
+		first, last := hist[k], hist[(FIT_ROUNDS - 1) * K + k]
+		if !(last < FIT_FALL * first) do fall_ok = false
+		line = fmt.tprintf("%s %s %.4f → %.4f (%.0f%%),", line, names[k], first, last, 100 * last / first)
+	}
+	all_ok := zero_ok && loss_ok && adam_ok && fall_ok
+	if !all_ok do line, _ = strings.replace(line, "ok", "MISMATCH", 1, context.temp_allocator)
+	check_headline("%s  |  at the targets' splats %.0e  |  step 1 vs CPU: loss %.1e, dL/dC %.1e, adam %.2f of allowed", strings.trim_right(line, ","), zero_worst, loss_err, dl_err, adam_worst)
+	for s in 0 ..< steps do check_line("check fit      step %2d  %-8s loss %.5f", s + 1, names[s % K], hist[s])
+
+	// timing: FIT_TIMED more steps, each pass on the GPU
+	sums: [Step_Pass]f64
+	fsums: [Fit_Pass]f64
+	timed := 0
+	if st.queries != nil && f.queries != nil {
+		trb := wgpu.DeviceCreateBuffer(g.device, &{label = "fit timestamp readback", usage = {.MapRead, .CopyDst}, size = (2 * len(Step_Pass) + 2 * len(Fit_Pass)) * 8})
+		defer release_buffer(trb)
+		period := f64(wgpu.QueueGetTimestampPeriod(g.queue))
+		for r in 0 ..< FIT_TIMED {
+			s := steps + r
+			train_project_set_camera(g, &st.tp, cams[s % K])
+			train_fit_set_step(g, &f, s + 1)
+			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+			fit_target(enc, targets, &f, s % K)
+			train_step_encode(&st, enc, &f)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.resolve, 0, trb, 0, 2 * len(Step_Pass) * 8)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, f.resolve, 0, trb, 2 * len(Step_Pass) * 8, 2 * len(Fit_Pass) * 8)
+			submit(g, enc)
+			if !map_wait(g, trb, (2 * len(Step_Pass) + 2 * len(Fit_Pass)) * 8) do continue
+			ticks := wgpu.BufferGetConstMappedRangeSlice(trb, 0, 2 * len(Step_Pass) + 2 * len(Fit_Pass), u64)
+			valid := true
+			for i in 0 ..< len(ticks) / 2 do if ticks[2 * i + 1] <= ticks[2 * i] do valid = false
+			if valid {
+				for p in Step_Pass do sums[p] += f64(ticks[2 * int(p) + 1] - ticks[2 * int(p)]) * period / 1e6
+				for p in Fit_Pass do fsums[p] += f64(ticks[2 * len(Step_Pass) + 2 * int(p) + 1] - ticks[2 * len(Step_Pass) + 2 * int(p)]) * period / 1e6
+				timed += 1
+			}
+			wgpu.BufferUnmap(trb)
+		}
+	}
+	if timed > 0 {
+		total: f64
+		tl := fmt.tprintf("check fit      gpu ms (mean of %d):", timed)
+		for p in Step_Pass {
+			total += sums[p] / f64(timed)
+			tl = fmt.tprintf("%s %s %.2f,", tl, STEP_PASS_NAMES[p], sums[p] / f64(timed))
+			if p == .Forward {
+				total += fsums[.Loss] / f64(timed)
+				tl = fmt.tprintf("%s loss %.2f,", tl, fsums[.Loss] / f64(timed))
+			}
+		}
+		total += fsums[.Adam] / f64(timed)
+		check_headline("%s adam %.2f, total %.2f", tl, fsums[.Adam] / f64(timed), total)
+	}
+	return all_ok
+}

@@ -434,7 +434,10 @@ train_step_set :: proc(g: ^Gpu, st: ^Train_Step_Gpu, cam: cpu.Project_Camera, ba
 
 // One step, each pass timed when the adapter has timestamps; then the
 // queries resolved into st.resolve.
-train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder) {
+// With a Train_Fit, the loss (train_fit.odin) writes dL/dC after the
+// forward pass, and Adam updates the parameters after the projection's
+// backward.
+train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^Train_Fit = nil) {
 	writes: wgpu.PassTimestampWrites
 	begin :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, which: Step_Pass, writes: ^wgpu.PassTimestampWrites) -> wgpu.ComputePassEncoder {
 		desc := wgpu.ComputePassDescriptor{label = "train step"}
@@ -499,6 +502,8 @@ train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder) {
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, st.tiles_x, st.tiles_y, 1)
 	end(pass)
 
+	if fit != nil do train_loss_encode(fit, enc)
+
 	wgpu.CommandEncoderClearBuffer(enc, st.tp.blend_grads, 0, u64(st.n) * GRAD_FLOATS * 4)
 	pass = begin(st, enc, .Backward, &writes)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, st.tb.group)
@@ -511,6 +516,8 @@ train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder) {
 	wgpu.ComputePassEncoderSetPipeline(pass, st.tp.back)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
 	end(pass)
+
+	if fit != nil do train_adam_encode(fit, enc)
 
 	if st.queries != nil do wgpu.CommandEncoderResolveQuerySet(enc, st.queries, 0, 2 * len(Step_Pass), st.resolve, 0)
 }
@@ -533,7 +540,6 @@ train_step_destroy :: proc(st: ^Train_Step_Gpu) {
 }
 
 // Maps a readback buffer and waits; false if it failed.
-@(private = "file")
 map_wait :: proc(g: ^Gpu, rb: wgpu.Buffer, size: u64) -> bool {
 	mapped := false
 	wgpu.BufferMapAsync(rb, {.Read}, 0, uint(size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
