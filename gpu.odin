@@ -29,6 +29,7 @@ Gpu :: struct {
 	limits:         wgpu.Limits, // what the device was created with
 	backend:        wgpu.BackendType,
 	adapter_name:   string,
+	has_float_atomics: bool, // ShaderFloat32Atomic requested, for the training backward
 	has_timestamps: bool, // timestamp queries, for per-pass GPU times in the benchmark
 }
 
@@ -124,19 +125,28 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 	g.limits = adapter_limits
 
 	// ---- features ----------------------------------------------------------
-	features: [1]wgpu.FeatureName
+	features: [2]wgpu.FeatureName
 	n_features := 0
 	if wgpu.AdapterHasFeature(g.adapter, .TimestampQuery) {
 		features[n_features] = .TimestampQuery
 		n_features += 1
 		g.has_timestamps = true
 	}
+	// f32 atomicAdd on storage buffers (not workgroup memory: naga refuses
+	// that address space), for the training backward's per-splat sums.
+	// Metal with MSL 3.0 and Apple7+, Vulkan with VK_EXT_shader_atomic_float.
+	if wgpu.AdapterHasFeature(g.adapter, .ShaderFloat32Atomic) {
+		features[n_features] = .ShaderFloat32Atomic
+		n_features += 1
+		g.has_float_atomics = true
+	}
 	// Subgroups (Apple's SIMD-group operations) would let the sort rank keys
 	// with a few votes instead of workgroup barriers; not requested yet.
 	fmt.printfln(
-		"features: timestamp queries %s, subgroups %s",
+		"features: timestamp queries %s, subgroups %s, f32 atomics %s",
 		"yes" if g.has_timestamps else "no (benchmark will report frame times only)",
 		"yes" if wgpu.AdapterHasFeature(g.adapter, .Subgroups) else "no",
+		"yes" if g.has_float_atomics else "no",
 	)
 
 	// ---- device ------------------------------------------------------------
