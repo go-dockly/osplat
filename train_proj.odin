@@ -52,8 +52,8 @@ struct Camera {
 	ortho: u32,
 	margin: f32,
 	n: u32,
-	_a: u32,
-	_b: u32,
+	near: f32, // the depth key's planes (train_step.odin)
+	far: f32,
 	_c: u32,
 }
 
@@ -273,7 +273,8 @@ Train_Camera :: struct {
 	ortho:      u32,
 	margin:     f32,
 	n:          u32,
-	_pad:       [3]u32,
+	near, far:  f32, // the depth key's planes (train_step.odin)
+	_pad:       u32,
 }
 #assert(size_of(Train_Camera) == 160)
 
@@ -327,7 +328,7 @@ train_project_init :: proc(g: ^Gpu, n: u32) -> (tp: Train_Project, ok: bool) {
 }
 
 train_project_set_camera :: proc(g: ^Gpu, tp: ^Train_Project, cam: cpu.Project_Camera) {
-	c := Train_Camera{view = cam.view, proj = cam.proj, screen = cam.screen, ortho = u32(cam.ortho), margin = cam.margin, n = tp.n}
+	c := Train_Camera{view = cam.view, proj = cam.proj, screen = cam.screen, ortho = u32(cam.ortho), margin = cam.margin, n = tp.n, near = cam.near, far = cam.far}
 	wgpu.QueueWriteBuffer(g.queue, tp.camera, 0, &c, size_of(c))
 }
 
@@ -356,6 +357,22 @@ train_project_destroy :: proc(tp: ^Train_Project) {
 	tp^ = {}
 }
 
+// Training's splats for the checks: every step-th of the cloud, as
+// cpu.train_splat_from_packed makes them, with quaternions of length 0.5 to
+// 1.5 (the normalisation's gradient) and one axis of every other splat 55
+// times shorter (the synthetic scene has no thin splats, a real capture many).
+train_check_splats :: proc(cloud: []cpu.Packed_Splat, step: int, allocator := context.allocator) -> []Train_Splat_32 {
+	n := (len(cloud) + step - 1) / step
+	params := make([]Train_Splat_32, n, allocator)
+	for i in 0 ..< n {
+		s := cpu.train_splat_from_packed(cloud[i * step])
+		s.rot *= 0.5 + 0.5 * f64(i % 3)
+		if i % 2 == 0 do s.log_scale[i % 3] -= 4
+		params[i] = train_splat_32(s)
+	}
+	return params
+}
+
 // Splats the check takes from the cloud, every k-th: enough to cover every
 // kind of splat, few enough for the CPU's f64.
 TRAIN_PROJECT_CHECK_MAX :: 500_000
@@ -379,17 +396,9 @@ TRAIN_PROJECT_BAD_SHARE :: 2e-3
 train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string) -> (all_ok: bool) {
 	if len(cloud) == 0 do return true
 	step := max(1, (len(cloud) + TRAIN_PROJECT_CHECK_MAX - 1) / TRAIN_PROJECT_CHECK_MAX)
-	n := (len(cloud) + step - 1) / step
-	params := make([]Train_Splat_32, n)
+	params := train_check_splats(cloud, step)
 	defer delete(params)
-	for i in 0 ..< n {
-		s := cpu.train_splat_from_packed(cloud[i * step])
-		s.rot *= 0.5 + 0.5 * f64(i % 3) // the normalisation's gradient
-		// one axis of every other splat 55 times shorter: the synthetic
-		// scene has no thin splats, a real capture many
-		if i % 2 == 0 do s.log_scale[i % 3] -= 4
-		params[i] = train_splat_32(s)
-	}
+	n := len(params)
 	rng := rand.create(41)
 	context.random_generator = rand.default_random_generator(&rng)
 	blend := make([]f32, n * GRAD_FLOATS)

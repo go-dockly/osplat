@@ -284,21 +284,50 @@ Train_Blend :: struct {
 	bgl:       wgpu.BindGroupLayout,
 	pl:        wgpu.PipelineLayout,
 	group:     wgpu.BindGroup,
+	owns:      bool, // splats and grads are its own (train_blend_init), not borrowed (train_blend_init_on)
 }
 
 // On the tiles' image size and buffers; rebuilt with them.
 train_blend_init :: proc(g: ^Gpu, p: ^Project, tl: ^Tiles) -> (tb: Train_Blend, ok: bool) {
 	if !g.has_float_atomics do return tb, false
-	tb.w, tb.h, tb.n = tl.w, tl.h, p.count
-	tb.tiles_x, tb.tiles_y = tl.tiles_x, tl.tiles_y
+	n := u64(p.count)
+	splats := wgpu.DeviceCreateBuffer(g.device, &{label = "train splats", usage = {.Storage, .CopySrc}, size = n * TRAIN_SPLAT_BYTES})
+	grads := wgpu.DeviceCreateBuffer(g.device, &{label = "train gradients", usage = {.Storage, .CopySrc, .CopyDst}, size = n * GRAD_FLOATS * 4})
+	tb, ok = train_blend_init_on(g, {
+		w = tl.w, h = tl.h, n = p.count, tiles_x = tl.tiles_x, tiles_y = tl.tiles_y,
+		projected = p.projected, splats = splats, pair_vals = tl.sort.out_vals, capacity = tl.capacity, ranges = tl.ranges, grads = grads,
+	})
+	tb.owns = true
+	return
+}
+
+// What the blend reads and writes but does not own, but for the per-pixel
+// state: the float splats (indexed by the pair values), the tile lists, and
+// the nine gradient sums per splat. projected is read by from_projected only,
+// and must not be splats or grads (one buffer cannot be bound read-only and
+// writable in one group).
+Train_Blend_On :: struct {
+	w, h, n:           u32,
+	tiles_x, tiles_y:  u32,
+	projected:         wgpu.Buffer, // n cpu.Projected, or any buffer at least that long
+	splats:            wgpu.Buffer, // n x TRAIN_SPLAT_BYTES
+	pair_vals:         wgpu.Buffer, // capacity u32, sorted by tile
+	capacity:          u32,
+	ranges:            wgpu.Buffer, // 2 u32 per tile
+	grads:             wgpu.Buffer, // n x GRAD_FLOATS f32
+}
+
+train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok: bool) {
+	if !g.has_float_atomics do return tb, false
+	tb.w, tb.h, tb.n = on.w, on.h, on.n
+	tb.tiles_x, tb.tiles_y = on.tiles_x, on.tiles_y
+	tb.splats, tb.grads = on.splats, on.grads
 	px := u64(tb.w * tb.h)
 	n := u64(tb.n)
 	tb.params = wgpu.DeviceCreateBuffer(g.device, &{label = "train params", usage = {.Uniform, .CopyDst}, size = size_of(Train_Params)})
-	tb.splats = wgpu.DeviceCreateBuffer(g.device, &{label = "train splats", usage = {.Storage, .CopySrc}, size = n * TRAIN_SPLAT_BYTES})
 	tb.pixels = wgpu.DeviceCreateBuffer(g.device, &{label = "train pixels", usage = {.Storage, .CopySrc}, size = px * 8})
 	tb.image = wgpu.DeviceCreateBuffer(g.device, &{label = "train image", usage = {.Storage, .CopySrc}, size = px * 16})
 	tb.dl_dc = wgpu.DeviceCreateBuffer(g.device, &{label = "train dL/dC", usage = {.Storage, .CopyDst}, size = px * 16})
-	tb.grads = wgpu.DeviceCreateBuffer(g.device, &{label = "train gradients", usage = {.Storage, .CopySrc, .CopyDst}, size = n * GRAD_FLOATS * 4})
 
 	tb.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_WGSL}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
@@ -322,14 +351,14 @@ train_blend_init :: proc(g: ^Gpu, p: ^Project, tl: ^Tiles) -> (tb: Train_Blend, 
 	}
 	e := [9]wgpu.BindGroupEntry{
 		{binding = 0, buffer = tb.params, size = size_of(Train_Params)},
-		{binding = 1, buffer = p.projected, size = n * size_of(cpu.Projected)},
-		{binding = 2, buffer = tb.splats, size = n * TRAIN_SPLAT_BYTES},
-		{binding = 3, buffer = tl.sort.out_vals, size = u64(tl.capacity) * 4},
-		{binding = 4, buffer = tl.ranges, size = u64(tl.tiles_x * tl.tiles_y) * 8},
+		{binding = 1, buffer = on.projected, size = n * size_of(cpu.Projected)},
+		{binding = 2, buffer = on.splats, size = n * TRAIN_SPLAT_BYTES},
+		{binding = 3, buffer = on.pair_vals, size = u64(on.capacity) * 4},
+		{binding = 4, buffer = on.ranges, size = u64(on.tiles_x * on.tiles_y) * 8},
 		{binding = 5, buffer = tb.pixels, size = px * 8},
 		{binding = 6, buffer = tb.image, size = px * 16},
 		{binding = 7, buffer = tb.dl_dc, size = px * 16},
-		{binding = 8, buffer = tb.grads, size = n * GRAD_FLOATS * 4},
+		{binding = 8, buffer = on.grads, size = n * GRAD_FLOATS * 4},
 	}
 	tb.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "train", layout = tb.bgl, entryCount = len(e), entries = &e[0]})
 	return tb, true
@@ -366,7 +395,8 @@ train_blend_destroy :: proc(tb: ^Train_Blend) {
 	if tb.pl != nil do wgpu.PipelineLayoutRelease(tb.pl)
 	if tb.bgl != nil do wgpu.BindGroupLayoutRelease(tb.bgl)
 	if tb.module != nil do wgpu.ShaderModuleRelease(tb.module)
-	for b in ([]wgpu.Buffer{tb.params, tb.splats, tb.pixels, tb.image, tb.dl_dc, tb.grads}) do release_buffer(b)
+	for b in ([]wgpu.Buffer{tb.params, tb.pixels, tb.image, tb.dl_dc}) do release_buffer(b)
+	if tb.owns do for b in ([]wgpu.Buffer{tb.splats, tb.grads}) do release_buffer(b)
 	tb^ = {}
 }
 

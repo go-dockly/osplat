@@ -525,6 +525,17 @@ main :: proc() {
 		if !train_project_check(&g, cloud, {cams[0], cams[1], cams[2], at}, {names[0], names[1], names[2], "game"}) {
 			fmt.eprintln("check: the training projection does not match the CPU reference")
 		}
+		// a whole training step on the GPU against cpu.train_step: the orbit and
+		// inside views at the window's size (inside with the lower clamp, as
+		// check train), the game camera at the art size
+		{
+			step_cams := [3]cpu.Project_Camera{cams[0], cams[1], at}
+			for &c in step_cams[:2] do c.screen = {f32(g.config.width), f32(g.config.height)}
+			step_names := [3]string{names[0], names[1], "game"}
+			for c, ci in step_cams do if !train_step_check(&g, cloud, c, step_names[ci], 0.9 if ci == 1 else 0.99) {
+				fmt.eprintln("check: the training step does not match the CPU reference")
+			}
+		}
 		// the cut, live in the project pass: an ellipse round the middle
 		cut_cam := at
 		cut_cam.cut = {

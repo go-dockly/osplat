@@ -7,7 +7,7 @@ import "core:math/rand"
 import "core:slice"
 import "core:testing"
 
-@(private = "file")
+@(private) // also train_step_test.odin's
 look_camera :: proc(eye, target: Vec3, screen: [2]f32, ortho_half_h: f32 = 0) -> Project_Camera {
 	cam := Project_Camera{view = look_at(eye, target, {0, 1, 0}), screen = screen, near = 0.1, far = 100}
 	if ortho_half_h > 0 {
