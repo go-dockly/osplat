@@ -361,15 +361,20 @@ train_project_destroy :: proc(tp: ^Train_Project) {
 TRAIN_PROJECT_CHECK_MAX :: 500_000
 
 // Tolerances: f32 on the GPU, f64 on the CPU. A conic is compared through
-// the covariance it inverts (a thin splat's conic is ill-conditioned), the
-// gradients per splat and group as in train_check.
+// the covariance it inverts (a thin splat's conic is ill-conditioned). The
+// gradients are judged per splat as vectors: position, shape, opacity,
+// colour. Shape is the log scale and the rotation together (the rotation
+// times |q|, so both are per unit of relative change): both come from the
+// same covariance gradient, and their f32 error follows its size, not each
+// component's. A thin splat's long-axis log scale can be a small difference
+// of large terms, a few 1e-5 off in f32 next to rotation gradients of 10.
 TRAIN_PROJECT_TOLERANCE :: 1e-3  // centre in px, covariance and radius relative
 TRAIN_PROJECT_GRAD_TOLERANCE :: 1e-2
 TRAIN_PROJECT_BAD_SHARE :: 2e-3
 
 // --check: the training projection and its backward on the cloud's splats
 // (as cpu.train_splat_from_packed makes them, with quaternions of length
-// 0.5 to 1.5) for each camera, the blend's gradients random but fixed,
+// 0.5 to 1.5 and every other one made thin) for each camera, the blend's gradients random but fixed,
 // against the CPU.
 train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string) -> (all_ok: bool) {
 	if len(cloud) == 0 do return true
@@ -380,6 +385,9 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 	for i in 0 ..< n {
 		s := cpu.train_splat_from_packed(cloud[i * step])
 		s.rot *= 0.5 + 0.5 * f64(i % 3) // the normalisation's gradient
+		// one axis of every other splat 55 times shorter: the synthetic
+		// scene has no thin splats, a real capture many
+		if i % 2 == 0 do s.log_scale[i % 3] -= 4
 		params[i] = train_splat_32(s)
 	}
 	rng := rand.create(41)
@@ -481,21 +489,53 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			v := ([^]f64)(&cpu_grads[i])
 			for gr, gi in GROUPS do for j in gr[0] ..< gr[1] do big[gi] = max(big[gi], abs(v[j]))
 		}
-		// backward, over the splats both call visible
+		// backward, over the splats both call visible. L2 per group of
+		// parameters; per splat as vectors (see TRAIN_PROJECT_GRAD_TOLERANCE)
+		JUDGED :: [4][2]int{{0, 3}, {3, 10}, {10, 11}, {11, 14}}
+		JUDGED_NAMES :: [4]string{"position", "shape", "opacity", "colour"}
+		judged :: proc(g: cpu.Train_Grad, q_len: f64) -> (v: [14]f64) {
+			g := g
+			for j in 0 ..< 14 do v[j] = ([^]f64)(&g)[j]
+			for j in 6 ..< 10 do v[j] *= q_len
+			return
+		}
+		norm :: proc(v: []f64) -> (n: f64) {
+			for x in v do n += x * x
+			return math.sqrt(n)
+		}
+		jbig: [4]f64
+		for i in 0 ..< n {
+			if gcull[i] != 0 do continue
+			sp := params[i]
+			ql := math.sqrt(f64(sp.rot[0] * sp.rot[0] + sp.rot[1] * sp.rot[1] + sp.rot[2] * sp.rot[2] + sp.rot[3] * sp.rot[3]))
+			w := judged(cpu_grads[i], ql)
+			for gr, gi in JUDGED do jbig[gi] = max(jbig[gi], norm(w[gr[0]:gr[1]]))
+		}
 		diff2, ref2: [5]f64
 		bad := 0
+		bad_by: [4]int
 		for i in 0 ..< n {
 			if gcull[i] != 0 do continue
 			if _, c := cpu.project_train(train_splat_64(params[i]), cam); c != .Visible do continue
 			gg := train_splat_64(ggrad[i])
 			got := ([^]f64)(&gg)
 			want := ([^]f64)(&cpu_grads[i])
-			splat_bad := false
 			for gr, gi in GROUPS do for j in gr[0] ..< gr[1] {
 				d := abs(got[j] - want[j])
 				diff2[gi] += d * d
 				ref2[gi] += want[j] * want[j]
-				if d / max(abs(want[j]), 1e-3 * big[gi], 1e-30) > TRAIN_PROJECT_GRAD_TOLERANCE do splat_bad = true
+			}
+			sp := params[i]
+			ql := math.sqrt(f64(sp.rot[0] * sp.rot[0] + sp.rot[1] * sp.rot[1] + sp.rot[2] * sp.rot[2] + sp.rot[3] * sp.rot[3]))
+			wv, gv := judged(cpu_grads[i], ql), judged(gg, ql)
+			splat_bad := false
+			for gr, gi in JUDGED {
+				dv: [14]f64
+				for j in gr[0] ..< gr[1] do dv[j] = gv[j] - wv[j]
+				if norm(dv[gr[0]:gr[1]]) / max(norm(wv[gr[0]:gr[1]]), 1e-3 * jbig[gi], 1e-30) > TRAIN_PROJECT_GRAD_TOLERANCE {
+					bad_by[gi] += 1
+					splat_bad = true
+				}
 			}
 			if splat_bad do bad += 1
 		}
@@ -515,8 +555,9 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			names[ci], n, step, visible, cull_differ, worst_centre, worst_cov, worst_radius, worst_opacity, fwd_over, TRAIN_PROJECT_TOLERANCE, "ok" if fwd_ok else "MISMATCH",
 		)
 		fmt.printfln(
-			"check trainproj %-7s gradients vs cpu.project_train_backward: %d splats (%.3f%%) over %.0e relative; L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
+			"check trainproj %-7s gradients vs cpu.project_train_backward: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
 			names[ci], bad, 100 * f64(bad) / share, TRAIN_PROJECT_GRAD_TOLERANCE,
+			JUDGED_NAMES[0], bad_by[0], JUDGED_NAMES[1], bad_by[1], JUDGED_NAMES[2], bad_by[2], JUDGED_NAMES[3], bad_by[3],
 			GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], GROUP_NAMES[4], l2[4], "ok" if back_ok else "MISMATCH",
 		)
 	}
