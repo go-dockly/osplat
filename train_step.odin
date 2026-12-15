@@ -437,7 +437,8 @@ train_step_set :: proc(g: ^Gpu, st: ^Train_Step_Gpu, cam: cpu.Project_Camera, ba
 // With a Train_Fit, the loss (train_fit.odin) writes dL/dC after the
 // forward pass, and Adam updates the parameters after the projection's
 // backward.
-train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^Train_Fit = nil) {
+// forward_only: the image alone, up to the forward pass (no times resolved).
+train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^Train_Fit = nil, forward_only := false) {
 	writes: wgpu.PassTimestampWrites
 	begin :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, which: Step_Pass, writes: ^wgpu.PassTimestampWrites) -> wgpu.ComputePassEncoder {
 		desc := wgpu.ComputePassDescriptor{label = "train step"}
@@ -502,6 +503,7 @@ train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^T
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, st.tiles_x, st.tiles_y, 1)
 	end(pass)
 
+	if forward_only do return
 	if fit != nil do train_loss_encode(fit, enc)
 
 	wgpu.CommandEncoderClearBuffer(enc, st.tp.blend_grads, 0, u64(st.n) * GRAD_FLOATS * 4)

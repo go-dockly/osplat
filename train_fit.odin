@@ -425,8 +425,7 @@ train_fit_destroy :: proc(f: ^Train_Fit) {
 }
 
 // view k's target into the loss's
-@(private = "file")
-fit_target :: proc(enc: wgpu.CommandEncoder, targets: wgpu.Buffer, f: ^Train_Fit, k: int) {
+train_fit_target :: proc(enc: wgpu.CommandEncoder, targets: wgpu.Buffer, f: ^Train_Fit, k: int) {
 	px := u64(f.w * f.h)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, targets, u64(k) * px * 16, f.target, 0, px * 16)
 }
@@ -487,7 +486,7 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 	}
 
 	// Each view's loss against its own target at the splats that drew it: zero.
-	// The target goes the fit's way (fit_target), so a target taken for the
+	// The target goes the fit's way (train_fit_target), so a target taken for the
 	// wrong view, or from the wrong place, fails here; the fit itself would
 	// still lower a loss against any image.
 	zero := wgpu.DeviceCreateBuffer(g.device, &{label = "fit zero losses", usage = {.CopyDst, .MapRead}, size = u64(max(K, 4)) * 4})
@@ -495,7 +494,7 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 	for c, k in cams {
 		train_project_set_camera(g, &st.tp, c)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		fit_target(enc, targets, &f, k)
+		train_fit_target(enc, targets, &f, k)
 		train_step_encode(&st, enc)
 		train_loss_encode(&f, enc)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.loss_out, 0, zero, u64(k) * 4, 4)
@@ -557,7 +556,7 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		train_project_set_camera(g, &st.tp, cams[k])
 		train_fit_set_step(g, &f, s + 1)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		fit_target(enc, targets, &f, k)
+		train_fit_target(enc, targets, &f, k)
 		train_step_encode(&st, enc, &f)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.loss_out, 0, history, u64(s) * 4, 4)
 		switch s {
@@ -696,7 +695,7 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 			train_project_set_camera(g, &st.tp, cams[s % K])
 			train_fit_set_step(g, &f, s + 1)
 			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-			fit_target(enc, targets, &f, s % K)
+			train_fit_target(enc, targets, &f, s % K)
 			train_step_encode(&st, enc, &f)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.resolve, 0, trb, 0, 2 * len(Step_Pass) * 8)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, f.resolve, 0, trb, 2 * len(Step_Pass) * 8, 2 * len(Fit_Pass) * 8)

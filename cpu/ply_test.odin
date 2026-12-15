@@ -163,6 +163,14 @@ pack_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, drop, Drop.Not_Finite)
 	_, drop = pack_splat({scale = {0, math.inf_f32(1), 0}, rot = {1, 0, 0, 0}})
 	testing.expect_value(t, drop, Drop.Not_Finite)
+	// an infinite logit is an opacity: 1 kept (a .spz alpha of 255 decodes so), 0 transparent
+	p, drop = pack_splat({opacity = math.inf_f32(1), rot = {1, 0, 0, 0}})
+	testing.expect_value(t, drop, Drop.Kept)
+	testing.expect_value(t, unpack_color(p)[3], 1)
+	_, drop = pack_splat({opacity = math.inf_f32(-1), rot = {1, 0, 0, 0}})
+	testing.expect_value(t, drop, Drop.Transparent)
+	_, drop = pack_splat({opacity = math.nan_f32(), rot = {1, 0, 0, 0}})
+	testing.expect_value(t, drop, Drop.Not_Finite)
 	p, drop = pack_splat({rot = {0, 0, 0, 0}})
 	testing.expect_value(t, drop, Drop.Kept)
 	testing.expect_value(t, p.rot, [4]f16{0, 0, 0, 1}) // a zero quaternion becomes identity

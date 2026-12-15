@@ -12,6 +12,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strconv"
+import "core:slice"
 import "core:strings"
 import "core:time"
 
@@ -64,6 +65,7 @@ Options :: struct {
 	export:        string,   // --export: write the cut's records of the source to this .ply and quit
 	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
 	keep:          f32,      // share of the most important splats kept, 0 < keep <= 1
+	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
 	raster:        Raster_Variant, // the tile raster's batch and sub-tiles
 	bin:           Bin_Variant,    // where binning gets each splat's tiles
 	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
@@ -108,6 +110,9 @@ usage :: proc() {
   --export OUT     with --cut, --crop or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
+  --train N      repair what --keep left: N steps against renders of the capture before --keep
+                 from 56 views (every 8th held out to judge it), then open the viewer on the
+                 trained splats; with --export, write them (a 3DGS .ply, or .spz) and quit
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
   --bin MODE     folded (default: the project pass stored each splat's tiles) or count (binning works them out)
   --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit
@@ -116,7 +121,7 @@ usage :: proc() {
 }
 
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
-	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1, bin = .Folded}
+	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1, bin = .Folded, train = -1}
 	// A refusal names the flag and the value it took: the usage alone did
 	// not say which, and an empty shell variable makes a flag take the next
 	// flag as its value (--view $V --sweep 3 with V unset).
@@ -246,6 +251,10 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.keep = strconv.parse_f32(v) or_return
 			if !(o.keep > 0 && o.keep <= 1) do return o, false
+		case "--train":
+			v := next(args, &i) or_return
+			o.train = strconv.parse_int(v) or_return
+			if o.train < 0 do return o, false
 		case "-h", "--help":
 			flag = -1
 			return o, false
@@ -294,8 +303,9 @@ main :: proc() {
 
 	// Load first: a bad file should fail before a window opens, and the
 	// window should not sit frozen for the seconds a big file takes.
-	// --export reads the source itself: no load, no window
-	if opts.export != "" {
+	// --export reads the source itself: no load, no window (not with --train:
+	// then it writes the trained splats)
+	if opts.export != "" && opts.train < 0 {
 		if opts.cut.kind == .None && opts.crop == nil && opts.keep >= 1 {
 			fmt.eprintln("export: give what to keep with --cut, --crop or --keep")
 			os.exit(1)
@@ -306,6 +316,7 @@ main :: proc() {
 
 	cloud: []cpu.Packed_Splat
 	cloud_alloc: []cpu.Packed_Splat // what to free, when pruning took a part of it
+	train_full: []cpu.Packed_Splat  // --train: the splats before --keep
 	info: cpu.Load_Info
 	ground_y: f32 // the ground plane the cut is drawn on: the 5th percentile of height
 	default_heights := [2]f32{-1, 10}
@@ -359,6 +370,8 @@ main :: proc() {
 			}
 			if opts.crop != nil do kept = cpu.crop(kept, opts.crop)
 			cropped := len(kept)
+			// --train draws its targets from what --keep is about to compact away
+			if opts.train >= 0 && opts.keep < 1 do train_full = slice.clone(kept)
 			threshold: f32
 			if opts.keep < 1 do kept, threshold = cpu.keep_most(kept, opts.keep)
 			cloud = kept
@@ -390,7 +403,7 @@ main :: proc() {
 	glfw.WindowHint(glfw.CLIENT_API, glfw.NO_API) // wgpu owns the surface, no GL context
 	// checks only: no window to show (the checks draw into their own buffers)
 	checks_only := opts.check != {} && opts.seconds == 0 && opts.sweep == 0
-	if checks_only do glfw.WindowHint(glfw.VISIBLE, glfw.FALSE)
+	if checks_only || opts.train >= 0 do glfw.WindowHint(glfw.VISIBLE, glfw.FALSE)
 	window := glfw.CreateWindow(opts.width, opts.height, "splatview", nil, nil)
 	if window == nil {
 		fmt.eprintln("glfw: no window")
@@ -451,6 +464,33 @@ main :: proc() {
 	scene, scene_ok := grid_init(&g)
 	if !scene_ok do os.exit(1)
 	defer grid_destroy(&scene)
+
+	// --train: repair the kept splats, then write them (--export) or show them
+	if opts.train >= 0 && len(cloud) > 0 {
+		full := train_full if train_full != nil else cloud
+		if train_full == nil do fmt.println("train: nothing pruned, so the targets are these splats themselves")
+		art := [2]f32{f32(opts.art.x * opts.ss), f32(opts.art.y * opts.ss)}
+		trained, train_ok := train_run(&g, full, cloud, art, opts.train, opts.view)
+		delete(train_full)
+		train_full = nil
+		if !train_ok do os.exit(1)
+		defer delete(trained)
+		if opts.export != "" {
+			if !export_trained(trained, opts.export) do os.exit(1)
+			os.exit(0)
+		}
+		// as the loader packs a record: a splat trained under 1/255 opacity is dropped
+		k := 0
+		for p in trained {
+			packed, drop := cpu.pack_splat(cpu.raw_from_train(train_splat_64(p)))
+			if drop != .Kept do continue
+			cloud[k] = packed
+			k += 1
+		}
+		fmt.printfln("train: the viewer shows the %d trained splats (%d faded under 1/255 and left out)", k, len(cloud) - k)
+		cloud = cloud[:k]
+		glfw.ShowWindow(window)
+	}
 
 	splats: Splats
 	if len(cloud) > 0 {
@@ -1172,6 +1212,32 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 	timer_after_submit(timer)
 	wgpu.SurfacePresent(g.surface)
 	return .Presented
+}
+
+// --train with --export: the trained splats as a 3DGS .ply (SH degree 0);
+// for a .spz, that .ply beside it converted by ospz.
+export_trained :: proc(trained: []Train_Splat_32, dst: string) -> bool {
+	lower := strings.to_lower(dst, context.temp_allocator)
+	want_spz := strings.has_suffix(lower, ".spz")
+	ply := dst
+	if want_spz do ply = fmt.tprintf("%s.ply", strings.trim_suffix(strings.trim_suffix(dst, ".spz"), ".SPZ"))
+	s64 := make([]cpu.Train_Splat, len(trained))
+	defer delete(s64)
+	for p, i in trained do s64[i] = train_splat_64(p)
+	if err := cpu.write_train_ply(ply, s64); err != "" {
+		fmt.eprintfln("export: %s: %s", ply, err)
+		return false
+	}
+	fmt.printfln("export: %d trained splats -> %s", len(trained), os.get_absolute_path(ply, context.temp_allocator) or_else ply)
+	if want_spz {
+		n, serr := spz.ply_to_spz(ply, dst)
+		if serr != "" {
+			fmt.eprintfln("export: %s", serr)
+			return false
+		}
+		fmt.printfln("export: %d points -> %s", n, os.get_absolute_path(dst, context.temp_allocator) or_else dst)
+	}
+	return true
 }
 
 // Writes what the viewer keeps of the source (cut, crop, keep, the live cut)

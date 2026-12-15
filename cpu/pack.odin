@@ -49,7 +49,11 @@ pack_splat :: proc(r: Raw_Splat) -> (p: Packed_Splat, drop: Drop) {
 	for v in r.pos do if !is_finite(v) do return p, .Not_Finite
 	for v in r.scale do if !is_finite(v) do return p, .Not_Finite
 	for v in r.dc do if !is_finite(v) do return p, .Not_Finite
-	if !is_finite(r.opacity) do return p, .Not_Finite
+	// An infinite logit is an opacity of 1 or 0: ospz decodes a .spz alpha of
+	// 255 as inv_sigmoid(1) = +inf, and dropping it lost the most opaque
+	// splats of every .spz (230 of the horned lizard sample; more after
+	// training, which drives opacities up). Only NaN is broken.
+	if math.is_nan(r.opacity) do return p, .Not_Finite
 
 	a := sigmoid(r.opacity)
 	if a < 1.0 / 255.0 do return p, .Transparent
