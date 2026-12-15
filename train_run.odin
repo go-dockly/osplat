@@ -32,7 +32,6 @@ Train_Eval :: struct {
 	pairs: int, // the most tile pairs a view wanted
 }
 
-@(private = "file")
 submit_wait :: proc(g: ^Gpu, enc: wgpu.CommandEncoder, wait := false) {
 	c := wgpu.CommandEncoderFinish(enc, nil)
 	wgpu.QueueSubmit(g.queue, {c})
@@ -42,8 +41,8 @@ submit_wait :: proc(g: ^Gpu, enc: wgpu.CommandEncoder, wait := false) {
 }
 
 // The step's splats for each view in idx against their targets: PSNR (and
-// SSIM, from cpu.loss_l1_ssim) per view, averaged.
-@(private = "file")
+// SSIM, from cpu.loss_l1_ssim) per view, averaged. Also photos.odin's, one
+// photo at a time.
 train_eval :: proc(g: ^Gpu, st: ^Train_Step_Gpu, targets: wgpu.Buffer, views: []cpu.Project_Camera, idx: []int, ssim: bool) -> (e: Train_Eval) {
 	px := int(st.w * st.h)
 	size := u64(px) * 32 + 16
@@ -69,7 +68,7 @@ train_eval :: proc(g: ^Gpu, st: ^Train_Step_Gpu, targets: wgpu.Buffer, views: []
 		se: f64
 		for i in 0 ..< px {
 			for c in 0 ..< 3 {
-				img[i][c] = f64(a[i][c])
+				img[i][c] = clamp(f64(a[i][c]), 0, 1) // as the photo: a render over 1 shows as 1
 				tgt[i][c] = f64(b[i][c])
 				d := img[i][c] - tgt[i][c]
 				se += d * d

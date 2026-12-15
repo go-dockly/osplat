@@ -65,6 +65,10 @@ Options :: struct {
 	export:        string,   // --export: write the cut's records of the source to this .ply and quit
 	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
 	keep:          f32,      // share of the most important splats kept, 0 < keep <= 1
+	colmap:        string,   // --colmap: a COLMAP text model of the photos (cpu/colmap.odin)
+	photo_size:    int,      // --photo-size: the photos' long side for training (photos.odin)
+	photo_sh:      bool,     // --photo-sh: judge with the .ply's view-dependent colour too
+	photo_dump:    string,   // --photo-dump: write the worst, median and best photo here
 	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
 	raster:        Raster_Variant, // the tile raster's batch and sub-tiles
 	bin:           Bin_Variant,    // where binning gets each splat's tiles
@@ -96,7 +100,8 @@ usage :: proc() {
   --seconds S    quit after S seconds and print the frame-time summary
   --check [G,..] compare GPU stages with their CPU references, print one line each, then quit (keep
                  running with --seconds); groups: step and fit (the default), trainproj, train, tiles,
-                 view, all; a failing check prints its details and the exit code is 1
+                 view, all; colmap (with --colmap, needs no cloud); a failing check prints its details
+                 and the exit code is 1
   --verbose      every check's detail lines, and the set-up lines --check leaves out
   --draw MODE    tiles (default), gaussians, points or none: what is drawn of the splats
   --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)
@@ -113,6 +118,12 @@ usage :: proc() {
   --train N      repair what --keep left: N steps against renders of the capture before --keep
                  from 96 views (every 8th held out to judge it), then open the viewer on the
                  trained splats; with --export, write them (a 3DGS .ply, or .spz) and quit
+  --colmap DIR   the photos' COLMAP model (text, pinhole: the collector's recon/undistorted, or its
+                 sparse/0); with --check, check that our cameras see its points where COLMAP did;
+                 with --train 0, judge the cloud against the held-out photos (every 8th by name)
+  --photo-size N the photos' long side for training, default 1920 (Brush's --max-resolution)
+  --photo-sh     with --train 0: also judge with the .ply's view-dependent colour (SH 1 to 3)
+  --photo-dump DIR  with --train 0: write the worst, median and best photo, render beside photo
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
   --bin MODE     folded (default: the project pass stored each splat's tiles) or count (binning works them out)
   --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit
@@ -155,7 +166,7 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 					o.check = gs
 					i += 1
 				} else if !strings.has_prefix(v, "-") && !strings.contains_any(v, "/.") {
-					fmt.eprintfln("splatview: --check: %q is not a group (view, tiles, train, trainproj, step, fit, all; comma-separated)", v)
+					fmt.eprintfln("splatview: --check: %q is not a group (view, tiles, train, trainproj, step, fit, colmap, all; comma-separated)", v)
 					flag = -1
 					return o, false
 				}
@@ -251,6 +262,16 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.keep = strconv.parse_f32(v) or_return
 			if !(o.keep > 0 && o.keep <= 1) do return o, false
+		case "--colmap":
+			o.colmap = next(args, &i) or_return
+		case "--photo-sh":
+			o.photo_sh = true
+		case "--photo-dump":
+			o.photo_dump = next(args, &i) or_return
+		case "--photo-size":
+			v := next(args, &i) or_return
+			o.photo_size = strconv.parse_int(v) or_return
+			if o.photo_size < 16 do return o, false
 		case "--train":
 			v := next(args, &i) or_return
 			o.train = strconv.parse_int(v) or_return
@@ -300,6 +321,21 @@ main :: proc() {
 	}
 	check_verbose = opts.verbose
 	print_setup = opts.check == {} || opts.verbose
+
+	// The photos' cameras: a CPU check, before any file or window. --colmap
+	// with --check adds it; --check colmap alone needs no cloud.
+	if opts.colmap != "" && opts.check != {} do opts.check += {.Colmap}
+	if .Colmap in opts.check {
+		if opts.colmap == "" {
+			fmt.eprintln("splatview: --check colmap needs --colmap DIR")
+			os.exit(2)
+		}
+		check_begin()
+		check_done("colmap", colmap_check(opts.colmap))
+		if opts.check == {.Colmap} {
+			os.exit(0 if check_summary(opts.check) else 1)
+		}
+	}
 
 	// Load first: a bad file should fail before a window opens, and the
 	// window should not sit frozen for the seconds a big file takes.
@@ -398,6 +434,7 @@ main :: proc() {
 		fmt.eprintln("glfw: init failed")
 		os.exit(1)
 	}
+	glfw_ready = true
 	defer glfw.Terminate()
 
 	glfw.WindowHint(glfw.CLIENT_API, glfw.NO_API) // wgpu owns the surface, no GL context
@@ -464,6 +501,20 @@ main :: proc() {
 	scene, scene_ok := grid_init(&g)
 	if !scene_ok do os.exit(1)
 	defer grid_destroy(&scene)
+
+	// --colmap with --train 0: the cloud against the photos (photos.odin)
+	if opts.colmap != "" && opts.train >= 0 && len(cloud) > 0 {
+		if opts.train > 0 {
+			fmt.eprintln("photos: training on the photos is the next patch; --train 0 judges against them")
+			os.exit(2)
+		}
+		size := opts.photo_size if opts.photo_size > 0 else PHOTO_SIZE_DEFAULT
+		if opts.photo_sh && !source_is_ply {
+			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")
+			os.exit(2)
+		}
+		os.exit(0 if photo_judge(&g, cloud, opts.colmap, size, info.extent, opts.path if opts.photo_sh else "", opts.photo_dump) else 1)
+	}
 
 	// --train: repair the kept splats, then write them (--export) or show them
 	if opts.train >= 0 && len(cloud) > 0 {

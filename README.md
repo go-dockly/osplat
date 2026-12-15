@@ -624,15 +624,55 @@ The home capture's `--keep 0.5` export (4.06 M), repaired at `--keep 0.35` (1.42
 
 Next (step 2, stage 6): photos with COLMAP's poses (the capture's 676 drone images), and densification.
 
+## Photos' cameras (`--colmap`)
+
+Stage 6 starts here: `cpu/colmap.odin` reads the COLMAP model the collector (go-dockly/missions, `cmd/collector`) leaves in `recon/undistorted`: text, in `sparse/0`, aligned (up and metres, take-off at y = 0) and undistorted, so every camera is a pinhole. `--colmap` takes that folder or the model folder itself. Another camera model is refused: its photos still have lens distortion, and training does not undo it.
+
+- **Frames**: COLMAP's world is the `.ply`'s (RDF) and so are its cameras; the viewer's are RUB. Both turn by C = diag(1, -1, -1), as `pack.odin` turns the splats, so a photo's pose (R, t) becomes the view (C R C | C t).
+- **Pixels**: COLMAP's pinhole puts a pixel's centre at its index + 0.5, as the blend does. `cpu.colmap_proj` puts fx, fy, cx and cy into the projection, for the photo at any size; the principal point's offset from the middle goes in the third column (zero for the collector's cameras: home's is 3750 x 2109, f 2811.74, centre 1875, 1054.5).
+
+`--check colmap --colmap DIR` needs no cloud and no window: every point COLMAP triangulated goes through our view and projection of every photo that saw it, and must land where COLMAP saw it. It passes when our mean error is within 5% (plus 0.02 px) of the mean COLMAP reports for the same observations and the signed mean of the differences (an offset; noise averages out) is under 0.1 px in x and y: no limit in pixels, since that is the model's quality, not the conversion's. Photos whose own mean is over 4 px are counted as badly posed (training will leave them out). Home's 676 photos: 1.38 M observations, ours 1.415 px against COLMAP's 1.431 (COLMAP's are from before undistortion), median 1.0 px; one photo, `dji_0006_ee81d53d_000401.jpg`, at 26 px. `cpu/colmap_test.odin` builds a model the way COLMAP does, without colmap.odin's conversion, and shows the check fail without the flip (every point behind its camera), with the rotation transposed (median 675 px) and with the principal point half a pixel off (mean 0.74 px against COLMAP's 0.29; also under noise like home's). With `--check` and `--colmap` together, the colmap check joins the others.
+
+```
+./splatview --check colmap --colmap ~/odin/commandos_missions/missions/home/recon/undistorted
+```
+
+## Judging against the photos (`--colmap` with `--train 0`)
+
+`photos.odin`. The loaded cloud, rendered through training's step from every held-out photo's camera, against the photo: PSNR and SSIM as `--train`'s. It is the baseline that training on the photos must beat, and it shows which capture lines up with the photos at all.
+
+- **Photos**: the collector's undistorted ones, in `images/` beside the model's `sparse/`, read with `vendor:stb/image` and scaled so the long side is `--photo-size` (default 1920, Brush's `--max-resolution` default; home's 3750 x 2109 become 1920 x 1080), sRGB-correctly (`stb_image_resize2`). The projection follows the scale (`cpu.colmap_proj`).
+- **Held out**: every 8th by name, as `brush-splat --eval-split-every 8`; photos averaging over 4 px in the colmap check are left out as badly posed.
+- **Tile pairs**: a low drone photo of a dense capture wants more than the step's 4 a splat; the step is rebuilt with a quarter more than the most a photo wanted (`train_step_init`'s `pairs`), so no render is clipped.
+
+In the sandbox, against a scene and photos made without owgpu's code (`python3 tools/photo_scene.py OUT`, numpy and Pillow; a test fixture only, nothing of owgpu needs Python: isotropic splats, COLMAP's pinhole with the principal point off the middle, 3DGS's blend in numpy): 48.6 dB, SSIM 0.997 at the photos' size; the same splats in the wrong frame (y negated) 20.3 dB.
+
+Home's captures against its 85 held-out photos at 1920 x 1080, base colour only: the uncut Brush export `splat/export_30000.ply` (8.54 M) 18.83 dB, SSIM 0.636; `export_30000_cut.ply` 15.72 dB and `export_30000.aligned.ply` (cropped) 15.43 dB, their worst photo (`…_000436`, 6.5 dB) looking at what was cut away. The uncut export is in the photos' frame: Brush trained on the aligned model. 33 s for the 85, at most 21.5 M tile pairs a photo.
+
+**Diagnostics** (for a score under what the capture's trainer would reach):
+
+- `--photo-sh`: judges the render with the `.ply`'s view-dependent colour too (SH degrees 1 to 3, `cpu/sh.odin`, 3DGS's `eval_sh` + 0.5 clamped at 0; worked out per photo on the CPU for the camera's position in the file's frame): the capture as its trainer drew it, against base colour alone as sandtable draws it. The `.ply` must be loaded whole (no `--keep`, `--cut`, `--crop`). Fixture with SH degree 3 (`tools/photo_scene.py OUT sh`): 45.7 dB with SH, 20.6 base colour alone.
+- `--photo-dump DIR`: the worst, median and best photo as PNGs: the render, the render with SH (with `--photo-sh`), the photo, side by side.
+- Every run counts the splats in view that the clip planes cull (the far plane is `cpu.clip_planes`'s, 40 times the extent).
+
+Scores clip the render to 0..1 first, as a photo is: a colour over 1 (SH can give one) counts as 1. This applies to `--train`'s scores too; training's loss is unchanged.
+
+```
+./splatview --colmap ~/odin/commandos_missions/missions/home/recon/undistorted --train 0 $F
+```
+
 ## Code
 
 | File | Holds | Tests |
 |------|-------|-------|
-| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, pruning (crop and keep), the CPU references of the project pass, the radix sort, the soft draw and the raster's fragment count, training's blend and projection and their gradients, a whole training step (`cpu.train_step`), the loss (`cpu.loss_l1_ssim`) and Adam (`cpu.adam_step`), the orbit camera and the game camera (sandtable's controls, cull margin and re-sort rule), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
+| `cpu/` | everything that runs without a GPU: the `.ply` header parser and streaming loader, conversion and packing, pruning (crop and keep), the CPU references of the project pass, the radix sort, the soft draw and the raster's fragment count, training's blend and projection and their gradients, the COLMAP reader and the photos' cameras, a whole training step (`cpu.train_step`), the loss (`cpu.loss_l1_ssim`) and Adam (`cpu.adam_step`), the orbit camera and the game camera (sandtable's controls, cull margin and re-sort rule), look-at, WebGPU projections (clip depth 0..1, x/y identical to raylib's), sandtable's clip planes, frame-time statistics | `odin test cpu` |
 | `gpu.odin` | instance, adapter, limits, features, device, error callbacks, surface format and present mode | on the Mac |
 | `grid.odin` | the grid and axes: one pipeline, one uniform buffer | on the Mac |
 | `splats.odin` | the splat storage buffer and its upload; for now the point pipeline that draws the centres | on the Mac |
 | `check.odin` | `--check`'s groups, its quiet output and the summary line | |
+| `colmap_check.odin` | `--check colmap`: COLMAP's points through the photos' cameras | `--check colmap` |
+| `photos.odin` | the photos (load, scale, held out, badly posed) and `--train 0` against them; `--photo-sh`, `--photo-dump` | `--colmap --train 0` |
+| `cpu/sh.odin` | view-dependent colour (SH 1 to 3) read from a `.ply` and evaluated per camera, for judging only | `odin test cpu` |
 | `project.odin` | the project pass, the game camera's reproject kernel, GPU timing, `--check` | `--check` |
 | `game.odin` | the game camera's art target, the upscale over the window, the reproject check | `--check` |
 | `sort.odin` | the GPU radix sort and its check | `--check` |

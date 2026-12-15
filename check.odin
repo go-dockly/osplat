@@ -19,6 +19,7 @@ Check_Group :: enum {
 	Trainproj, // training's projection and its backward
 	Step,      // a whole training step against cpu.train_step, timed per pass
 	Fit,       // the loss and Adam against the CPU's, and a short fit whose loss must fall
+	Colmap,    // --colmap's photos: COLMAP's points through our view and projection, against where COLMAP saw them (CPU only)
 }
 Check_Groups :: bit_set[Check_Group]
 
@@ -29,6 +30,7 @@ CHECK_GROUP_NAMES := [Check_Group]string {
 	.Trainproj = "trainproj",
 	.Step      = "step",
 	.Fit       = "fit",
+	.Colmap    = "colmap",
 }
 
 // What a bare --check runs: the training step end to end and the fit (loss,
@@ -37,12 +39,16 @@ CHECK_GROUP_NAMES := [Check_Group]string {
 // shaders.
 CHECK_DEFAULT :: Check_Groups{.Step, .Fit}
 
+// What "all" runs: every group that needs no more than the capture. colmap
+// needs --colmap, and joins any --check when that is given.
+CHECK_ALL :: ~Check_Groups{} - {.Colmap}
+
 // "step,train", or "all"; false if any name is not a group
 parse_check_groups :: proc(s: string) -> (groups: Check_Groups, ok: bool) {
 	if s == "" do return {}, false
 	for name in strings.split(s, ",", context.temp_allocator) {
 		if name == "all" {
-			groups = ~Check_Groups{}
+			groups += CHECK_ALL
 			continue
 		}
 		found := false
@@ -65,6 +71,9 @@ check_state: struct {
 }
 
 check_verbose: bool
+// check_done lets the window's events through once glfw is up; the colmap
+// check runs before it is
+glfw_ready: bool
 // the set-up lines (bounds, limits, surface, upload): left out under
 // --check without --verbose
 print_setup := true
@@ -103,7 +112,7 @@ check_done :: proc(label: string, ok: bool) {
 	for l in check_state.headlines do delete(l)
 	clear(&check_state.lines)
 	clear(&check_state.headlines)
-	glfw.PollEvents()
+	if glfw_ready do glfw.PollEvents()
 }
 
 // One line for the whole run; true if every check passed.

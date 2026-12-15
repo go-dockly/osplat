@@ -124,7 +124,7 @@ ply_parse_header :: proc(data: []u8) -> (h: Ply_Header, err: Ply_Error, detail: 
 	return h, .None, ""
 }
 
-@(private = "file")
+@(private = "package")
 type_size :: proc(t: string) -> (size: int, is_float: bool) {
 	switch t {
 	case "char", "uchar", "int8", "uint8":       return 1, false

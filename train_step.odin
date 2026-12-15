@@ -303,13 +303,16 @@ train_step_capacity :: proc(g: ^Gpu, n: u32) -> u32 {
 }
 
 // n splats, a w x h image. The parameters go to st.tp.params, dL/dC to
-// st.tb.dl_dc; the gradients come out in st.tp.grads.
-train_step_init :: proc(g: ^Gpu, n, w, h: u32) -> (st: Train_Step_Gpu, ok: bool) {
+// st.tb.dl_dc; the gradients come out in st.tp.grads. pairs: the tile pairs
+// to hold, when a view is known to want more than train_step_capacity gives
+// (photos.odin grows it); 0: train_step_capacity.
+train_step_init :: proc(g: ^Gpu, n, w, h: u32, pairs: u32 = 0) -> (st: Train_Step_Gpu, ok: bool) {
 	if !g.has_float_atomics do return st, false
 	st.n, st.w, st.h = n, w, h
 	st.tiles_x = (w + cpu.TILE - 1) / cpu.TILE
 	st.tiles_y = (h + cpu.TILE - 1) / cpu.TILE
 	st.capacity = train_step_capacity(g, n)
+	if pairs > 0 do st.capacity = u32(min(u64(pairs), g.limits.maxStorageBufferBindingSize / 4))
 	nn := u64(n)
 	cap_ := u64(st.capacity)
 	n_tiles := st.tiles_x * st.tiles_y
