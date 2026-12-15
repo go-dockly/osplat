@@ -61,7 +61,7 @@ train_ply_round_trip :: proc(t: ^testing.T) {
 train_views_frame_the_centre :: proc(t: ^testing.T) {
 	center := Vec3{1, 2, -3}
 	views, names := train_views(center, 20, {448, 256}, context.temp_allocator)
-	testing.expect_value(t, len(views), 56)
+	testing.expect_value(t, len(views), 96)
 	testing.expect_value(t, len(names), len(views))
 	for v, i in views {
 		testing.expect_value(t, v.screen, [2]f32{448, 256})

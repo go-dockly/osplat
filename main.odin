@@ -111,7 +111,7 @@ usage :: proc() {
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --train N      repair what --keep left: N steps against renders of the capture before --keep
-                 from 56 views (every 8th held out to judge it), then open the viewer on the
+                 from 96 views (every 8th held out to judge it), then open the viewer on the
                  trained splats; with --export, write them (a 3DGS .ply, or .spz) and quit
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
   --bin MODE     folded (default: the project pass stored each splat's tiles) or count (binning works them out)

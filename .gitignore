@@ -1,2 +1,4 @@
 # odin build . -out:splatview
 splatview
+*.ply
+*.spz

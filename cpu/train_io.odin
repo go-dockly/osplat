@@ -55,31 +55,35 @@ write_train_ply :: proc(path: string, splats: []Train_Splat) -> string {
 
 TRAIN_VIEW_HOLD_OUT :: 8 // every 8th view is held out of training
 
-// The views a pruned capture is repaired from, all rendering `screen`:
-// sandtable's game camera at its framing and closer (12 azimuths at view
-// heights of 0.5 and 0.3 of the framing), and an orbit ring round the
-// centre (16 yaws at two pitches). Every TRAIN_VIEW_HOLD_OUT-th is held out
-// to judge the repair.
+// The views a pruned capture is repaired from, all rendering `screen`: 96,
+// round `center`. sandtable's game camera at three view heights, 16
+// azimuths each, and an orbit ring at three pitches, 16 yaws each. The game
+// heights are 0.6, 1 and 1.6 times H = 0.85 extent: H is --view's height
+// when train_run frames on it (the zoom-in end, then a closer and a wider
+// view), and the orbit stands 1.6 extents off. Every
+// TRAIN_VIEW_HOLD_OUT-th is held out to judge the repair. (Two heights,
+// two pitches and 12 azimuths, 56 views, left the home capture's training
+// views at 39.8 dB and the held-out ones at 33.9.)
 train_views :: proc(center: Vec3, extent: f32, screen: [2]f32, allocator := context.allocator) -> (views: []Project_Camera, names: []string) {
 	vs := make([dynamic]Project_Camera, allocator)
 	ns := make([dynamic]string, allocator)
 	gc := game_frame(center, extent)
-	base := gc.view_height
-	for h in ([]f32{0.5, 0.3}) do for a in 0 ..< 12 {
+	H := 0.85 * extent
+	for k in ([]f32{0.6, 1, 1.6}) do for a in 0 ..< 16 {
 		c := gc
-		c.view_height = base * h
-		game_turn(&c, f32(a) * 30)
+		c.view_height = H * k
+		game_turn(&c, f32(a) * 22.5)
 		append(&vs, game_camera(c, screen, screen, extent))
-		append(&ns, fmt.aprintf("game %.1f %3d°", h, a * 30, allocator = allocator))
+		append(&ns, fmt.aprintf("game %.1f H %5.1f°", k, f32(a) * 22.5, allocator = allocator))
 	}
 	o := orbit_frame(center, extent)
 	near, far := clip_planes(extent, false, 0)
-	for pitch in ([]f32{0.15, 0.5}) do for k in 0 ..< 16 {
+	for pitch in ([]f32{0.15, 0.5, 0.9}) do for k in 0 ..< 16 {
 		v := o
 		v.pitch = pitch
 		v.yaw = f32(k) * 2 * math.PI / 16
 		append(&vs, Project_Camera{view = orbit_view(v), proj = perspective(o.fovy_deg, screen.x / screen.y, near, far), screen = screen, near = near, far = far})
-		append(&ns, fmt.aprintf("orbit %.2f %3d°", pitch, k * 360 / 16, allocator = allocator))
+		append(&ns, fmt.aprintf("orbit %.2f %5.1f°", pitch, f32(k) * 22.5, allocator = allocator))
 	}
 	return vs[:], ns[:]
 }

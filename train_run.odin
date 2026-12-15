@@ -1,7 +1,7 @@
 package main
 
 // --train N: prune and repair. Targets are rendered from the capture before
-// --keep (after --cut and --crop) for cpu.train_views' 56 views at the game
+// --keep (after --cut and --crop) for cpu.train_views' 96 views at the game
 // camera's art size, round sandtable's --view or the capture's middle; the kept splats are then trained against them for N
 // steps (train_step_encode with a Train_Fit: loss and Adam), each step one
 // training view, the views shuffled every round. The position's rate falls
@@ -100,8 +100,8 @@ train_run :: proc(g: ^Gpu, full, pruned: []cpu.Packed_Splat, screen: [2]f32, ste
 		fmt.eprintfln("train: %d splats need %d MiB in one binding; the adapter binds %d MiB", max(len(full), len(pruned)), max(len(full), len(pruned)) * 64 >> 20, g.limits.maxStorageBufferBindingSize >> 20)
 		return nil, false
 	}
-	// The region the views frame: sandtable's view when given (its target,
-	// its height and 0.6 of it as the game views' two heights); else the
+	// The region the views frame: sandtable's view when given (its target;
+	// its height H, cpu.train_views' game heights 0.6, 1 and 1.6 H); else the
 	// middle quartiles of the full capture, twice their extent. Not the
 	// viewer's 2nd to 98th percentiles: a capture with its surroundings
 	// spans 95 m round a 0.9 m lizard there, and views from outside see
