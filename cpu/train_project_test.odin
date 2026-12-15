@@ -1,0 +1,279 @@
+package cpu
+
+import "core:hash"
+import "core:log"
+import "core:math"
+import "core:math/rand"
+import "core:slice"
+import "core:testing"
+
+@(private = "file")
+look_camera :: proc(eye, target: Vec3, screen: [2]f32, ortho_half_h: f32 = 0) -> Project_Camera {
+	cam := Project_Camera{view = look_at(eye, target, {0, 1, 0}), screen = screen, near = 0.1, far = 100}
+	if ortho_half_h > 0 {
+		half_w := ortho_half_h * screen.x / screen.y
+		cam.proj = ortho(-half_w, half_w, -ortho_half_h, ortho_half_h, cam.near, cam.far)
+		cam.ortho = true
+	} else {
+		cam.proj = perspective(40, screen.x / screen.y, cam.near, cam.far)
+	}
+	return cam
+}
+
+@(private = "file")
+random_quat :: proc() -> [4]f64 {
+	for {
+		q := [4]f64{rand.float64_range(-1, 1), rand.float64_range(-1, 1), rand.float64_range(-1, 1), rand.float64_range(-1, 1)}
+		l := math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+		if l > 0.3 && l < 1 do return q / l
+	}
+}
+
+@(private = "file")
+random_train_splat :: proc(box: f64, scale_lo, scale_hi: f64, logit_lo, logit_hi: f64) -> Train_Splat {
+	q := random_quat() * rand.float64_range(0.5, 2) // unnormalised on purpose
+	return {
+		pos           = {rand.float64_range(-box, box), rand.float64_range(-box, box), rand.float64_range(-box, box)},
+		log_scale     = {math.ln(rand.float64_range(scale_lo, scale_hi)), math.ln(rand.float64_range(scale_lo, scale_hi)), math.ln(rand.float64_range(scale_lo, scale_hi))},
+		rot           = q,
+		opacity_logit = rand.float64_range(logit_lo, logit_hi),
+		colour        = {rand.float64(), rand.float64(), rand.float64()},
+	}
+}
+
+@(private = "file")
+test_cameras :: proc() -> [3]Project_Camera {
+	return {
+		look_camera({1, 2, 10}, {0, 0, 0}, {1280, 720}),
+		look_camera({1, 2, 10}, {0, 0, 0}, {1280, 720}, 6),
+		game_camera(game_frame({0, 0, 0}, 12), {896, 512}, {1280, 720}, 12),
+	}
+}
+
+@(private = "file")
+CAMERA_NAMES := [3]string{"perspective", "orthographic", "game"}
+
+// From a packed splat, the training projection is project_splat's. The packed
+// quaternion is f16 and not quite unit; project_splat uses it as it is and
+// training normalises it, which moves the conic by up to about 1e-3.
+@(test)
+train_projection_is_project_splat :: proc(t: ^testing.T) {
+	rng := rand.create(21)
+	context.random_generator = rand.default_random_generator(&rng)
+	for cam, ci in test_cameras() {
+		compared, cull_differ := 0, 0
+		worst_centre, worst_conic, worst_radius: f64
+		for _ in 0 ..< 3000 {
+			q := random_quat()
+			sc := [3]f32{rand.float32_range(0.01, 0.6), rand.float32_range(0.01, 0.6), rand.float32_range(0.01, 0.6)}
+			p := Packed_Splat {
+				pos   = {rand.float32_range(-7, 7), rand.float32_range(-3, 3), rand.float32_range(-7, 7)},
+				rgba  = rand.uint32() & 0xffffff | u32(1 + rand.int_max(254)) << 24,
+				rot   = {f16(q[0]), f16(q[1]), f16(q[2]), f16(q[3])},
+				scale = {f16(sc[0]), f16(sc[1]), f16(sc[2]), 0},
+			}
+			want, wc := project_splat(p, cam)
+			got, gc := project_train(train_splat_from_packed(p), cam)
+			if wc != gc {
+				cull_differ += 1
+				continue
+			}
+			if wc != .Visible do continue
+			compared += 1
+			w := blend_splat_from_projected(want, cam.screen)
+			worst_centre = max(worst_centre, abs(got.centre.x - w.centre.x), abs(got.centre.y - w.centre.y))
+			// the covariance, the conic's inverse: a thin splat's conic is ill-conditioned
+			cg, cw := conic_to_cov(got.conic), conic_to_cov(w.conic)
+			big := max(cw[0], cw[2])
+			for k in 0 ..< 3 do worst_conic = max(worst_conic, abs(cg[k] - cw[k]) / big)
+			worst_radius = max(worst_radius, abs(got.radius - w.radius) / w.radius)
+			testing.expect(t, abs(got.opacity - w.opacity) < 1e-6 && abs(got.colour.r - w.colour.r) + abs(got.colour.g - w.colour.g) + abs(got.colour.b - w.colour.b) < 1e-6, "opacity and colour as packed")
+		}
+		log.infof("%s: %d compared, culls differ %d; worst centre %.2g px, covariance %.2g, radius %.2g (relative)", CAMERA_NAMES[ci], compared, cull_differ, worst_centre, worst_conic, worst_radius)
+		testing.expectf(t, compared > 1000, "%s: only %d visible", CAMERA_NAMES[ci], compared)
+		testing.expectf(t, cull_differ * 1000 <= compared, "%s: %d culls differ", CAMERA_NAMES[ci], cull_differ)
+		testing.expectf(t, worst_centre < 1e-2, "%s: centre %.3g px off", CAMERA_NAMES[ci], worst_centre)
+		testing.expectf(t, worst_conic < 5e-3 && worst_radius < 5e-3, "%s: covariance %.3g, radius %.3g off", CAMERA_NAMES[ci], worst_conic, worst_radius)
+	}
+}
+
+@(private = "file")
+conic_to_cov :: proc(c: [3]f64) -> [3]f64 {
+	det := c[0] * c[2] - c[1] * c[1]
+	return {c[2] / det, -c[1] / det, c[0] / det}
+}
+
+@(private = "file")
+TRAIN_NAMES := [TRAIN_PARAMS]string{"pos.x", "pos.y", "pos.z", "log_scale.x", "log_scale.y", "log_scale.z", "rot.x", "rot.y", "rot.z", "rot.w", "opacity_logit", "colour.r", "colour.g", "colour.b"}
+
+@(private = "file")
+FD_TOLERANCE :: 1e-5
+
+// |a - n| relative to the larger of the two, or to a thousandth of the
+// largest gradient around for the ones near zero.
+@(private = "file")
+fd_error :: proc(a, n, scale: f64) -> f64 {
+	return abs(a - n) / max(abs(a), abs(n), 1e-3 * scale, 1e-300)
+}
+
+// Projection alone: with random upstream gradients g on the blend's inputs,
+// L = g · project_train(s), and project_train_backward(s, g) is dL/ds.
+@(test)
+train_projection_gradients :: proc(t: ^testing.T) {
+	rng := rand.create(22)
+	context.random_generator = rand.default_random_generator(&rng)
+	cams := test_cameras()
+	cams[0] = look_camera({0.5, 1, 3}, {0, 0, 0}, {64, 48}) // close: large off-axis terms
+	for cam, ci in cams {
+		checked, skipped := 0, 0
+		worst: f64
+		for _ in 0 ..< 40 {
+			s := random_train_splat(1.5, 0.02, 0.8, -3, 3)
+			if _, c := project_train(s, cam); c != .Visible do continue
+			g := Blend_Grad{}
+			for j in 0 ..< BLEND_PARAMS do ([^]f64)(&g)[j] = rand.float64_range(-1, 1)
+			loss :: proc(s: Train_Splat, cam: Project_Camera, g: Blend_Grad) -> (l: f64, cull: Cull) {
+				b: Blend_Splat
+				g := g
+				b, cull = project_train(s, cam)
+				for j in 0 ..< BLEND_PARAMS do l += ([^]f64)(&b)[j] * ([^]f64)(&g)[j]
+				return
+			}
+			grad := project_train_backward(s, cam, g)
+			scale: f64
+			for j in 0 ..< TRAIN_PARAMS do scale = max(scale, abs(([^]f64)(&grad)[j]))
+			for j in 0 ..< TRAIN_PARAMS {
+				p := &([^]f64)(&s)[j]
+				v := p^
+				step := 1e-6 * max(1, abs(v))
+				p^ = v + step
+				lp, cp := loss(s, cam, g)
+				p^ = v - step
+				lm, cm := loss(s, cam, g)
+				p^ = v
+				if cp != .Visible || cm != .Visible {
+					skipped += 1
+					continue
+				}
+				checked += 1
+				n := (lp - lm) / (2 * step)
+				a := ([^]f64)(&grad)[j]
+				err := fd_error(a, n, scale)
+				worst = max(worst, err)
+				testing.expectf(t, err <= FD_TOLERANCE, "%s: %s: backward %.9g, finite difference %.9g", CAMERA_NAMES[ci], TRAIN_NAMES[j], a, n)
+			}
+		}
+		log.infof("projection %s: %d parameters checked, %d skipped, worst relative error %.2g", CAMERA_NAMES[ci], checked, skipped, worst)
+		testing.expectf(t, checked > 200 && skipped * 50 <= checked, "%s: %d checked, %d skipped", CAMERA_NAMES[ci], checked, skipped)
+	}
+}
+
+@(private = "file")
+Train_Scene :: struct {
+	splats:  []Train_Splat,
+	cam:     Project_Camera,
+	bg:      [3]f64,
+	weights: [][3]f64,
+}
+
+// Project, sort far to near by view depth, blend. The structure hash covers
+// the culls, the order and the blend's hard decisions.
+@(private = "file")
+train_render :: proc(sc: Train_Scene) -> (img: [][3]f64, px: []Blend_Pixel, blend: []Blend_Splat, order: []u32, structure: u64) {
+	n := len(sc.splats)
+	blend = make([]Blend_Splat, n, context.temp_allocator)
+	depth := make([]f64, n, context.temp_allocator)
+	visible := make([dynamic]u32, 0, n, context.temp_allocator)
+	culls := make([]u8, n, context.temp_allocator)
+	for s, i in sc.splats {
+		c: Cull
+		blend[i], c = project_train(s, sc.cam)
+		culls[i] = u8(c)
+		if c != .Visible do continue
+		v := sc.cam.view * [4]f32{f32(s.pos.x), f32(s.pos.y), f32(s.pos.z), 1}
+		depth[i] = f64(v.z) // more negative: farther
+		append(&visible, u32(i))
+	}
+	order = visible[:]
+	context.user_ptr = &depth
+	slice.stable_sort_by(order, proc(a, b: u32) -> bool {
+		d := (^[]f64)(context.user_ptr)^
+		return d[a] < d[b]
+	})
+	w, h := int(sc.cam.screen.x), int(sc.cam.screen.y)
+	img, px = blend_forward(blend, order, w, h, sc.bg, ALPHA_MAX_TRAIN, context.temp_allocator)
+	structure = blend_structure(blend, order, px, w, ALPHA_MAX_TRAIN)
+	structure ~= hash.fnv64a(culls) * 31
+	structure ~= hash.fnv64a(slice.to_bytes(order)) * 17
+	return
+}
+
+@(private = "file")
+train_loss :: proc(sc: Train_Scene) -> (l: f64, structure: u64) {
+	img, _, _, _, st := train_render(sc)
+	for c, i in img do l += c.x * sc.weights[i].x + c.y * sc.weights[i].y + c.z * sc.weights[i].z
+	return l, st
+}
+
+// End to end: L = Σ w · blend(project(splats)) on a 16 x 16 image, every
+// parameter of every splat against a central difference; the blend's and
+// the projection's backward chained.
+@(test)
+train_end_to_end_gradients :: proc(t: ^testing.T) {
+	cams := [2]Project_Camera{look_camera({0.6, 0.8, 4}, {0, 0, 0}, {16, 16}), look_camera({0.6, 0.8, 4}, {0, 0, 0}, {16, 16}, 1.5)}
+	for cam, ci in cams {
+		checked, skipped: int
+		worst: f64
+		for seed in 0 ..< 6 {
+			rng := rand.create(u64(3000 + seed))
+			context.random_generator = rand.default_random_generator(&rng)
+			sc := Train_Scene {
+				splats  = make([]Train_Splat, 7, context.temp_allocator),
+				cam     = cam,
+				bg      = {0.2, 0.3, 0.4},
+				weights = make([][3]f64, 16 * 16, context.temp_allocator),
+			}
+			for &s in sc.splats do s = random_train_splat(1, 0.1, 0.5, -1, 3)
+			for &wt in sc.weights do wt = {rand.float64_range(-1, 1), rand.float64_range(-1, 1), rand.float64_range(-1, 1)}
+
+			_, px, blend, order, s0 := train_render(sc)
+			bgrad := make([]Blend_Grad, len(sc.splats), context.temp_allocator)
+			blend_backward(blend, order, 16, 16, sc.bg, ALPHA_MAX_TRAIN, px, sc.weights, bgrad)
+			grads := make([]Train_Grad, len(sc.splats), context.temp_allocator)
+			scale: f64
+			for s, i in sc.splats {
+				grads[i] = project_train_backward(s, cam, bgrad[i])
+				for j in 0 ..< TRAIN_PARAMS do scale = max(scale, abs(([^]f64)(&grads[i])[j]))
+			}
+			for si in 0 ..< len(sc.splats) do for j in 0 ..< TRAIN_PARAMS {
+				p := &([^]f64)(&sc.splats[si])[j]
+				v := p^
+				a := ([^]f64)(&grads[si])[j]
+				n: f64
+				found := false
+				for step := 1e-6 * max(1, abs(v)); step > 1e-10; step *= 0.1 {
+					p^ = v + step
+					lp, sp := train_loss(sc)
+					p^ = v - step
+					lm, sm := train_loss(sc)
+					p^ = v
+					if sp == s0 && sm == s0 {
+						n = (lp - lm) / (2 * step)
+						found = true
+						break
+					}
+				}
+				if !found {
+					skipped += 1
+					continue
+				}
+				checked += 1
+				err := fd_error(a, n, scale)
+				worst = max(worst, err)
+				testing.expectf(t, err <= FD_TOLERANCE, "%s seed %d: splat %d %s: backward %.9g, finite difference %.9g", CAMERA_NAMES[ci], seed, si, TRAIN_NAMES[j], a, n)
+			}
+		}
+		log.infof("end to end %s: %d parameters checked, %d skipped, worst relative error %.2g", CAMERA_NAMES[ci], checked, skipped, worst)
+		testing.expectf(t, checked > 300 && skipped * 50 <= checked, "%s: %d checked, %d skipped", CAMERA_NAMES[ci], checked, skipped)
+	}
+}

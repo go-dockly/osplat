@@ -1,0 +1,226 @@
+package cpu
+
+// Training's projection and its gradients, on the CPU: next step 2, stage 2.
+//
+// The forward is project_splat's maths (sandtable's vertex shader) in f64 on
+// training's parameters, ending in the Blend_Splat that cpu/blend.odin draws:
+//   q̂ = q / |q|, R = quat_mat(q̂), S = diag(exp(log_scale))
+//   M = R S, Σ = M Mᵀ, Σv = W Σ Wᵀ (W the view's upper 3 x 3)
+//   t = V (pos, 1), clip = P t, centre = ((x/w + 1) / 2 · width, (1 - y/w) / 2 · height)
+//   J = [[fx/tz, 0, -fx tx/tz²], [0, fy/tz, -fy ty/tz²]], or [[fx, 0, 0], [0, fy, 0]] orthographic
+//   cov = J Σv Jᵀ + 0.3 px², conic = cov⁻¹ (det clamped at 1e-6)
+//   radius = 3 sqrt(largest eigenvalue), clamped to 0.5..1024
+//   opacity = sigmoid(opacity_logit), colour as it is
+// with the same culls (behind, near/far, off screen with the margin). The cut
+// is not applied: training does not cut.
+//
+// Parameters are in the viewer's frame (RUB), quaternion x, y, z, w as
+// Packed_Splat holds it but unnormalised: the forward normalises, and the
+// gradient goes through the normalisation. Colour is the blend's colour
+// directly for now; view-dependent colour (SH) comes later and will add a
+// gradient to the position.
+//
+// No gradient flows through the hard decisions: the culls, the radius (the
+// blend's quad, a hard edge) and the det clamp. The opacity uses the exact
+// sigmoid (pack_splat saturates it at ±12 for packing only).
+//
+// project_train_backward recomputes the forward's intermediates instead of
+// keeping them, as the GPU kernel will.
+
+import "core:math"
+import "core:math/linalg"
+
+Train_Splat :: struct {
+	pos:           [3]f64, // metres, RUB
+	log_scale:     [3]f64, // ln of metres along the splat's axes
+	rot:           [4]f64, // x, y, z, w; any length but zero
+	opacity_logit: f64,
+	colour:        [3]f64,
+}
+
+// dL/d of each Train_Splat field, in the same order.
+Train_Grad :: Train_Splat
+TRAIN_PARAMS :: 14
+#assert(size_of(Train_Splat) == TRAIN_PARAMS * size_of(f64))
+
+@(private = "file")
+M3 :: matrix[3, 3]f64
+
+@(private = "file")
+M4 :: matrix[4, 4]f64
+
+// Everything the backward needs from the forward.
+@(private = "file")
+Train_Proj :: struct {
+	q:            [4]f64, // normalised
+	q_len:        f64,
+	R, M, Sv, W:  M3,
+	s:            [3]f64,
+	P, V:         M4,
+	t, clip:      [4]f64,
+	J:            matrix[2, 3]f64,
+	fx, fy:       f64,
+	c00, c01, c11: f64,
+	det:          f64,
+	det_clamped:  bool,
+}
+
+@(private = "file")
+to_m4 :: proc(m: Mat4) -> (r: M4) {
+	for i in 0 ..< 4 do for j in 0 ..< 4 do r[i, j] = f64(m[i, j])
+	return
+}
+
+@(private = "file")
+quat_mat_64 :: proc(q: [4]f64) -> M3 {
+	x, y, z, w := q[0], q[1], q[2], q[3]
+	return M3{
+		1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+		2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+		2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y),
+	}
+}
+
+train_sigmoid :: proc(x: f64) -> f64 {
+	return 1 / (1 + math.exp(-x))
+}
+
+// The training parameters of a packed splat, for checking against
+// project_splat: opacity 0 and 255 have no finite logit.
+train_splat_from_packed :: proc(p: Packed_Splat) -> Train_Splat {
+	c := unpack_color(p)
+	a := f64(c[3])
+	return {
+		pos           = {f64(p.pos.x), f64(p.pos.y), f64(p.pos.z)},
+		log_scale     = {math.ln(f64(p.scale[0])), math.ln(f64(p.scale[1])), math.ln(f64(p.scale[2]))},
+		rot           = {f64(p.rot[0]), f64(p.rot[1]), f64(p.rot[2]), f64(p.rot[3])},
+		opacity_logit = math.ln(a / (1 - a)),
+		colour        = {f64(c[0]), f64(c[1]), f64(c[2])},
+	}
+}
+
+@(private = "file")
+project_train_full :: proc(s: Train_Splat, cam: Project_Camera) -> (b: Blend_Splat, cull: Cull, k: Train_Proj) {
+	k.V = to_m4(cam.view)
+	k.P = to_m4(cam.proj)
+	k.t = k.V * [4]f64{s.pos.x, s.pos.y, s.pos.z, 1}
+	k.clip = k.P * k.t
+	if k.t.z >= -1e-4 || k.clip.w <= 0 do return b, .Behind, k
+	depth := k.clip.z / k.clip.w
+	if depth < 0 || depth > 1 do return b, .Near_Far, k
+
+	k.q_len = math.sqrt(s.rot[0] * s.rot[0] + s.rot[1] * s.rot[1] + s.rot[2] * s.rot[2] + s.rot[3] * s.rot[3])
+	k.q = s.rot / k.q_len
+	k.R = quat_mat_64(k.q)
+	for j in 0 ..< 3 do k.s[j] = math.exp(s.log_scale[j])
+	for i in 0 ..< 3 do for j in 0 ..< 3 do k.M[i, j] = k.R[i, j] * k.s[j]
+	sigma := k.M * linalg.transpose(k.M)
+	for i in 0 ..< 3 do for j in 0 ..< 3 do k.W[i, j] = k.V[i, j]
+	k.Sv = k.W * sigma * linalg.transpose(k.W)
+
+	screen := [2]f64{f64(cam.screen.x), f64(cam.screen.y)}
+	k.fx = k.P[0, 0] * screen.x * 0.5
+	k.fy = k.P[1, 1] * screen.y * 0.5
+	if cam.ortho {
+		k.J = {k.fx, 0, 0, 0, k.fy, 0}
+	} else {
+		tz := k.t.z
+		k.J = {k.fx / tz, 0, -k.fx * k.t.x / (tz * tz), 0, k.fy / tz, -k.fy * k.t.y / (tz * tz)}
+	}
+	cov := k.J * k.Sv * linalg.transpose(k.J)
+	k.c00, k.c01, k.c11 = cov[0, 0] + 0.3, cov[0, 1], cov[1, 1] + 0.3
+	k.det = k.c00 * k.c11 - k.c01 * k.c01
+	if k.det < 1e-6 {
+		k.det = 1e-6
+		k.det_clamped = true
+	}
+	b.conic = {k.c11 / k.det, -k.c01 / k.det, k.c00 / k.det}
+
+	mid := 0.5 * (k.c00 + k.c11)
+	disc := max(0, mid * mid - k.det)
+	b.radius = clamp(3 * math.sqrt(mid + math.sqrt(disc)), 0.5, 1024)
+
+	ndc := [2]f64{k.clip.x / k.clip.w, k.clip.y / k.clip.w}
+	half := screen * 0.5
+	px := ndc * half
+	reach := half * (1 + f64(cam.margin))
+	if abs(px.x) - b.radius > reach.x || abs(px.y) - b.radius > reach.y do return b, .Off_Screen, k
+
+	b.centre = {(ndc.x + 1) * half.x, (1 - ndc.y) * half.y}
+	b.opacity = train_sigmoid(s.opacity_logit)
+	b.colour = s.colour
+	return b, .Visible, k
+}
+
+project_train :: proc(s: Train_Splat, cam: Project_Camera) -> (b: Blend_Splat, cull: Cull) {
+	b, cull, _ = project_train_full(s, cam)
+	return
+}
+
+// dL/d(parameters) of one splat from its blend gradients (blend_backward's
+// Blend_Grad for it). Zero for a culled splat.
+project_train_backward :: proc(s: Train_Splat, cam: Project_Camera, g: Blend_Grad) -> (out: Train_Grad) {
+	b, cull, k := project_train_full(s, cam)
+	if cull != .Visible do return
+
+	out.colour = g.colour
+	out.opacity_logit = g.opacity * b.opacity * (1 - b.opacity)
+
+	// conic = (c11, -c01, c00) / det, det = c00 c11 - c01²
+	D := k.det
+	ga, gb, gc := g.conic[0], g.conic[1], g.conic[2]
+	gc00 := gc / D
+	gc01 := -gb / D
+	gc11 := ga / D
+	if !k.det_clamped {
+		// d(1/det) = -d(det) / det²; the conic's numerators times that
+		gdet := -(ga * k.c11 - gb * k.c01 + gc * k.c00) / (D * D)
+		gc00 += gdet * k.c11
+		gc11 += gdet * k.c00
+		gc01 += gdet * -2 * k.c01
+	}
+
+	// cov = J Σv Jᵀ: c01 is one number standing for both off-diagonal entries
+	G2 := matrix[2, 2]f64{gc00, 0.5 * gc01, 0.5 * gc01, gc11}
+	gSv := linalg.transpose(k.J) * G2 * k.J
+	gJ := 2 * G2 * k.J * k.Sv
+
+	// centre = ((x/w + 1) w_px/2, (1 - y/w) h_px/2), clip = P t
+	hw, hh := 0.5 * f64(cam.screen.x), 0.5 * f64(cam.screen.y)
+	cw := k.clip.w
+	gclip := [4]f64{g.centre.x * hw / cw, -g.centre.y * hh / cw, 0, -(g.centre.x * hw * k.clip.x - g.centre.y * hh * k.clip.y) / (cw * cw)}
+	gt := linalg.transpose(k.P) * gclip
+	if !cam.ortho {
+		tx, ty, tz := k.t.x, k.t.y, k.t.z
+		gt.x += gJ[0, 2] * -k.fx / (tz * tz)
+		gt.y += gJ[1, 2] * -k.fy / (tz * tz)
+		gt.z += gJ[0, 0] * -k.fx / (tz * tz) + gJ[0, 2] * 2 * k.fx * tx / (tz * tz * tz)
+		gt.z += gJ[1, 1] * -k.fy / (tz * tz) + gJ[1, 2] * 2 * k.fy * ty / (tz * tz * tz)
+	}
+	// t = V (pos, 1)
+	gpos := linalg.transpose(k.V) * gt
+	out.pos = gpos.xyz
+
+	// Σv = W Σ Wᵀ, Σ = M Mᵀ, M = R S
+	gSigma := linalg.transpose(k.W) * gSv * k.W
+	gM := 2 * gSigma * k.M
+	gR: M3
+	for i in 0 ..< 3 do for j in 0 ..< 3 do gR[i, j] = gM[i, j] * k.s[j]
+	for j in 0 ..< 3 {
+		// M[i, j] = R[i, j] s_j, and ds/d(log s) = s
+		gs := gM[0, j] * k.R[0, j] + gM[1, j] * k.R[1, j] + gM[2, j] * k.R[2, j]
+		out.log_scale[j] = gs * k.s[j]
+	}
+
+	// R = quat_mat(q̂)
+	x, y, z, w := k.q[0], k.q[1], k.q[2], k.q[3]
+	gq: [4]f64
+	gq[0] = 2 * (y * gR[0, 1] + z * gR[0, 2] + y * gR[1, 0] - 2 * x * gR[1, 1] - w * gR[1, 2] + z * gR[2, 0] + w * gR[2, 1] - 2 * x * gR[2, 2])
+	gq[1] = 2 * (-2 * y * gR[0, 0] + x * gR[0, 1] + w * gR[0, 2] + x * gR[1, 0] + z * gR[1, 2] - w * gR[2, 0] + z * gR[2, 1] - 2 * y * gR[2, 2])
+	gq[2] = 2 * (-2 * z * gR[0, 0] - w * gR[0, 1] + x * gR[0, 2] + w * gR[1, 0] - 2 * z * gR[1, 1] + y * gR[1, 2] + x * gR[2, 0] + y * gR[2, 1])
+	gq[3] = 2 * (-z * gR[0, 1] + y * gR[0, 2] + z * gR[1, 0] - x * gR[1, 2] - y * gR[2, 0] + x * gR[2, 1])
+	// q̂ = q / |q|
+	dot := gq[0] * x + gq[1] * y + gq[2] * z + gq[3] * w
+	out.rot = (gq - dot * k.q) / k.q_len
+	return
+}

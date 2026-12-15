@@ -109,17 +109,24 @@ make_scene :: proc(n: int, sigma_lo, sigma_hi, opacity_lo, opacity_hi: f64, bg: 
 scene_loss :: proc(sc: Scene) -> (l: f64, structure: u64) {
 	img, px := blend_forward(sc.splats, sc.order, sc.w, sc.h, sc.bg, sc.alpha_max, context.temp_allocator)
 	for c, i in img do l += c.x * sc.weights[i].x + c.y * sc.weights[i].y + c.z * sc.weights[i].z
-	n := len(sc.order)
-	bits := make([dynamic]u8, 0, sc.w * sc.h * 8, context.temp_allocator)
+	return l, blend_structure(sc.splats, sc.order, px, sc.w, sc.alpha_max)
+}
+
+// A hash of every hard decision a forward took: which fragments were kept,
+// which clamped, where each pixel stopped. Also train_project_test.odin's.
+@(private)
+blend_structure :: proc(splats: []Blend_Splat, order: []u32, px: []Blend_Pixel, w: int, alpha_max: f64) -> u64 {
+	n := len(order)
+	bits := make([dynamic]u8, 0, len(px) * 8, context.temp_allocator)
 	for p, i in px {
-		pc := [2]f64{f64(i % sc.w) + 0.5, f64(i / sc.w) + 0.5}
+		pc := [2]f64{f64(i % w) + 0.5, f64(i / w) + 0.5}
 		append(&bits, u8(p.last))
 		for k in 0 ..< int(p.last) {
-			f, ok := blend_fragment(sc.splats[sc.order[n - 1 - k]], pc, sc.alpha_max)
+			f, ok := blend_fragment(splats[order[n - 1 - k]], pc, alpha_max)
 			append(&bits, u8(ok) | u8(f.clamped) << 1)
 		}
 	}
-	return l, hash.fnv64a(bits[:])
+	return hash.fnv64a(bits[:])
 }
 
 @(private = "file")
