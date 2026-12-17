@@ -29,6 +29,8 @@ import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import "core:sync"
+import "core:thread"
 import "core:time"
 
 import stbi "vendor:stb/image"
@@ -135,11 +137,21 @@ photo_set_destroy :: proc(ps: ^Photo_Set) {
 // Photo i at the set's size, as training's targets hold it: RGBA f32, 0..1,
 // alpha 1. The caller deletes it.
 photo_load :: proc(ps: ^Photo_Set, i: int) -> (px: [][4]f32, ok: bool) {
+	rgb := photo_load_rgb8(ps, i) or_return
+	defer delete(rgb)
+	px = make([][4]f32, ps.w * ps.h)
+	photo_to_target(rgb, px)
+	return px, true
+}
+
+// Photo i at the set's size as 8-bit RGB (photos_train.odin keeps these).
+// Safe to call from several threads. The caller deletes it.
+photo_load_rgb8 :: proc(ps: ^Photo_Set, i: int) -> (rgb: []u8, ok: bool) {
 	path := fmt.ctprintf("%s/%s", ps.images, ps.model.images[i].name)
 	x, y, ch: i32
 	src := stbi.load(path, &x, &y, &ch, 3)
 	if src == nil {
-		fmt.eprintfln("photos: %s: %s", path, stbi.failure_reason())
+		fmt.eprintfln("photos: %s: could not read it", path)
 		return nil, false
 	}
 	defer stbi.image_free(src)
@@ -148,22 +160,24 @@ photo_load :: proc(ps: ^Photo_Set, i: int) -> (px: [][4]f32, ok: bool) {
 		fmt.eprintfln("photos: %s is %d x %d, its camera %d x %d", path, x, y, cam.width, cam.height)
 		return nil, false
 	}
-	rgb := src
-	scaled: []u8
-	defer delete(scaled)
+	rgb = make([]u8, ps.w * ps.h * 3)
 	if ps.w != int(x) || ps.h != int(y) {
-		scaled = make([]u8, ps.w * ps.h * 3)
-		if stbi.resize_uint8_srgb(src, i64(x), i64(y), 0, raw_data(scaled), i64(ps.w), i64(ps.h), 0, .RGB) == nil {
+		if stbi.resize_uint8_srgb(src, i64(x), i64(y), 0, raw_data(rgb), i64(ps.w), i64(ps.h), 0, .RGB) == nil {
 			fmt.eprintfln("photos: %s: resize failed", path)
+			delete(rgb)
 			return nil, false
 		}
-		rgb = raw_data(scaled)
+	} else {
+		copy(rgb, src[:len(rgb)])
 	}
-	px = make([][4]f32, ps.w * ps.h)
+	return rgb, true
+}
+
+// 8-bit RGB to the targets' RGBA f32, alpha 1
+photo_to_target :: proc(rgb: []u8, px: [][4]f32) {
 	for k in 0 ..< len(px) {
 		px[k] = {f32(rgb[3 * k]) / 255, f32(rgb[3 * k + 1]) / 255, f32(rgb[3 * k + 2]) / 255, 1}
 	}
-	return px, true
 }
 
 // Photo i's camera at the set's size.
@@ -218,7 +232,75 @@ count_clipped :: proc(splats: []cpu.Packed_Splat, cam: cpu.Project_Camera) -> (b
 // The splats against every held-out photo; true if every photo was judged.
 // sh_path: the .ply to take view-dependent colour from ("" for none);
 // dump_dir: where to write the worst, median and best photo ("" for none).
-photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, sh_path := "", dump_dir := "") -> bool {
+// --photo-bake-sh: every splat's base colour (in params) becomes its SH
+// colour averaged over the cameras of about PHOTO_BAKE_CAMERAS training
+// photos, evenly spaced by name (all of them if fewer), that have it in view
+// (cpu.sh_bake_range), the .ply at path read again for its SH, in threads.
+PHOTO_BAKE_CAMERAS :: 64
+
+photo_bake_sh :: proc(ps: ^Photo_Set, path: string, extent: f32, params: []Train_Splat_32) -> bool {
+	t0 := time.tick_now()
+	sh, err := cpu.load_ply_sh(path)
+	if err != "" {
+		fmt.eprintfln("photos: --photo-bake-sh: %s: %s", path, err)
+		return false
+	}
+	defer cpu.sh_destroy(sh)
+	n := len(params)
+	if len(sh.pos) != n {
+		fmt.eprintfln("photos: --photo-bake-sh: %d splats with SH, %d loaded: give the .ply unpruned (no --keep or --crop; with --train 0 no --cut)", len(sh.pos), n)
+		return false
+	}
+	cams: [dynamic]cpu.Project_Camera
+	defer delete(cams)
+	every := max(1, ps.n_used / PHOTO_BAKE_CAMERAS)
+	k := 0
+	for i in ps.order {
+		if ps.held[i] || ps.off[i] do continue
+		if k % every == 0 do append(&cams, photo_camera(ps, i, extent))
+		k += 1
+	}
+	rgb := make([][3]f32, n)
+	defer delete(rgb)
+	Work :: struct {
+		sh:     cpu.Sh_Set,
+		cams:   []cpu.Project_Camera,
+		rgb:    [][3]f32,
+		next:   int,
+		unseen: int,
+	}
+	w := Work{sh = sh, cams = cams[:], rgb = rgb}
+	worker :: proc(w: ^Work) {
+		CHUNK :: 16384
+		for {
+			lo := sync.atomic_add(&w.next, CHUNK)
+			if lo >= len(w.rgb) do return
+			u := cpu.sh_bake_range(w.sh, w.cams, lo, min(lo + CHUNK, len(w.rgb)), w.rgb)
+			free_all(context.temp_allocator)
+			sync.atomic_add(&w.unseen, u)
+		}
+	}
+	threads := make([]^thread.Thread, clamp(os.get_processor_core_count(), 1, 16))
+	defer delete(threads)
+	for &t in threads do t = thread.create_and_start_with_poly_data(&w, worker)
+	for t in threads {
+		thread.join(t)
+		thread.destroy(t)
+	}
+	moved: [3]f64
+	for &p, i in params {
+		for c in 0 ..< 3 do moved[c] += f64(rgb[i][c]) - f64(p.colour[c])
+		p.colour = rgb[i]
+	}
+	moved /= f64(n)
+	fmt.printfln(
+		"photos: SH (degree %d) baked into base colour over %d training cameras: %d splats in none's view (colour from their mean position); mean change %+.4f %+.4f %+.4f; %.1f s",
+		sh.degree, len(cams), w.unseen, moved[0], moved[1], moved[2], time.duration_seconds(time.tick_since(t0)),
+	)
+	return true
+}
+
+photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, sh_path := "", dump_dir := "", bake_path := "") -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -240,6 +322,7 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	params := make([]Train_Splat_32, n)
 	defer delete(params)
 	for s, i in splats do params[i] = train_splat_32(cpu.train_splat_from_packed(s))
+	if bake_path != "" && !photo_bake_sh(&ps, bake_path, extent, params) do return false
 
 	sh: cpu.Sh_Set
 	sh_params: []Train_Splat_32

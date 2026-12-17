@@ -15,11 +15,51 @@ package cpu
 // each partial; G is symmetric, so taking back is the same zero-padded blur.
 // L1's part is (1 − λ) · sign(x − y) / N, zero where they are equal.
 
+import "base:runtime"
 import "core:math"
 
 LOSS_LAMBDA :: 0.2
 SSIM_C1 :: 0.01 * 0.01
 SSIM_C2 :: 0.03 * 0.03
+
+// Per-photo exposure (training on photos): the pull of gain toward 1 and
+// offset toward 0, in the units of a mean squared colour. 0.01 against a
+// photo whose colours vary by 0.2 (variance 0.04) keeps about 80% of a
+// gain's departure from 1.
+EXPOSURE_RIDGE :: 0.01
+
+// A photo's exposure (gain, offset) relative to the photos' mean (mg, mo):
+// the photo's composed with the mean's inverse, so that the average photo
+// is identity and the splats carry what all the photos share.
+exposure_relative :: proc(gain, offset, mg, mo: [3]f64) -> (g, o: [3]f64) {
+	g = gain / mg
+	o = offset - gain * mo / mg
+	return
+}
+
+// The gain and offset per channel that bring image nearest target:
+// least squares, Σ (g x + o − y)² / N + μ ((g − 1)² + o²), solved in f64.
+exposure_fit :: proc(image, target: [][3]f64, mu: f64 = EXPOSURE_RIDGE) -> (gain, offset: [3]f64) {
+	n := f64(len(image))
+	ex, ey, exx, exy: [3]f64
+	for i in 0 ..< len(image) {
+		x, y := image[i], target[i]
+		ex += x
+		ey += y
+		exx += x * x
+		exy += x * y
+	}
+	ex /= n
+	ey /= n
+	exx /= n
+	exy /= n
+	for c in 0 ..< 3 {
+		det := (exx[c] + mu) * (1 + mu) - ex[c] * ex[c]
+		gain[c] = ((exy[c] + mu) * (1 + mu) - ex[c] * ey[c]) / det
+		offset[c] = ((exx[c] + mu) * ey[c] - ex[c] * (exy[c] + mu)) / det
+	}
+	return
+}
 SSIM_RADIUS :: 5
 SSIM_SIGMA :: 1.5
 
@@ -61,8 +101,13 @@ Loss :: struct {
 	ssim: f64, // mean S
 }
 
-// image against target, w x h; the gradient into dL_dC when it is not nil
+// image against target, w x h; the gradient into dL_dC when it is not nil.
+// Its 17 planes are on the temp allocator and freed on return: a caller that
+// scores photo after photo would otherwise keep them all (at 1920 x 1080,
+// 280 MB a photo; 0045's run on home's 85 held-out photos was killed on its
+// sixth scoring).
 loss_l1_ssim :: proc(image, target: [][3]f64, w, h: int, dL_dC: [][3]f64 = nil) -> (l: Loss) {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	n := w * h
 	N := f64(3 * n)
 	plane :: proc(n: int) -> []f64 {return make([]f64, n, context.temp_allocator)}

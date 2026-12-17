@@ -161,3 +161,55 @@ sh_colours :: proc(s: Sh_Set, eye: [3]f32, out: [][3]f32) {
 		out[i] = sh_colour(s.degree, s.coeffs, s.dc[i], s.rest[i * n3:(i + 1) * n3], d)
 	}
 }
+
+// --photo-bake-sh: each splat's colour averaged over the cameras that have
+// it in view (inside the frustum, between near and far; no occlusion), as a
+// base colour. sandtable draws base colour only, and the higher degrees
+// average to zero over the whole sphere but not over the directions a drone
+// films from: dropped, they take that average with them (home's renders
+// were darker than its photos). For splats lo ..< hi into out[lo:hi]; a
+// splat no camera sees gets its colour from the cameras' mean position.
+// Returns how many no camera saw.
+sh_bake_range :: proc(s: Sh_Set, cams: []Project_Camera, lo, hi: int, out: [][3]f32) -> (unseen: int) {
+	if len(cams) == 0 do return hi - lo
+	eyes := make([][3]f32, len(cams), context.temp_allocator)
+	mean: [3]f32
+	for c, k in cams {
+		// the camera's centre, RUB: −Rᵀ t; then the file's frame (RDF)
+		e: [3]f32
+		for j in 0 ..< 3 do for i in 0 ..< 3 do e[j] -= c.view[i, j] * c.view[i, 3]
+		eyes[k] = {e.x, -e.y, -e.z}
+		mean += eyes[k]
+	}
+	mean /= f32(len(cams))
+	n3 := 3 * s.coeffs
+	for i in lo ..< hi {
+		p := s.pos[i]
+		rub := [4]f32{p.x, -p.y, -p.z, 1}
+		rest := s.rest[i * n3:(i + 1) * n3]
+		sum: [3]f32
+		seen := 0
+		for c, k in cams {
+			v := c.view * rub
+			depth := -v.z
+			if depth < c.near || depth > c.far do continue
+			q := c.proj * v
+			if q.w <= 0 || abs(q.x) > q.w || abs(q.y) > q.w do continue
+			sum += sh_colour(s.degree, s.coeffs, s.dc[i], rest, unit(p - eyes[k]))
+			seen += 1
+		}
+		if seen > 0 {
+			out[i] = sum / f32(seen)
+		} else {
+			out[i] = sh_colour(s.degree, s.coeffs, s.dc[i], rest, unit(p - mean))
+			unseen += 1
+		}
+	}
+	return
+}
+
+@(private = "file")
+unit :: proc(d: [3]f32) -> [3]f32 {
+	l := math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+	return d / l if l > 0 else d
+}

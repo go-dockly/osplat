@@ -1,0 +1,509 @@
+package main
+
+// --colmap DIR --train N (N > 0) --export OUT: the capture trained on the
+// photos (stage 6, next step 3). Every splat of the file draws; those inside
+// --cut train and the rest stay frozen (train_fit_freeze: Adam skips them),
+// so the neighbours the photos see still cover and colour them. Only the
+// splats inside the cut are written, with base colour only (sandtable draws
+// no SH). Which splats train is fixed at the start: one that moves out of
+// the cut still trains and is still written.
+//
+// The photos are photos.odin's: every 8th by name held out, the badly posed
+// left out, the rest trained on, one a step, shuffled every round. All of
+// them are decoded once, in threads, at the training size as 8-bit RGB (a
+// 4K JPEG takes about as long to decode and scale as a step); a step turns
+// the next photo into the loss's f32 target while the GPU runs this one.
+//
+// The capture is already trained (Brush, 30,000 steps), so the position's
+// rate falls log-linearly from 1.6e-5 to 1.6e-6 times the cameras' radius,
+// the tail of 3DGS's schedule; 3DGS's radius is 1.1 times the farthest
+// training camera from their mean. The other rates are 3DGS's. --photo-lr
+// scales them all, the position's schedule too.
+//
+// The held-out photos are scored before, every PHOTO_SCORE_EVERY steps (when
+// the cut is also written beside the export, OUT_5000.ply and so on, as
+// Brush keeps its exports) and after:
+// PSNR and SSIM over the whole photo, and PSNR over the pixels the cut's own
+// splats cover (at least half, drawn with every frozen splat transparent,
+// once at the start): the frozen neighbours cap the whole photo's gain, and
+// the cut is what sandtable gets. Every 8th training photo (PHOTO_PROBE) is
+// scored beside them, whole photo only: the gap between the two says
+// whether training fits the scene or each photo.
+//
+// --photo-exposure: each training photo's gain and offset per channel,
+// fitted every step it is drawn to the render (train_fit_set_exposure) and
+// used relative to the photos' mean, so the splats need not bend to one
+// photo's brightness but still carry what the photos share. The held-out and
+// training-photo scores use none: sandtable draws without one. The log gives
+// their spread over the photos seen.
+//
+// No densification yet.
+
+import "core:fmt"
+import "core:math"
+import "core:math/linalg"
+import "core:math/rand"
+import "core:os"
+import "core:path/filepath"
+import "core:slice"
+import "core:sync"
+import "core:thread"
+import "core:time"
+
+import "vendor:wgpu"
+
+import "cpu"
+
+PHOTO_LR_POSITION_START :: 1.6e-5 // times the cameras' radius
+PHOTO_LR_POSITION_END :: 1.6e-6
+PHOTO_SCORE_EVERY :: 5000
+PHOTO_PAIRS_HEADROOM :: 1.25 // over the most tile pairs a photo wants at the start: splats grow
+PHOTO_FROZEN_LOGIT :: -30    // a frozen splat's opacity for the cut's cover: drawn as nothing
+PHOTO_COVER :: 0.5           // a pixel is the cut's where its splats cover this much
+PHOTO_PROBE :: 4             // of every PHOTO_HOLD_OUT training photos by name, this one is scored too
+
+Photo_Score :: struct {
+	psnr, ssim: f64, // the whole photo, mean over the photos
+	psnr_cut:   f64, // the cut's pixels, mean over the photos that show any
+	photos:     int,
+	cut_photos: int,
+	pairs:      int, // the most tile pairs a photo wanted
+}
+
+// Decodes the photos in list into rgb (indexed by image), in threads.
+@(private = "file")
+photo_cache_load :: proc(ps: ^Photo_Set, list: []int, rgb: [][]u8) -> bool {
+	Work :: struct {
+		ps:     ^Photo_Set,
+		list:   []int,
+		rgb:    [][]u8,
+		next:   int,
+		failed: bool,
+	}
+	w := Work{ps = ps, list = list, rgb = rgb}
+	worker :: proc(w: ^Work) {
+		for {
+			k := sync.atomic_add(&w.next, 1)
+			if k >= len(w.list) do return
+			i := w.list[k]
+			px, ok := photo_load_rgb8(w.ps, i)
+			if !ok {
+				sync.atomic_store(&w.failed, true)
+				continue
+			}
+			w.rgb[i] = px
+		}
+	}
+	nt := clamp(os.get_processor_core_count(), 1, 16)
+	threads := make([]^thread.Thread, nt)
+	defer delete(threads)
+	for &t in threads do t = thread.create_and_start_with_poly_data(&w, worker)
+	for t in threads {
+		thread.join(t)
+		thread.destroy(t)
+	}
+	return !w.failed
+}
+
+// The step's splats against the photos in idx. masks (per image, nil for
+// none): the cut's pixels.
+@(private = "file")
+photo_score :: proc(g: ^Gpu, st: ^Train_Step_Gpu, ps: ^Photo_Set, idx: []int, rgb: [][]u8, masks: [][]u8, extent: f32) -> (sc: Photo_Score) {
+	px := int(st.w * st.h)
+	size := u64(px) * 16 + 16
+	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo score readback", usage = {.MapRead, .CopyDst}, size = size})
+	defer release_buffer(rb)
+	img := make([][3]f64, px)
+	tgt := make([][3]f64, px)
+	defer delete(img)
+	defer delete(tgt)
+	for i in idx {
+		train_project_set_camera(g, &st.tp, photo_camera(ps, i, extent))
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_step_encode(st, enc, nil, true)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, rb, 0, u64(px) * 16)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.pair_args, 0, rb, u64(px) * 16, 16)
+		submit_wait(g, enc)
+		if !map_wait(g, rb, size) do continue
+		bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
+		a := ([^][4]f32)(&bytes[0])[:px]
+		sc.pairs = max(sc.pairs, int(([^]u32)(&bytes[px * 16])[2]))
+		p := rgb[i]
+		se, se_cut: f64
+		n_cut := 0
+		m := masks[i] if masks != nil else nil
+		for k in 0 ..< px {
+			e: f64
+			for c in 0 ..< 3 {
+				img[k][c] = clamp(f64(a[k][c]), 0, 1) // as the photo: a render over 1 shows as 1
+				tgt[k][c] = f64(p[3 * k + c]) / 255
+				d := img[k][c] - tgt[k][c]
+				e += d * d
+			}
+			se += e
+			if m != nil && m[k] != 0 {
+				se_cut += e
+				n_cut += 1
+			}
+		}
+		wgpu.BufferUnmap(rb)
+		sc.psnr += 10 * math.log10(1 / max(se / f64(3 * px), 1e-12))
+		sc.ssim += cpu.loss_l1_ssim(img, tgt, int(st.w), int(st.h)).ssim
+		sc.photos += 1
+		if n_cut > 0 {
+			sc.psnr_cut += 10 * math.log10(1 / max(se_cut / f64(3 * n_cut), 1e-12))
+			sc.cut_photos += 1
+		}
+	}
+	if sc.photos > 0 {
+		sc.psnr /= f64(sc.photos)
+		sc.ssim /= f64(sc.photos)
+	}
+	if sc.cut_photos > 0 do sc.psnr_cut /= f64(sc.cut_photos)
+	return
+}
+
+// OUT.ply's checkpoint at step s: OUT_s.ply
+@(private = "file")
+checkpoint_path :: proc(export: string, s: int) -> string {
+	ext := filepath.ext(export)
+	return fmt.tprintf("%s_%d%s", export[:len(export) - len(ext)], s, ext)
+}
+
+photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "") -> bool {
+	if !g.has_float_atomics {
+		fmt.eprintln("photos: the adapter has no f32 atomics")
+		return false
+	}
+	ps, ok := photo_set_init(colmap_dir, long_side)
+	if !ok do return false
+	defer photo_set_destroy(&ps)
+	m := &ps.model
+	fmt.printfln(
+		"photos: %d in %s at %d x %d (%d to train, %d held out: every %dth by name; %d badly posed left out)",
+		len(m.images), ps.images, ps.w, ps.h, ps.n_used, ps.n_held, PHOTO_HOLD_OUT, ps.n_off,
+	)
+	n := len(splats)
+	if n * 64 > int(g.limits.maxStorageBufferBindingSize) {
+		fmt.eprintfln("photos: %d splats need %d MiB in one binding; the adapter binds %d MiB", n, n * 64 >> 20, g.limits.maxStorageBufferBindingSize >> 20)
+		return false
+	}
+	used, held: [dynamic]int
+	defer delete(used)
+	defer delete(held)
+	for i in ps.order {
+		if ps.off[i] do continue
+		append(&held if ps.held[i] else &used, i)
+	}
+	probe: [dynamic]int
+	defer delete(probe)
+	for i, k in used do if k % PHOTO_HOLD_OUT == PHOTO_PROBE do append(&probe, i)
+	if len(used) == 0 || len(held) == 0 {
+		fmt.eprintln("photos: training needs photos to train on and held-out photos to judge")
+		return false
+	}
+
+	// what trains: the cut's splats
+	frozen := make([]bool, n)
+	defer delete(frozen)
+	n_train := 0
+	for s, k in splats {
+		frozen[k] = !cpu.inside_cut_splat(cut, s)
+		if !frozen[k] do n_train += 1
+	}
+	if n_train == 0 {
+		fmt.eprintln("photos: no splat inside the cut")
+		return false
+	}
+	if n_train < n {
+		fmt.printfln("photos: %d of %d splats inside the cut train (%.1f%%); the rest draw, frozen", n_train, n, 100 * f64(n_train) / f64(n))
+	} else {
+		fmt.printfln("photos: all %d splats train (no --cut)", n)
+	}
+
+	// 3DGS's radius: 1.1 times the farthest training camera from their mean
+	mean: [3]f64
+	for i in used do mean += cpu.colmap_camera_position(m.images[i])
+	mean /= f64(len(used))
+	radius: f64
+	for i in used do radius = max(radius, linalg.length(cpu.colmap_camera_position(m.images[i]) - mean))
+	radius *= 1.1
+
+	// the photos, decoded once
+	tl := time.tick_now()
+	rgb := make([][]u8, len(m.images))
+	defer {
+		for r in rgb do delete(r)
+		delete(rgb)
+	}
+	all := slice.concatenate([][]int{used[:], held[:]})
+	defer delete(all)
+	if !photo_cache_load(&ps, all, rgb) {
+		fmt.eprintln("photos: a photo could not be read (above)")
+		return false
+	}
+	fmt.printfln(
+		"photos: %d decoded in %.1f s, %.2f GB as 8-bit RGB",
+		len(all), time.duration_seconds(time.tick_since(tl)), f64(len(all) * ps.w * ps.h * 3) / 1e9,
+	)
+
+	params := make([]Train_Splat_32, n)
+	defer delete(params)
+	for s, i in splats do params[i] = train_splat_32(cpu.train_splat_from_packed(s))
+	if bake_path != "" && !photo_bake_sh(&ps, bake_path, extent, params) do return false
+	bg8 := BACKGROUND
+	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
+	w, h := u32(ps.w), u32(ps.h)
+	px := int(w * h)
+
+	// Tile pairs: the most any photo wants now, with headroom, from one
+	// forward pass per photo (a step past its capacity draws a clipped image;
+	// the log says if one did).
+	capacity: u32
+	{
+		t0 := time.tick_now()
+		st0 := train_step_init(g, u32(n), w, h) or_return
+		defer train_step_destroy(&st0)
+		wgpu.QueueWriteBuffer(g.queue, st0.tp.params, 0, raw_data(params), uint(n * 64))
+		train_blend_set(g, &st0.tb, bg, cpu.ALPHA_MAX_TRAIN)
+		prb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo pairs", usage = {.MapRead, .CopyDst}, size = u64(len(all)) * 16})
+		defer release_buffer(prb)
+		for i, k in all {
+			train_project_set_camera(g, &st0.tp, photo_camera(&ps, i, extent))
+			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+			train_step_encode(&st0, enc, nil, true)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st0.pair_args, 0, prb, u64(k) * 16, 16)
+			submit_wait(g, enc, true)
+		}
+		most := 0
+		if !map_wait(g, prb, u64(len(all)) * 16) do return false
+		pa := wgpu.BufferGetConstMappedRangeSlice(prb, 0, uint(len(all)) * 4, u32)
+		for k in 0 ..< len(all) do most = max(most, int(pa[k * 4 + 2]))
+		wgpu.BufferUnmap(prb)
+		limit := g.limits.maxStorageBufferBindingSize / 4
+		capacity = u32(min(u64(f64(most) * PHOTO_PAIRS_HEADROOM), limit, u64(max(u32))))
+		fmt.printfln("photos: at most %d tile pairs a photo; capacity %d (%.2fx, binding limit %d); %.1f s", most, capacity, PHOTO_PAIRS_HEADROOM, limit, time.duration_seconds(time.tick_since(t0)))
+	}
+
+	st := train_step_init(g, u32(n), w, h, capacity) or_return
+	defer train_step_destroy(&st)
+	train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+
+	// the cut's pixels in each held-out photo: frozen splats transparent
+	masks: [][]u8
+	defer if masks != nil {
+		for mk in masks do delete(mk)
+		delete(masks)
+	}
+	if n_train < n {
+		mp := slice.clone(params)
+		defer delete(mp)
+		for &p, k in mp do if frozen[k] do p.opacity_logit = PHOTO_FROZEN_LOGIT
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(mp), uint(n * 64))
+		masks = make([][]u8, len(m.images))
+		rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo cover readback", usage = {.MapRead, .CopyDst}, size = u64(px) * 16})
+		defer release_buffer(rb)
+		cover: f64
+		for i in held {
+			train_project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
+			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+			train_step_encode(&st, enc, nil, true)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, rb, 0, u64(px) * 16)
+			submit_wait(g, enc)
+			if !map_wait(g, rb, u64(px) * 16) do return false
+			a := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(px), [4]f32)
+			mk := make([]u8, px)
+			c := 0
+			for k in 0 ..< px do if 1 - a[k].a >= PHOTO_COVER {
+				mk[k] = 1
+				c += 1
+			}
+			wgpu.BufferUnmap(rb)
+			masks[i] = mk
+			cover += f64(c) / f64(px)
+		}
+		fmt.printfln("photos: the cut's own splats cover %.1f%% of the held-out photos (at least %.0f%% of a pixel)", 100 * cover / f64(len(held)), 100 * PHOTO_COVER)
+	}
+	wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(params), uint(n * 64))
+
+	report :: proc(when_: string, s, t: Photo_Score, before, tbefore: ^Photo_Score, has_cut: bool) {
+		if before == nil {
+			fmt.printfln(
+				"train: %s held out (%d photos) PSNR %.2f dB, SSIM %.4f%s",
+				when_, s.photos, s.psnr, s.ssim, fmt.tprintf("  |  the cut's pixels (%d photos) PSNR %.2f dB", s.cut_photos, s.psnr_cut) if has_cut else "",
+			)
+			fmt.printfln("train: %s training photos (%d, every %dth) PSNR %.2f dB, SSIM %.4f", when_, t.photos, PHOTO_HOLD_OUT, t.psnr, t.ssim)
+		} else {
+			fmt.printfln(
+				"train: %s held out PSNR %.2f dB (%+.2f), SSIM %.4f (%+.4f)%s",
+				when_, s.psnr, s.psnr - before.psnr, s.ssim, s.ssim - before.ssim,
+				fmt.tprintf("  |  the cut's pixels PSNR %.2f dB (%+.2f)", s.psnr_cut, s.psnr_cut - before.psnr_cut) if has_cut else "",
+			)
+			fmt.printfln(
+				"train: %s training photos PSNR %.2f dB (%+.2f), SSIM %.4f (%+.4f)  |  over held out: %+.2f dB, SSIM %+.4f",
+				when_, t.psnr, t.psnr - tbefore.psnr, t.ssim, t.ssim - tbefore.ssim, t.psnr - s.psnr, t.ssim - s.ssim,
+			)
+		}
+	}
+	ts := time.tick_now()
+	before := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
+	tbefore := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
+	report("before", before, tbefore, nil, nil, masks != nil)
+	fmt.printfln("photos: scoring %d photos takes %.1f s", len(held) + len(probe), time.duration_seconds(time.tick_since(ts)))
+	if max(before.pairs, tbefore.pairs) > int(st.capacity) {
+		fmt.eprintfln("photos: a scored photo wants %d tile pairs, over the capacity %d", max(before.pairs, tbefore.pairs), st.capacity)
+		return false
+	}
+
+	// the parameters back; the cut's written to export
+	write :: proc(g: ^Gpu, st: ^Train_Step_Gpu, frozen: []bool, n_train: int, export: string) -> bool {
+		n := len(frozen)
+		size := u64(n) * 64
+		rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo params readback", usage = {.MapRead, .CopyDst}, size = size})
+		defer release_buffer(rb)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, 0, size)
+		submit_wait(g, enc)
+		if !map_wait(g, rb, size) do return false
+		all := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(n), Train_Splat_32)
+		out := make([]Train_Splat_32, n_train)
+		defer delete(out)
+		j := 0
+		for p, k in all do if !frozen[k] {
+			out[j] = p
+			j += 1
+		}
+		wgpu.BufferUnmap(rb)
+		return export_trained(out, export)
+	}
+
+	adam := cpu.adam_default(radius)
+	adam.lr_log_scale *= lr_scale
+	adam.lr_rotation *= lr_scale
+	adam.lr_opacity *= lr_scale
+	adam.lr_colour *= lr_scale
+	lr0 := PHOTO_LR_POSITION_START * radius * lr_scale
+	lr1 := PHOTO_LR_POSITION_END * radius * lr_scale
+	adam.lr_position = lr0
+	f := train_fit_init(g, &st, adam, len(m.images) if exposure else 0) or_return
+	defer train_fit_destroy(&f)
+	train_fit_freeze(g, &f, frozen)
+	{
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_fit_reset(enc, &f)
+		submit_wait(g, enc)
+	}
+	fmt.printfln(
+		"train: %d steps on %d photos, cameras' radius %.2f m, rates x%.3g: position %.2e to %.2e, log scale %.1e, rotation %.1e, opacity %.1e, colour %.1e; scores every %d steps, with %s written; %s at the end",
+		steps, len(used), radius, lr_scale, lr0, lr1, adam.lr_log_scale, adam.lr_rotation, adam.lr_opacity, adam.lr_colour, PHOTO_SCORE_EVERY, checkpoint_path(export, PHOTO_SCORE_EVERY), export,
+	)
+
+	if exposure do fmt.printfln("train: per-photo exposure: gain and offset per channel fitted every step to the render (pulled toward 1 and 0 by %.3g); scores use none", cpu.EXPOSURE_RIDGE)
+	seen := make([]bool, len(m.images))
+	defer delete(seen)
+	erb: wgpu.Buffer
+	if exposure do erb = wgpu.DeviceCreateBuffer(g.device, &{label = "photo exposure readback", usage = {.MapRead, .CopyDst}, size = u64(f.slots) * 32})
+	defer if erb != nil do release_buffer(erb)
+	// the spread of the photos' exposures so far: mean gain and offset over the channels
+	exposure_line :: proc(g: ^Gpu, f: ^Train_Fit, erb: wgpu.Buffer, seen: []bool) {
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.exposure, 0, erb, 0, u64(f.slots) * 32)
+		submit_wait(g, enc)
+		if !map_wait(g, erb, u64(f.slots) * 32) do return
+		e := wgpu.BufferGetConstMappedRangeSlice(erb, 0, uint(f.slots), [2][4]f32)
+		gains, offs: [dynamic]f64
+		defer delete(gains)
+		defer delete(offs)
+		for sn, i in seen do if sn {
+			append(&gains, f64(e[i + 1][0].x + e[i + 1][0].y + e[i + 1][0].z) / 3)
+			append(&offs, f64(e[i + 1][1].x + e[i + 1][1].y + e[i + 1][1].z) / 3)
+		}
+		wgpu.BufferUnmap(erb)
+		if len(gains) == 0 do return
+		mg, mo: f64
+		for v in gains do mg += v
+		for v in offs do mo += v
+		mg /= f64(len(gains))
+		mo /= f64(len(offs))
+		slice.sort(gains[:])
+		slice.sort(offs[:])
+		q :: proc(v: []f64, p: f64) -> f64 {return v[int(p * f64(len(v) - 1))]}
+		fmt.printfln(
+			"train: exposure over %d photos, as fitted: gain %.3f %.3f %.3f %.3f %.3f, offset %+.3f %+.3f %+.3f %+.3f %+.3f (min, 10%%, median, 90%%, max)  |  their mean, which the loss takes out: gain %.3f, offset %+.3f",
+			len(gains), q(gains[:], 0), q(gains[:], 0.1), q(gains[:], 0.5), q(gains[:], 0.9), q(gains[:], 1),
+			q(offs[:], 0), q(offs[:], 0.1), q(offs[:], 0.5), q(offs[:], 0.9), q(offs[:], 1), mg, mo,
+		)
+	}
+
+	log_every := max(50, steps / 30)
+	lsize := u64(log_every) * 20
+	lrb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo train log", usage = {.MapRead, .CopyDst}, size = lsize})
+	defer release_buffer(lrb)
+	rng := rand.create(11)
+	context.random_generator = rand.default_random_generator(&rng)
+	order := slice.clone(used[:])
+	defer delete(order)
+	rand.shuffle(order)
+	tgt := make([][4]f32, px)
+	defer delete(tgt)
+	photo_to_target(rgb[order[0]], tgt)
+	clipped := 0
+	t1 := time.tick_now()
+	for s in 0 ..< steps {
+		i := order[s % len(order)]
+		t := f64(s) / f64(max(steps - 1, 1))
+		f.adam_cfg.lr_position = math.exp((1 - t) * math.ln(lr0) + t * math.ln(lr1))
+		wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
+		train_project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
+		train_fit_set_step(g, &f, s + 1)
+		if exposure {
+			train_fit_set_exposure(g, &f, i + 1)
+			seen[i] = true
+		}
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_step_encode(&st, enc, &f)
+		r := u64(s % log_every)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.loss_out, 0, lrb, r * 4, 4)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.pair_args, 0, lrb, u64(log_every) * 4 + r * 16, 16)
+		submit_wait(g, enc)
+		// the next photo while the GPU runs this step
+		if (s + 1) % len(order) == 0 do rand.shuffle(order)
+		if s + 1 < steps do photo_to_target(rgb[order[(s + 1) % len(order)]], tgt)
+		wgpu.DevicePoll(g.device, true)
+
+		if (s + 1) % log_every == 0 || s == steps - 1 {
+			k := int(r) + 1
+			if map_wait(g, lrb, lsize) {
+				ls := wgpu.BufferGetConstMappedRangeSlice(lrb, 0, uint(log_every) * 5, u32)
+				sum: f64
+				most := 0
+				for j in 0 ..< k {
+					sum += f64(transmute(f32)ls[j])
+					want := int(ls[log_every + j * 4 + 2])
+					most = max(most, want)
+					if want > int(st.capacity) do clipped += 1
+				}
+				wgpu.BufferUnmap(lrb)
+				el := time.duration_seconds(time.tick_since(t1))
+				fmt.printfln(
+					"train: step %5d/%d  loss %.5f (mean of the last %d)  |  position rate %.2e  |  pairs up to %d of %d  |  %.0f s, %.0f ms a step, %.1f min to go",
+					s + 1, steps, sum / f64(k), k, f.adam_cfg.lr_position, most, st.capacity, el, 1000 * el / f64(s + 1), el / f64(s + 1) * f64(steps - s - 1) / 60,
+				)
+			}
+		}
+		if exposure && ((s + 1) % PHOTO_SCORE_EVERY == 0 || s == steps - 1) do exposure_line(g, &f, erb, seen)
+		if (s + 1) % PHOTO_SCORE_EVERY == 0 && s + 1 < steps {
+			sc := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
+			tc := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
+			report(fmt.tprintf("step %d", s + 1), sc, tc, &before, &tbefore, masks != nil)
+			if !write(g, &st, frozen, n_train, checkpoint_path(export, s + 1)) do return false
+		}
+	}
+	secs := time.duration_seconds(time.tick_since(t1))
+	after := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
+	tafter := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
+	report("after ", after, tafter, &before, &tbefore, masks != nil)
+	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, scoring and the log included)", steps, secs, 1000 * secs / f64(steps))
+	if clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than the capacity %d: their images were clipped", clipped, st.capacity)
+	return write(g, &st, frozen, n_train, export)
+}

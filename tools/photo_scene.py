@@ -4,6 +4,9 @@
 # With a second argument sh: the splats carry view-dependent colour (SH degree
 # 3, Brush's 59-property layout) and the photos show it:
 #   ./splatview --colmap OUT/undistorted --train 0 --photo-sh OUT/scene.ply  SH well above base
+# With sh up as well, every splat also looks brighter from above (degree 1,
+# -C1 y with y down, as a drone capture's SH can: its cameras are all above),
+# and the photos are all taken from above: what --photo-bake-sh recovers.
 # A test scene for owgpu's photo judge, made without owgpu's code: a 3DGS .ply
 # of isotropic splats in COLMAP's frame (y down), "photos" of it rendered here
 # with COLMAP's pinhole (u = fx x/z + cx, pixel centres at index + 0.5) and
@@ -15,6 +18,7 @@ import numpy as np
 from PIL import Image
 out = sys.argv[1]
 with_sh = len(sys.argv) > 2 and sys.argv[2] == "sh"
+sh_up = with_sh and len(sys.argv) > 3 and sys.argv[3] == "up"
 rng = np.random.default_rng(3)
 C0 = 0.28209479177387814
 W, H, F, CX, CY = 480, 270, 400.0, 241.0, 133.0
@@ -31,6 +35,7 @@ scale = np.full(len(pos), 0.12); opac = np.full(len(pos), 0.9)
 dc = (col - 0.5) / C0
 # view-dependent colour: 15 coefficients a channel, channel by channel
 rest = rng.normal(0, 0.25, (len(pos), 3, 15)) if with_sh else np.zeros((len(pos), 3, 15))
+if sh_up: rest[:, :, 0] -= 0.6  # -C1 y times -0.6: +0.29 seen straight down
 S1 = 0.4886025119029199
 S2 = [1.0925484305920792, -1.0925484305920792, 0.31539156525252005, -1.0925484305920792, 0.5462742152960396]
 S3 = [-0.5900435899266435, 2.890611442640554, -0.4570457994644658, 0.3731763325901154, -0.4570457994644658, 1.445305721320277, -0.5900435899266435]

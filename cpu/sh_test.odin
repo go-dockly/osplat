@@ -1,6 +1,7 @@
 package cpu
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:slice"
 import "core:strconv"
@@ -84,4 +85,48 @@ sh_load_aligned :: proc(t: ^testing.T) {
 	defer delete(splats)
 	testing.expect(t, lerr == .None && len(splats) == 3)
 	for p, i in splats do testing.expect(t, p.pos.x == s.pos[i].x && p.pos.y == -s.pos[i].y, "the same splats in the same order")
+}
+
+// The bake: a splat two cameras see (a third looks away) gets the mean of
+// its colour from those two; one with base colour only keeps it; one beyond
+// every camera's far plane takes its colour from the cameras' mean position.
+@(test)
+sh_bake_means_the_cameras_that_see :: proc(t: ^testing.T) {
+	proj := perspective(60, 1, 0.1, 100)
+	cam :: proc(eye, target: Vec3, proj: Mat4) -> Project_Camera {
+		return {view = look_at(eye, target, {0, 1, 0}), proj = proj, screen = {64, 64}, near = 0.1, far = 100}
+	}
+	cams := []Project_Camera{
+		cam({0, 0, 5}, {0, 0, 0}, proj),   // sees the origin
+		cam({5, 0, 0}, {0, 0, 0}, proj),   // sees it
+		cam({0, 0, -5}, {0, 0, -10}, proj), // looks away
+	}
+	// the file's frame (RDF): RUB (x, y, z) is (x, -y, -z)
+	pos := [][3]f32{{0, 0, 0}, {0, 0, 0}, {0, 0, -200}} // the third: behind the camera looking away, past the others' far
+	dc := [][3]f32{{0.2, -0.1, 0.3}, {0.2, -0.1, 0.3}, {0.2, -0.1, 0.3}}
+	rest := make([]f32, 3 * 9, context.temp_allocator)
+	rest[2] = 1      // splat 0, red's third: -C1 x
+	rest[9 + 3] = 0  // splat 1: none
+	rest[18 + 2] = 1 // splat 2 as splat 0
+	s := Sh_Set{degree = 1, coeffs = 3, pos = pos, dc = dc, rest = rest}
+	out := make([][3]f32, 3, context.temp_allocator)
+	unseen := sh_bake_range(s, cams, 0, 3, out)
+	testing.expectf(t, unseen == 1, "unseen %d, want 1", unseen)
+
+	// from the eyes in the file's frame: (0, 0, -5) and (5, 0, 0)
+	a := sh_colour(1, 3, dc[0], rest[0:9], {0, 0, 1})
+	b := sh_colour(1, 3, dc[0], rest[0:9], {-1, 0, 0})
+	want := (a + b) / 2
+	for c in 0 ..< 3 do testing.expectf(t, abs(out[0][c] - want[c]) < 1e-6, "seen: %v, want %v", out[0], want)
+	testing.expectf(t, abs(out[0][0] - a[0]) > 0.1, "the two views differ in red: %v %v", a, b)
+	base := sh_colour(1, 3, dc[1], rest[9:18], {0, 0, 1})
+	for c in 0 ..< 3 do testing.expectf(t, abs(out[1][c] - base[c]) < 1e-6, "base colour only: %v, want %v", out[1], base)
+	// the eyes' mean, file frame: ((0, 0, -5) + (5, 0, 0) + (0, 0, 5)) / 3
+	m := [3]f32{5.0 / 3, 0, 0}
+	d := pos[2] - m
+	l := f32(math.sqrt(f64(d.x * d.x + d.y * d.y + d.z * d.z)))
+	far := sh_colour(1, 3, dc[2], rest[18:27], d / l)
+	for c in 0 ..< 3 do testing.expectf(t, abs(out[2][c] - far[c]) < 1e-6, "unseen: %v, want %v", out[2], far)
+	straight := sh_colour(1, 3, dc[2], rest[18:27], {0, 0, -1})
+	testing.expectf(t, abs(far[0] - straight[0]) > 1e-3, "the mean position matters here: %v %v", far, straight)
 }

@@ -16,6 +16,57 @@ loss_same_image :: proc(t: ^testing.T) {
 	testing.expectf(t, abs(l.loss) < 1e-12 && abs(l.ssim - 1) < 1e-12 && l.l1 == 0, "%v", l)
 }
 
+// Exposure: with no pull, the exact gain and offset a target was made with;
+// the pull moves them toward 1 and 0, and an image already right stays.
+@(test)
+exposure_fit_recovers :: proc(t: ^testing.T) {
+	rng := rand.create(9)
+	context.random_generator = rand.default_random_generator(&rng)
+	n := 4000
+	img := make([][3]f64, n, context.temp_allocator)
+	tgt := make([][3]f64, n, context.temp_allocator)
+	G := [3]f64{1.3, 0.8, 1.05}
+	O := [3]f64{-0.04, 0.06, 0.01}
+	for i in 0 ..< n {
+		img[i] = {rand.float64(), rand.float64(), rand.float64()}
+		tgt[i] = G * img[i] + O
+	}
+	g, o := exposure_fit(img, tgt, 0)
+	for c in 0 ..< 3 do testing.expectf(t, abs(g[c] - G[c]) < 1e-9 && abs(o[c] - O[c]) < 1e-9, "no pull: %v %v", g, o)
+	gr, orr := exposure_fit(img, tgt)
+	for c in 0 ..< 3 do testing.expectf(t, abs(gr[c] - 1) < abs(G[c] - 1) && abs(gr[c] - 1) > 0.5 * abs(G[c] - 1), "pulled: %v", gr)
+	_ = orr
+	// relative to a mean: the mean itself is identity, and it composes back
+	rg, ro := exposure_relative(G, O, G, O)
+	for c in 0 ..< 3 do testing.expectf(t, abs(rg[c] - 1) < 1e-12 && abs(ro[c]) < 1e-12, "the mean relative to itself: %v %v", rg, ro)
+	MG := [3]f64{1.1, 0.9, 1}
+	MO := [3]f64{0.05, -0.02, 0}
+	rg, ro = exposure_relative(G, O, MG, MO)
+	for c in 0 ..< 3 {
+		x := 0.37
+		back := rg[c] * (MG[c] * x + MO[c]) + ro[c]
+		testing.expectf(t, abs(back - (G[c] * x + O[c])) < 1e-12, "relative after the mean is the photo's own: %v", back)
+	}
+	gs, os_ := exposure_fit(img, img)
+	for c in 0 ..< 3 do testing.expectf(t, abs(gs[c] - 1) < 1e-12 && abs(os_[c]) < 1e-12, "already right: %v %v", gs, os_)
+}
+
+// The loss frees its planes: a temp allocation after it lands where one
+// would have without it (photo after photo of scoring kept them all, 0045).
+@(test)
+loss_frees_its_planes :: proc(t: ^testing.T) {
+	w, h := 64, 48
+	img := make([][3]f64, w * h, context.temp_allocator)
+	tgt := make([][3]f64, w * h, context.temp_allocator)
+	for i in 0 ..< w * h do img[i], tgt[i] = {0.2, 0.4, 0.6}, {0.3, 0.4, 0.5}
+	before := new(u64, context.temp_allocator)
+	for _ in 0 ..< 3 do _ = loss_l1_ssim(img, tgt, w, h)
+	after := new(u64, context.temp_allocator)
+	gap := int(uintptr(after)) - int(uintptr(before))
+	// 17 planes of 3072 f64 each a call: 418 KB if kept
+	testing.expectf(t, gap > 0 && gap <= 64, "two temp allocations around three losses are %d bytes apart", gap)
+}
+
 // Every pixel's gradient against central differences of the loss, on images
 // with smooth parts, edges and noise, and a target close to the image (as in
 // training) and far from it. No pixel is equal to its target, so L1 is

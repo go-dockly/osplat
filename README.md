@@ -588,6 +588,8 @@ Stage 4, in `train_fit.odin`. Given a `Train_Fit`, `train_step_encode` runs the 
 - perturbs the splats (position ±0.002 extents, log scale ±0.2, rotation ±0.05, opacity logit ±0.5, colour ±0.1) and takes 30 steps cycling over the views;
 - compares step 1's loss (1e-4 relative) and dL/dC (1e-3 of the largest) with `cpu.loss_l1_ssim` on the same image and target, and the first two Adam steps with `cpu.adam_step` on the GPU's gradients: each parameter to 1e-3 of the CPU's change plus two f32 ulps of itself, m (against the size of its terms, which cancel where the gradient turns) and v to 1e-5;
 - each view's loss in the last round must be under 0.8 of its first;
+- freezes every other splat (`train_fit_freeze`, the mask training on photos uses) for a round more: every frozen splat must keep its 16 floats bit for bit, and free ones must move;
+- the exposure: view 0's target through gain 0.8, 0.9, 1.1 and offset 0.05, 0, −0.03, with a second photo's exposure already fitted; the GPU's fitted gain and offset and the relative exposure (within 1e-4), loss and dL/dC against `cpu.exposure_fit`, `cpu.exposure_relative` and the CPU's loss on the image through the relative exposure, leaving out channels within 1e-5 of the target (L1's sign there is f32's rounding);
 - then times ten more steps per pass.
 
 ```
@@ -595,7 +597,7 @@ check fit      ok  |  786003 splats, 30 steps over 3 views at 640 x 360 in 42.1 
 check fit      gpu ms (mean of 10): project 10.30, compact 42.67, depth sort 31.07, bin 42.07, tile sort 70.64, forward 288.53, loss 44.38, backward 816.91, project back 15.51, adam 15.46, total 1377.55
 ```
 
-(`hornedlizard.spz` in the sandbox; lavapipe's times are meaningless.) `--verbose` adds the loss of every step. Each of these breaks fails it: SSIM's gradient without the 2 of 2·x·(G*Dxx) (dL/dC 1.1e+2 of the largest, the loss rises), the workgroup sum starting at half its stride (the loss 3.8 times off), the window's horizontal sums one pixel shifted (dL/dC 0.72), Adam's rates one slot shifted (5067 of allowed), every view fitted to the first view's target (the targets' loss 0.21).
+(`hornedlizard.spz` in the sandbox; lavapipe's times are meaningless.) `--verbose` adds the loss of every step. Each of these breaks fails it: SSIM's gradient without the 2 of 2·x·(G*Dxx) (dL/dC 1.1e+2 of the largest, the loss rises), the workgroup sum starting at half its stride (the loss 3.8 times off), the window's horizontal sums one pixel shifted (dL/dC 0.72), Adam's rates one slot shifted (5067 of allowed), every view fitted to the first view's target (the targets' loss 0.21), Adam ignoring the frozen mask (1905 of 2000 frozen splats changed, on the photo fixture's 4000), dL/dC without the exposure's gain (2.5e-2 of the largest), the GPU's solve without the pull (its exposure 0.64 off), the loss through the photo's own exposure, not the relative (its loss 0.27 off).
 
 ## Prune and repair (`--train`)
 
@@ -661,6 +663,29 @@ Scores clip the render to 0..1 first, as a photo is: a colour over 1 (SH can giv
 ./splatview --colmap ~/odin/commandos_missions/missions/home/recon/undistorted --train 0 $F
 ```
 
+## Training on the photos (`--colmap` with `--train N`)
+
+`photos_train.odin`, stage 6. The file's splats trained against the photos for N steps, one photo a step, shuffled every round; `--export` (required) writes the result.
+
+- **What trains**: every splat draws, so the neighbours the photos see still cover and colour them, but only those inside `--cut` (`cpu.inside_cut_splat`, as `--export` cuts) train: Adam skips the rest (`train_fit_freeze`; their m and v stay 0). Which splats train is fixed at the start; `--export` writes exactly those, with base colour only (sandtable draws no SH). Without `--cut` everything trains. `--keep` and `--crop` are refused here.
+- **Photos**: `photos.odin`'s split; the badly posed left out. All are decoded once, in threads, at the training size as 8-bit RGB (home: 672 at 1920 x 1080, 4.2 GB): a 4K JPEG takes about as long to decode and scale as a step. Each step turns the next photo into the loss's f32 target while the GPU runs this one.
+- **Rates**: the capture is already trained, so the position's rate falls log-linearly from 1.6e-5 to 1.6e-6 times the cameras' radius (3DGS's: 1.1 times the farthest training camera from their mean), the tail of 3DGS's schedule; the others are 3DGS's (`cpu.adam_default`). `--photo-lr X` scales every rate, the position's schedule too. Home at x1, 30,000 steps: the loss 0.156 → 0.120, held out 18.83 → 19.18 dB, SSIM 0.636 → 0.593 (its low, 0.563, at step 5,000).
+- **Tile pairs**: one forward pass per photo at the start finds the most a photo wants; the step holds 1.25 times that. The log prints the most wanted since its last line, and the end counts any step that went over (its image clipped).
+- **Scores**: the held-out photos before, every 5,000 steps and after: PSNR and SSIM over the whole photo, and PSNR over the cut's pixels: those its own splats cover at least half, drawn once at the start with every frozen splat transparent. The frozen neighbours cap the whole photo's gain; the cut is what sandtable gets. Every 8th training photo (home: 73) is scored beside them, whole photo only, with its lead over the held-out photos: a lead that grows means training fits each photo rather than the scene.
+- **Checkpoints**: at every score the cut is written beside the export, as Brush keeps its exports: `OUT_5000.ply`, `OUT_10000.ply`, ...; `OUT.ply` at the end (home: about 460 MB each).
+
+- **Exposure** (`--photo-exposure`): each training photo's gain and offset per channel, fitted every step it is drawn: least squares of the render to the photo, pulled toward 1 and 0 (`cpu.EXPOSURE_RIDGE`, 0.01). The loss uses it relative to the mean over the photos fitted so far (`cpu.exposure_relative`), so the average photo is identity and what the photos share stays the splats' to carry; held fixed for the step's gradient (dL/dC is the relative gain times the loss's). Two passes before the loss: `exp_stats` (the sums of C, Y, C², C·Y per channel, positive terms, atomics) and `exp_solve` (one thread, the 2 x 2 system per channel, then the mean over the fitted slots and the relative exposure). Used as fitted (0049), home's offsets took the photos' shared brightness (median +0.075) and the splats went darker: held out −0.91 dB at 5,000 steps, x0.1. On the fixture with every photo 0.06 brighter (held out too) and the training photos also through random gains and offsets, 400 steps: held out 25.78 dB without exposure, 25.76 as fitted (offsets centred on +0.059), 29.02 relative. The scores use no exposure: sandtable draws without one. The log gives the spread of the photos' gains and offsets at each score. On the fixture with its training photos through random gains 0.7 to 1.3 and offsets ±0.08 (held-out photos untouched), 400 steps: held out 25.82 → 28.40 dB without it, → 35.25 dB with it; with the pull at 0.001, 32.72.
+
+- **Baked SH** (`--photo-bake-sh`, with `--train 0` too): before judging or training, each splat's base colour becomes its SH colour (the `.ply`'s, read again: the file unpruned) averaged over the cameras of about 64 training photos evenly spaced by name (all if fewer) that have it in view, inside the frustum between near and far, no occlusion (`cpu.sh_bake_range`, in threads). The higher degrees average to zero over the whole sphere, not over the directions a drone films from; dropped, they take that average with them, and home's renders were darker than its photos. A splat no camera sees takes its colour from the cameras' mean position. On `tools/photo_scene.py OUT sh up` (every splat brighter from above, every photo from above): base colour 16.49 dB, baked 20.09; 200 steps reach 20.56 from base and 20.55 from baked, so on a uniform bias the bake is where training gets to. On `sh` alone (random SH, no direction favoured) baked is level with base (20.41 against 20.62).
+
+Not yet: densification.
+
+In the sandbox, the fixture's splats with colour (±0.5 in f_dc) and opacity (±1 logit) noise, 600 steps, only a 3 x 3 m rectangle round the box training (2101 of 4000): held out 25.82 → 27.05 dB, the cut's pixels (18% of each photo) 24.27 → 33.56 dB; the export holds the 2101 `--export --cut` keeps. With no cut, 250 steps: 25.82 → 41.27 dB.
+
+```
+./splatview --colmap $C --cut $CUT --train 30000 --export ~/odin/owgpu/home_photos_30k.ply $S/export_30000.ply
+```
+
 ## Code
 
 | File | Holds | Tests |
@@ -672,6 +697,7 @@ Scores clip the render to 0..1 first, as a photo is: a colour over 1 (SH can giv
 | `check.odin` | `--check`'s groups, its quiet output and the summary line | |
 | `colmap_check.odin` | `--check colmap`: COLMAP's points through the photos' cameras | `--check colmap` |
 | `photos.odin` | the photos (load, scale, held out, badly posed) and `--train 0` against them; `--photo-sh`, `--photo-dump` | `--colmap --train 0` |
+| `photos_train.odin` | `--colmap --train N`: training on the photos, the cut's splats only, held-out scores whole and in the cut | `--check fit` (the mask) |
 | `cpu/sh.odin` | view-dependent colour (SH 1 to 3) read from a `.ply` and evaluated per camera, for judging only | `odin test cpu` |
 | `project.odin` | the project pass, the game camera's reproject kernel, GPU timing, `--check` | `--check` |
 | `game.odin` | the game camera's art target, the upscale over the window, the reproject check | `--check` |
@@ -681,7 +707,7 @@ Scores clip the render to 0..1 first, as a photo is: a colour over 1 (SH can giv
 | `train.odin` | training's blend on the GPU: forward and backward on the tile lists, f32 atomics, and its check | `--check` |
 | `train_proj.odin` | training's projection on the GPU: forward and backward per splat, and its check | `--check` |
 | `train_run.odin` | `--train`: targets from the capture before `--keep`, the repair, PSNR and SSIM on held-out views | |
-| `train_fit.odin` | training's loss (L1 + SSIM) and Adam on the GPU, hooked into the step; the fit check | `--check` |
+| `train_fit.odin` | training's loss (L1 + SSIM) and Adam on the GPU (with a per-splat frozen mask), hooked into the step; the fit check | `--check` |
 | `train_step.odin` | a whole training step on the GPU: project, compact, depth sort, bin, tile sort, blend forward and backward, back through the projection, timed per pass; its check against `cpu.train_step` | `--check` |
 | `draw.odin` | the hardware Gaussian draw, soft and crisp, and the depth target | on the Mac |
 | `spz/` | `.spz` loading and export through ospz (the one package with a dependency) | `odin test spz` |

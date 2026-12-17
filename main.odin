@@ -67,6 +67,9 @@ Options :: struct {
 	keep:          f32,      // share of the most important splats kept, 0 < keep <= 1
 	colmap:        string,   // --colmap: a COLMAP text model of the photos (cpu/colmap.odin)
 	photo_size:    int,      // --photo-size: the photos' long side for training (photos.odin)
+	photo_lr:      f64,      // --photo-lr: every Adam rate of training on photos times this (default 1)
+	photo_exposure: bool,    // --photo-exposure: per-photo gain and offset in training on photos
+	photo_bake_sh: bool,     // --photo-bake-sh: the SH averaged over the training cameras, as base colour
 	photo_sh:      bool,     // --photo-sh: judge with the .ply's view-dependent colour too
 	photo_dump:    string,   // --photo-dump: write the worst, median and best photo here
 	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
@@ -117,11 +120,19 @@ usage :: proc() {
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --train N      repair what --keep left: N steps against renders of the capture before --keep
                  from 96 views (every 8th held out to judge it), then open the viewer on the
-                 trained splats; with --export, write them (a 3DGS .ply, or .spz) and quit
+                 trained splats; with --export, write them (a 3DGS .ply, or .spz) and quit;
+                 with --colmap, train on the photos instead (needs --export; see --colmap)
   --colmap DIR   the photos' COLMAP model (text, pinhole: the collector's recon/undistorted, or its
                  sparse/0); with --check, check that our cameras see its points where COLMAP did;
-                 with --train 0, judge the cloud against the held-out photos (every 8th by name)
+                 with --train 0, judge the cloud against the held-out photos (every 8th by name);
+                 with --train N, train N steps on the rest: every splat draws, those inside --cut
+                 train (the rest frozen), and --export writes the cut's (photos_train.odin)
   --photo-size N the photos' long side for training, default 1920 (Brush's --max-resolution)
+  --photo-lr X   training on photos: every Adam rate (the position's whole schedule too) times X, default 1
+  --photo-bake-sh  with --colmap: each splat's base colour becomes its SH colour (the .ply's) averaged
+                 over the training photos' cameras that see it, before judging or training
+  --photo-exposure  training on photos: each photo's gain and offset per channel, fitted every step;
+                 the scores use none (sandtable draws without one)
   --photo-sh     with --train 0: also judge with the .ply's view-dependent colour (SH 1 to 3)
   --photo-dump DIR  with --train 0: write the worst, median and best photo, render beside photo
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
@@ -272,6 +283,14 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.photo_size = strconv.parse_int(v) or_return
 			if o.photo_size < 16 do return o, false
+		case "--photo-bake-sh":
+			o.photo_bake_sh = true
+		case "--photo-exposure":
+			o.photo_exposure = true
+		case "--photo-lr":
+			v := next(args, &i) or_return
+			o.photo_lr = strconv.parse_f64(v) or_return
+			if !(o.photo_lr > 0) do return o, false
 		case "--train":
 			v := next(args, &i) or_return
 			o.train = strconv.parse_int(v) or_return
@@ -321,6 +340,29 @@ main :: proc() {
 	}
 	check_verbose = opts.verbose
 	print_setup = opts.check == {} || opts.verbose
+	// --colmap --train N: training on the photos keeps every splat (the cut
+	// says which train) and must write what it trained
+	photo_training := opts.colmap != "" && opts.train > 0 && opts.check == {}
+	if photo_training {
+		if opts.keep < 1 || opts.crop != nil {
+			fmt.eprintln("photos: --keep and --crop do not go with training on photos: --cut says which splats train, and every splat draws")
+			os.exit(2)
+		}
+		if opts.export == "" {
+			fmt.eprintln("photos: training on photos needs --export OUT.ply (or .spz): the cut's trained splats are written there")
+			os.exit(2)
+		}
+		if opts.photo_sh || opts.photo_dump != "" {
+			fmt.eprintln("photos: --photo-sh and --photo-dump go with --train 0")
+			os.exit(2)
+		}
+	} else if opts.photo_bake_sh && opts.colmap == "" {
+		fmt.eprintln("photos: --photo-bake-sh goes with --colmap")
+		os.exit(2)
+	} else if opts.photo_exposure || opts.photo_lr > 0 {
+		fmt.eprintln("photos: --photo-exposure and --photo-lr go with --colmap and --train N")
+		os.exit(2)
+	}
 
 	// The photos' cameras: a CPU check, before any file or window. --colmap
 	// with --check adds it; --check colmap alone needs no cloud.
@@ -392,7 +434,7 @@ main :: proc() {
 
 		// Pruning, in place: the crop, then the share kept. The framing
 		// follows what is left.
-		if opts.cut.kind != .None || opts.crop != nil || opts.keep < 1 {
+		if !photo_training && (opts.cut.kind != .None || opts.crop != nil || opts.keep < 1) {
 			before := len(cloud)
 			full := cloud // the allocation, to free
 			kept := cloud
@@ -502,18 +544,23 @@ main :: proc() {
 	if !scene_ok do os.exit(1)
 	defer grid_destroy(&scene)
 
-	// --colmap with --train 0: the cloud against the photos (photos.odin)
+	// --colmap with --train 0: the cloud against the photos (photos.odin);
+	// with --train N, trained on them (photos_train.odin)
 	if opts.colmap != "" && opts.train >= 0 && len(cloud) > 0 {
-		if opts.train > 0 {
-			fmt.eprintln("photos: training on the photos is the next patch; --train 0 judges against them")
+		size := opts.photo_size if opts.photo_size > 0 else PHOTO_SIZE_DEFAULT
+		if opts.photo_bake_sh && !source_is_ply {
+			fmt.eprintln("photos: --photo-bake-sh reads the view-dependent colour from a .ply")
 			os.exit(2)
 		}
-		size := opts.photo_size if opts.photo_size > 0 else PHOTO_SIZE_DEFAULT
+		bake := opts.path if opts.photo_bake_sh else ""
+		if opts.train > 0 {
+			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake) else 1)
+		}
 		if opts.photo_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")
 			os.exit(2)
 		}
-		os.exit(0 if photo_judge(&g, cloud, opts.colmap, size, info.extent, opts.path if opts.photo_sh else "", opts.photo_dump) else 1)
+		os.exit(0 if photo_judge(&g, cloud, opts.colmap, size, info.extent, opts.path if opts.photo_sh else "", opts.photo_dump, bake) else 1)
 	}
 
 	// --train: repair the kept splats, then write them (--export) or show them
