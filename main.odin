@@ -74,6 +74,8 @@ Options :: struct {
 	photo_dump:    string,   // --photo-dump: write the worst, median and best photo here
 	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/mcmc.odin)
 	max_splats:    int,      // --max-splats: the cap of --from-points (default MAX_SPLATS_DEFAULT)
+	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
+	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
 	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
 	raster:        Raster_Variant, // the tile raster's batch and sub-tiles
 	bin:           Bin_Variant,    // where binning gets each splat's tiles
@@ -143,6 +145,8 @@ usage :: proc() {
                  (3DGS-MCMC) up to --max-splats; the whole scene trains, --export writes it all
                  (cut it afterwards: --cut ... --export with the trained file)
   --max-splats N --from-points' cap, default 3000000
+  --mcmc-opacity-reg X  --from-points' opacity regulariser, default 0.01 (0: none)
+  --mcmc-noise-lr X     --from-points' position noise, default 5e5 (0: none)
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
   --bin MODE     folded (default: the project pass stored each splat's tiles) or count (binning works them out)
   --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit
@@ -152,6 +156,7 @@ usage :: proc() {
 
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1, bin = .Folded, train = -1}
+	o.mcmc_opacity_reg, o.mcmc_noise_lr = -1, -1 // the defaults: cpu.mcmc_default's
 	// A refusal names the flag and the value it took: the usage alone did
 	// not say which, and an empty shell variable makes a flag take the next
 	// flag as its value (--view $V --sweep 3 with V unset).
@@ -297,6 +302,14 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.photo_exposure = true
 		case "--from-points":
 			o.from_points = true
+		case "--mcmc-opacity-reg":
+			v := next(args, &i) or_return
+			o.mcmc_opacity_reg = strconv.parse_f64(v) or_return
+			if o.mcmc_opacity_reg < 0 do return o, false
+		case "--mcmc-noise-lr":
+			v := next(args, &i) or_return
+			o.mcmc_noise_lr = strconv.parse_f64(v) or_return
+			if o.mcmc_noise_lr < 0 do return o, false
 		case "--max-splats":
 			v := next(args, &i) or_return
 			o.max_splats = strconv.parse_int(v) or_return
@@ -604,7 +617,7 @@ main :: proc() {
 		}
 		bake := opts.path if opts.photo_bake_sh else ""
 		if opts.train > 0 {
-			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats) else 1)
+			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr) else 1)
 		}
 		if opts.photo_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")

@@ -156,7 +156,7 @@ mcmc_adam_matches_adam :: proc(t: ^testing.T) {
 	for i in 0 ..< n do vis[i] = i % 3 != 0
 	p3 := make([]f64, n * P, context.temp_allocator)
 	copy(p3, p2)
-	mcmc_adam_step(a, {visible_only = true, opacity_reg = 0.01, scale_reg = 0.01}, 2, n, p3, g, m2, v2, vis, nil)
+	mcmc_adam_step(a, {visible_only = true, opacity_reg = 0.01, scale_reg = 0.01, radius = 3}, 2, n, p3, g, m2, v2, vis, nil)
 	for i in 0 ..< n do if !vis[i] {
 		for j in 0 ..< P {
 			k := i * P + j
@@ -184,9 +184,10 @@ mcmc_noise_sizes :: proc(t: ^testing.T) {
 	p[3], p[4], p[5] = math.ln(0.1), math.ln(0.1), math.ln(0.1)
 	p[9] = 1
 	p[10] = 6 // opacity 0.998
-	opaque := mcmc_noise(p[:], 1e-4, MCMC_NOISE_LR, 3, 4, 1)
+	f := mcmc_noise_factor(mcmc_default(1), 1e-4)
+	opaque := mcmc_noise(p[:], f, 3, 4, 1)
 	p[10] = -8 // 0.0003
-	clear := mcmc_noise(p[:], 1e-4, MCMC_NOISE_LR, 3, 4, 1)
+	clear := mcmc_noise(p[:], f, 3, 4, 1)
 	e := noise_normal3(3, 4, 1)
 	want := 1e-4 * MCMC_NOISE_LR * 0.01 * e * (1 / (1 + math.exp(-100 * (MCMC_MIN_OPACITY - 1 / (1 + math.exp(8.0))))))
 	testing.expectf(t, abs(opaque.x) < 1e-30, "opaque moved %v", opaque)
@@ -211,4 +212,53 @@ adam_keeps_colour :: proc(t: ^testing.T) {
 	ok := true
 	for j in 11 ..< 14 do if p[j] != 1 || p[P + j] != 0 do ok = false
 	testing.expectf(t, ok, "colour left [0, 1]: %v %v", p[11:14], p[P + 11:][:3])
+}
+
+// the noise and the scale regulariser do not care what unit the scene is in:
+// the same scene k times larger moves its splats k times as far, and the
+// same Adam step on log scale (the gradient relative to the photometric is
+// what Adam sees: here the regulariser's against a scale-free stand-in)
+@(test)
+mcmc_scale_free :: proc(t: ^testing.T) {
+	p := [TRAIN_PARAMS]f64{}
+	for k in 3 ..< 6 do p[k] = math.ln(0.05)
+	p[9] = 1
+	p[10] = -8
+	q := p
+	K :: 37.0
+	q[0], q[1], q[2] = K * p[0], K * p[1], K * p[2]
+	for k in 3 ..< 6 do q[k] = p[k] + math.ln(K)
+	a := mcmc_noise(p[:], mcmc_noise_factor(mcmc_default(1), 1.6e-4 * 1), 3, 4, 1)
+	b := mcmc_noise(q[:], mcmc_noise_factor(mcmc_default(K), 1.6e-4 * K), 3, 4, 1)
+	testing.expectf(t, abs(b.x - K * a.x) < 1e-9 * abs(K * a.x) && abs(b.z - K * a.z) < 1e-9 * abs(K * a.z), "noise %v, %v times %v", b, K, a)
+	ra := mcmc_scale_reg(mcmc_default(1), 10) * math.exp(p[3])
+	rb := mcmc_scale_reg(mcmc_default(K), 10) * math.exp(q[3])
+	testing.expectf(t, abs(rb - ra) < 1e-12 * ra, "scale regulariser %v against %v", rb, ra)
+}
+
+// a splat with a NaN: moved like the dead, never a source, and the picks still
+// spread by opacity (one NaN weight sent every pick to the last candidate)
+@(test)
+mcmc_refine_nan :: proc(t: ^testing.T) {
+	rng := rand.create(9)
+	context.random_generator = rand.default_random_generator(&rng)
+	live := 1000
+	params := make([]Record, live, context.temp_allocator)
+	m := make([]Record, live, context.temp_allocator)
+	v := make([]Record, live, context.temp_allocator)
+	for i in 0 ..< live {
+		params[i][R_ROT + 3] = 1
+		params[i][R_OPACITY] = f32(rand.float64_range(-2, 2))
+		if i % 5 == 0 do params[i][R_OPACITY] = -8
+	}
+	params[37][R_LOG_SCALE + 1] = math.nan_f32()
+	params[38][R_OPACITY] = math.nan_f32()
+	m[39][2] = math.inf_f32(1)
+	st := mcmc_refine(params, m, v, live, live, context.random_generator)
+	testing.expectf(t, st.broken == 3 && st.broken_by[2] == 1 && st.broken_by[1] == 1 && st.broken_by[5] == 1, "broken %d by %v", st.broken, st.broken_by)
+	testing.expectf(t, st.dead == 203, "dead %d", st.dead)
+	testing.expectf(t, st.max_picks < 10, "one source picked %d times of %d", st.max_picks, st.dead)
+	for i in 37 ..< 40 {
+		for k in 0 ..< 16 do testing.expectf(t, !math.is_nan(params[i][k]) && !math.is_inf(params[i][k]) && !math.is_nan(m[i][k]) && !math.is_inf(m[i][k]), "slot %d still broken", i)
+	}
 }

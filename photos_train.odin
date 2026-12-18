@@ -182,7 +182,7 @@ checkpoint_path :: proc(export: string, s: int) -> string {
 	return fmt.tprintf("%s_%d%s", export[:len(export) - len(ext)], s, ext)
 }
 
-photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0) -> bool {
+photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1) -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -414,7 +414,11 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	f := train_fit_init(g, &st, adam, len(m.images) if exposure else 0) or_return
 	defer train_fit_destroy(&f)
 	f.live = u32(live)
-	if mcmc do f.mcmc = cpu.mcmc_default(17)
+	if mcmc {
+		f.mcmc = cpu.mcmc_default(radius, 17)
+		if opacity_reg >= 0 do f.mcmc.opacity_reg = opacity_reg
+		if noise_lr >= 0 do f.mcmc.noise_lr = noise_lr
+	}
 	train_fit_freeze(g, &f, frozen)
 	{
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
@@ -479,11 +483,12 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	// --from-points: the refines' generator and their log's sums
 	refine_rng := rand.create(13)
 	refine_gen := rand.default_random_generator(&refine_rng)
-	refines, refines_logged, moved, added: int
+	refines, refines_logged: int
+	rsum: cpu.Refine_Stats
 	refine_ms: f64
 	if mcmc do fmt.printfln(
-		"train: 3DGS-MCMC: Adam only where a photo sees, opacity and scale regularisers %.2g and %.2g, noise x%.0e; refine every %d steps from %d to %d: the dead (opacity <= %.3f) moved, %.0f%% added up to %d",
-		cpu.MCMC_OPACITY_REG, cpu.MCMC_SCALE_REG, f64(cpu.MCMC_NOISE_LR), cpu.MCMC_REFINE_EVERY, cpu.MCMC_REFINE_START, cpu.mcmc_refine_stop(steps), cpu.MCMC_MIN_OPACITY, 100 * cpu.MCMC_GROW, n,
+		"train: 3DGS-MCMC: Adam only where a photo sees, opacity and scale regularisers %.2g and %.2g, noise x%.0e, in a world of radius 1 as gsplat's (ours %.1f m); refine every %d steps from %d to %d: the dead (opacity <= %.3f) moved, %.0f%% added up to %d",
+		f.mcmc.opacity_reg, f.mcmc.scale_reg, f.mcmc.noise_lr, radius, cpu.MCMC_REFINE_EVERY, cpu.MCMC_REFINE_START, cpu.mcmc_refine_stop(steps), cpu.MCMC_MIN_OPACITY, 100 * cpu.MCMC_GROW, n,
 	)
 	t1 := time.tick_now()
 	for s in 0 ..< steps {
@@ -533,15 +538,27 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			rs := photo_refine(g, &st, &f, refine_gen) or_return
 			refine_ms += 1000 * time.duration_seconds(time.tick_since(tr))
 			refines += 1
-			moved += rs.dead
-			added += rs.added
+			cpu.refine_stats_add(&rsum, rs)
 			if refines % PHOTO_REFINE_LOG_EVERY == 0 || s + 1 == cpu.mcmc_refine_stop(steps) / cpu.MCMC_REFINE_EVERY * cpu.MCMC_REFINE_EVERY {
+				nr := refines - refines_logged
 				fmt.printfln(
-					"train: refine at step %d: %d live of %d  |  the last %d refines: %d dead moved, %d added  |  %.0f ms a refine",
-					s + 1, rs.live, n, refines - refines_logged, moved, added, refine_ms / f64(refines - refines_logged),
+					"train: refine at step %d: %d live of %d  |  the last %d refines: %d dead moved (%.0f%% of the live a refine), %d added  |  %.0f ms a refine",
+					s + 1, rs.live, n, nr, rsum.dead, 100 * f64(rsum.dead) / f64(nr) / f64(max(rs.live_before, 1)), rsum.added, refine_ms / f64(nr),
 				)
+				fmt.printfln(
+					"train:   why: of the dead, %.0f%% never updated since made, %.0f%% at the floor (0.005: made dead)  |  made %d, %.0f%% under opacity 0.01; %d sources picked over %d times (most %d)  |  live opacity 10/50/90%%: %.4f %.4f %.4f",
+					100 * f64(rsum.dead_untouched) / f64(max(rsum.dead, 1)), 100 * f64(rsum.dead_floor) / f64(max(rsum.dead, 1)), rsum.born, 100 * f64(rsum.born_low) / f64(max(rsum.born, 1)),
+					rsum.clamped, cpu.MCMC_N_MAX - 1, rsum.max_picks, rs.o10, rs.o50, rs.o90,
+				)
+				if rsum.broken > 0 {
+					names := cpu.BROKEN_NAMES
+					fmt.printf("train:   broken (not finite, moved like the dead): %d; by part:", rsum.broken)
+					for k in 0 ..< 6 do if rsum.broken_by[k] > 0 do fmt.printf(" %s %d", names[k], rsum.broken_by[k])
+					fmt.println()
+				}
 				refines_logged = refines
-				moved, added, refine_ms = 0, 0, 0
+				rsum = {}
+				refine_ms = 0
 			}
 		}
 		if exposure && ((s + 1) % PHOTO_SCORE_EVERY == 0 || s == steps - 1) do exposure_line(g, &f, erb, seen)

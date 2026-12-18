@@ -301,8 +301,8 @@ struct Adam_Params {
 	// cpu.Mcmc: all zero for plain Adam
 	visible_only: u32, // skip the splats this view culls (culls != 0): m and v unchanged
 	opacity_reg: f32,  // already over the live count
-	scale_reg: f32,    // already over 3 times the live count
-	noise: f32,        // the position's rate times noise_lr; 0: none
+	scale_reg: f32,    // cpu.mcmc_scale_reg: over 3 times the live count and the radius
+	noise: f32,        // cpu.mcmc_noise_factor: the position's rate times noise_lr over the radius²; 0: none
 	step: u32,         // t, the noise's draw
 	seed: u32,
 	_p0: u32,
@@ -589,8 +589,8 @@ train_fit_set_step :: proc(g: ^Gpu, f: ^Train_Fit, t: int) {
 		one_minus_beta1 = f32(1 - f.adam_cfg.beta1), one_minus_beta2 = f32(1 - f.adam_cfg.beta2),
 		visible_only = u32(f.mcmc.visible_only),
 		opacity_reg = f32(f.mcmc.opacity_reg / f64(max(f.live, 1))),
-		scale_reg = f32(f.mcmc.scale_reg / f64(3 * max(f.live, 1))),
-		noise = f32(f.adam_cfg.lr_position * f.mcmc.noise_lr),
+		scale_reg = f32(cpu.mcmc_scale_reg(f.mcmc, int(f.live))),
+		noise = f32(cpu.mcmc_noise_factor(f.mcmc, f.adam_cfg.lr_position)),
 		step = u32(t), seed = f.mcmc.seed,
 	}
 	wgpu.QueueWriteBuffer(g.queue, f.adam_params, 0, &a, size_of(a))
@@ -699,7 +699,7 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 	if !ok do return false
 	// Adam as training from points runs it (cpu/mcmc.odin): only the splats a
 	// view sees, the regularisers, the noise; the CPU's mcmc_adam_step judges it
-	f.mcmc = cpu.mcmc_default(5)
+	f.mcmc = cpu.mcmc_default(f64(extent), 5)
 	// The noise at FIT_NOISE_SHARE of training's: the comparison is linear in
 	// it, and at its full size it throws a capture's faint splats (Brush's
 	// home cut: many at 1 to 5% opacity) metres in a step, so the loss rose
@@ -875,6 +875,9 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 	// 14 parameters of each splat; the pads are not trained)
 	SLOT := [cpu.TRAIN_PARAMS]int{0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 3, 12, 13, 14} // Train_Splat order to the 16 floats
 	cp := make([]f64, n * cpu.TRAIN_PARAMS)
+	cp_at := [2][]f64{make([]f64, n * cpu.TRAIN_PARAMS), make([]f64, n * cpu.TRAIN_PARAMS)}
+	defer delete(cp_at[0])
+	defer delete(cp_at[1])
 	cg := make([]f64, n * cpu.TRAIN_PARAMS)
 	cm := make([]f64, n * cpu.TRAIN_PARAMS)
 	cv := make([]f64, n * cpu.TRAIN_PARAMS)
@@ -895,6 +898,9 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 			visible[i] = gc[t][i] == 0
 			if !visible[i] do culled += 1
 		}
+		// the parameters each step's Adam starts from: the regulariser's
+		// gradient comes from them
+		copy(cp_at[t], cp)
 		cpu.mcmc_adam_step(f.adam_cfg, f.mcmc, t + 1, n, cp, cg, cm, cv, visible, nil)
 	}
 	lr := cpu.adam_rates(f.adam_cfg)
@@ -908,15 +914,33 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		// allowed: FIT_ADAM_TOLERANCE of the CPU's change, and the f32
 		// rounding of the parameter (two of its ulps); e is the error over that
 		allowed := FIT_ADAM_TOLERANCE * abs(cp[k] - before) + 2.4e-7 * max(abs(before), abs(cp[k])) + 1e-6 * lr[j]
-		// the position's noise, two steps of it: Box-Muller's radius in f32,
-		// sqrt(-2 log u) for u near 1, keeps few bits; FIT_NOISE_TOLERANCE of
-		// the noise's size (its rate, fade and largest variance)
-		if j < 3 && f.mcmc.noise_lr > 0 {
-			q := cp[i * cpu.TRAIN_PARAMS:][:cpu.TRAIN_PARAMS]
-			o := 1 / (1 + math.exp(-q[10]))
-			fade := 1 / (1 + math.exp(100 * (o - cpu.MCMC_MIN_OPACITY)))
-			s2 := math.exp(2 * max(q[3], q[4], q[5]))
-			allowed += FIT_NOISE_TOLERANCE * 2 * f.adam_cfg.lr_position * f.mcmc.noise_lr * fade * s2
+		// the regulariser's gradient r at each step, from the parameters that
+		// step started from (rs), and its size (r, the larger, for m and v)
+		rs: [2]f64
+		for t in 0 ..< 2 {
+			q := cp_at[t][i * cpu.TRAIN_PARAMS:][:cpu.TRAIN_PARAMS]
+			if j == 10 {
+				o := 1 / (1 + math.exp(-q[10]))
+				rs[t] = f.mcmc.opacity_reg / f64(n) * o * (1 - o)
+			} else if j >= 3 && j < 6 {
+				rs[t] = cpu.mcmc_scale_reg(f.mcmc, n) * math.exp(q[j])
+			}
+		}
+		r := max(rs[0], rs[1])
+		for gs, t in ([][]f32{g1, g2}) do if !f.mcmc.visible_only || gc[t][i] == 0 {
+			x := abs(f64(gs[i * 16 + SLOT[j]]) + rs[t])
+			e2 := (x + f.adam_cfg.eps) * (x + f.adam_cfg.eps)
+			// Where the image's gradient cancels r to near eps (1e-15), Adam's
+			// step lr x / (|x| + eps) turns on x's last bits, and the GPU's r is
+			// f32 (the Mac: opacity 0.10, x about 3e-16, a step of 0.2 of its
+			// rate): lr eps δx / (|x| + eps)², δx f32's error in r. (r must be
+			// this step's: it cancels to 1e-6, and a step moves it 1%.)
+			allowed += lr[j] * f.adam_cfg.eps * 4.8e-7 * rs[t] / e2
+			// v under f32's smallest normal, which Metal flushes to 0
+			// (the Mac: rotation, g 3e-18, v 7e-39): √v̂ off by up to
+			// √(FLT_MIN / bc2), the step by lr |x| that / (|x| + eps)²
+			bc2 := 1 - math.pow(f.adam_cfg.beta2, f64(t + 1))
+			allowed += lr[j] * x * math.sqrt(1.1754944e-38 / bc2) / e2
 		}
 		e := abs(got - cp[k]) / allowed
 		adam_worst = max(adam_worst, e)
@@ -937,16 +961,6 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		// The regularisers' gradient r is added to the image's; where the two
 		// nearly cancel, the f32 sum keeps few bits, so the terms are |g| + |r|
 		// (r from the parameters after the steps: its size is what counts)
-		r: f64
-		{
-			q := cp[i * cpu.TRAIN_PARAMS:][:cpu.TRAIN_PARAMS]
-			if j == 10 {
-				o := 1 / (1 + math.exp(-q[10]))
-				r = f.mcmc.opacity_reg / f64(n) * o * (1 - o)
-			} else if j >= 3 && j < 6 {
-				r = f.mcmc.scale_reg / f64(3 * n) * math.exp(q[j])
-			}
-		}
 		b1 := f.adam_cfg.beta1
 		b2 := f.adam_cfg.beta2
 		t1 := abs(f64(g1[i * 16 + SLOT[j]])) + r

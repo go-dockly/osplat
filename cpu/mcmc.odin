@@ -219,16 +219,42 @@ noise_normal3 :: proc "contextless" (i, t, seed: u32) -> [3]f64 {
 	return {r1 * math.cos(2 * math.PI * u1), r1 * math.sin(2 * math.PI * u1), r2 * math.cos(2 * math.PI * u3)}
 }
 
+// The scene's size. gsplat trains in a world scaled so the cameras' radius
+// is about 1, and its settings are for that world. The noise is a rate (in
+// metres here: 1.6e-4 times the radius R) times a covariance (m²), so in
+// metres it is the normalised world's noise times R²/R = R... over R² of
+// ours: noise = lr noise_lr Σ / R². The scale regulariser is on the scale in
+// the normalised world, s / R. Unnormalised, home (R about 37 m) had noise
+// about 1,000 times gsplat's for its splats: 2.65 M of 3 M splats died
+// between refines, every refine.
 Mcmc :: struct {
 	visible_only: bool, // Adam skips the splats the view culls: m and v unchanged
 	opacity_reg:  f64,
 	scale_reg:    f64,
 	noise_lr:     f64,  // 0: no noise
+	radius:       f64,  // the scene's: the cameras' radius as the position's rate (cpu.adam_default's extent); 0 counts as 1
 	seed:         u32,
 }
 
-mcmc_default :: proc(seed: u32 = 1) -> Mcmc {
-	return {visible_only = true, opacity_reg = MCMC_OPACITY_REG, scale_reg = MCMC_SCALE_REG, noise_lr = MCMC_NOISE_LR, seed = seed}
+mcmc_default :: proc(radius: f64, seed: u32 = 1) -> Mcmc {
+	return {visible_only = true, opacity_reg = MCMC_OPACITY_REG, scale_reg = MCMC_SCALE_REG, noise_lr = MCMC_NOISE_LR, radius = radius, seed = seed}
+}
+
+@(private = "file")
+mcmc_radius :: proc(mc: Mcmc) -> f64 {
+	return mc.radius if mc.radius > 0 else 1
+}
+
+// the noise's factor on fade Σ ε: the position's rate times noise_lr over R²
+mcmc_noise_factor :: proc(mc: Mcmc, lr_position: f64) -> f64 {
+	r := mcmc_radius(mc)
+	return lr_position * mc.noise_lr / (r * r)
+}
+
+// the scale regulariser's factor on e^s, per log scale: over the live
+// splats' 3 axes, on the scale over R
+mcmc_scale_reg :: proc(mc: Mcmc, live: int) -> f64 {
+	return mc.scale_reg / (f64(3 * max(live, 1)) * mcmc_radius(mc))
 }
 
 @(private = "file")
@@ -237,10 +263,10 @@ sigmoid64 :: proc(x: f64) -> f64 {
 }
 
 // The noise one splat's position gets after its Adam update (3DGS-MCMC's
-// add_noise): Σ ε times the position's rate times noise_lr, faded by
+// add_noise): Σ ε times factor (mcmc_noise_factor), faded by
 // sigmoid(-100 (o - 0.005)), so only the nearly transparent wander. p is
 // Train_Splat's order (TRAIN_PARAMS).
-mcmc_noise :: proc(p: []f64, lr_position, noise_lr: f64, i, t, seed: u32) -> [3]f64 {
+mcmc_noise :: proc(p: []f64, factor: f64, i, t, seed: u32) -> [3]f64 {
 	o := sigmoid64(p[10])
 	fade := sigmoid64(-100 * (o - MCMC_MIN_OPACITY))
 	q := [4]f64{p[6], p[7], p[8], p[9]}
@@ -256,13 +282,13 @@ mcmc_noise :: proc(p: []f64, lr_position, noise_lr: f64, i, t, seed: u32) -> [3]
 	M := R * matrix[3, 3]f64{s.x, 0, 0, 0, s.y, 0, 0, 0, s.z}
 	sigma := M * linalg.transpose(M)
 	e := noise_normal3(i, t, seed)
-	return (lr_position * noise_lr * fade) * (sigma * e)
+	return (factor * fade) * (sigma * e)
 }
 
 // Adam's step t (from 1) for the first `live` splats with 3DGS-MCMC's
 // additions, in the order the GPU takes them: per splat, unless frozen,
 // - if the view sees it (or not visible_only): the regularisers' gradients
-//   added (opacity_reg/live times dσ/dlogit, scale_reg/(3 live) times e^s),
+//   added (opacity_reg/live times dσ/dlogit, mcmc_scale_reg times e^s),
 //   then Adam as adam_step;
 // - then the noise on its position, from the parameters Adam left.
 // visible and frozen are per splat (nil: all visible, none frozen).
@@ -279,7 +305,7 @@ mcmc_adam_step :: proc(a: Adam, mc: Mcmc, t: int, live: int, params, grads, m, v
 			copy(g[:], grads[i * P:][:P])
 			o := sigmoid64(p[10])
 			g[10] += mc.opacity_reg / f64(live) * o * (1 - o)
-			for k in 3 ..< 6 do g[k] += mc.scale_reg / f64(3 * live) * math.exp(p[k])
+			for k in 3 ..< 6 do g[k] += mcmc_scale_reg(mc, live) * math.exp(p[k])
 			for j in 0 ..< P {
 				k := i * P + j
 				m[k] = a.beta1 * m[k] + (1 - a.beta1) * g[j]
@@ -289,7 +315,7 @@ mcmc_adam_step :: proc(a: Adam, mc: Mcmc, t: int, live: int, params, grads, m, v
 			}
 		}
 		if mc.noise_lr > 0 {
-			d := mcmc_noise(p, a.lr_position, mc.noise_lr, u32(i), u32(t), mc.seed)
+			d := mcmc_noise(p, mcmc_noise_factor(mc, a.lr_position), u32(i), u32(t), mc.seed)
 			for k in 0 ..< 3 do p[k] += d[k]
 		}
 	}
@@ -318,6 +344,51 @@ mcmc_relocation :: proc(o: f64, copies: int) -> (new_o, coeff: f64) {
 
 Refine_Stats :: struct {
 	live_before, dead, added, live: int,
+	// why splats die (summed over refines for the log):
+	dead_untouched: int, // dead with m and v all 0: Adam never updated them since they were made
+	dead_floor:     int, // dead at the relocation's floor (opacity >= 0.0049): made dead, not driven there
+	born:           int, // slots written: sources and their copies
+	born_low:       int, // of those, at opacity under 0.01
+	clamped:        int, // sources picked more than MCMC_N_MAX - 1 times (their copies too opaque)
+	max_picks:      int,
+	o10, o50, o90:  f64, // the live's opacity before the refine (a sample)
+	// splats with a parameter or a moment not finite: moved like the dead,
+	// never a source (one NaN weight made the sum NaN, and every pick went to
+	// the last candidate: home, 2.2 M copies of one splat a refine)
+	broken:         int,
+	broken_by:      [6]int, // position, opacity, scale, rotation, colour, m or v
+}
+
+BROKEN_NAMES :: [6]string{"position", "opacity", "scale", "rotation", "colour", "m or v"}
+
+// which of a splat's parts are not finite (bits by BROKEN_NAMES)
+@(private = "file")
+broken_parts :: proc(p, m, v: Record) -> (bits: u8) {
+	fin :: proc(x: f32) -> bool {return !math.is_nan(x) && !math.is_inf(x)}
+	for k in 0 ..< 3 do if !fin(p[R_POS + k]) do bits |= 1
+	if !fin(p[R_OPACITY]) do bits |= 2
+	for k in 0 ..< 3 do if !fin(p[R_LOG_SCALE + k]) do bits |= 4
+	for k in 0 ..< 4 do if !fin(p[R_ROT + k]) do bits |= 8
+	if p[R_ROT] == 0 && p[R_ROT + 1] == 0 && p[R_ROT + 2] == 0 && p[R_ROT + 3] == 0 do bits |= 8
+	for k in 0 ..< 3 do if !fin(p[R_COLOUR + k]) do bits |= 16
+	for k in 0 ..< 16 do if !fin(m[k]) || !fin(v[k]) do bits |= 32
+	return
+}
+
+// adds a refine's stats into a sum for the log (quantiles: the last's)
+refine_stats_add :: proc(sum: ^Refine_Stats, r: Refine_Stats) {
+	sum.dead += r.dead
+	sum.added += r.added
+	sum.live = r.live
+	sum.dead_untouched += r.dead_untouched
+	sum.dead_floor += r.dead_floor
+	sum.born += r.born
+	sum.born_low += r.born_low
+	sum.clamped += r.clamped
+	sum.max_picks = max(sum.max_picks, r.max_picks)
+	sum.o10, sum.o50, sum.o90 = r.o10, r.o50, r.o90
+	sum.broken += r.broken
+	for k in 0 ..< 6 do sum.broken_by[k] += r.broken_by[k]
 }
 
 @(private = "file")
@@ -353,7 +424,7 @@ sample_by :: proc(cands: []int, weight: []f64, k: int, gen: rand.Generator) -> [
 // Splits each picked splat into itself and copies into the slots `into`
 // (picks[j] is copied to into[j]); their m and v cleared.
 @(private = "file")
-split_into :: proc(params, m, v: []Record, picks, into: []int) {
+split_into :: proc(params, m, v: []Record, picks, into: []int, st: ^Refine_Stats) {
 	count := make(map[int]int)
 	defer delete(count)
 	for s in picks do count[s] += 1
@@ -361,6 +432,10 @@ split_into :: proc(params, m, v: []Record, picks, into: []int) {
 		o := sigmoid64(f64(params[s][R_OPACITY]))
 		no, coeff := mcmc_relocation(o, c + 1)
 		no = clamp(no, MCMC_MIN_OPACITY, 1 - 1.1920929e-7)
+		st.born += c + 1
+		if no < 0.01 do st.born_low += c + 1
+		if c + 1 > MCMC_N_MAX do st.clamped += 1
+		st.max_picks = max(st.max_picks, c)
 		params[s][R_OPACITY] = f32(logit(no))
 		for k in 0 ..< 3 do params[s][R_LOG_SCALE + k] += f32(math.ln(coeff))
 		m[s] = {}
@@ -384,20 +459,45 @@ mcmc_refine :: proc(params, m, v: []Record, live, cap: int, gen: rand.Generator)
 	defer delete(dead)
 	defer delete(alive)
 	for i in 0 ..< live {
+		if bits := broken_parts(params[i], m[i], v[i]); bits != 0 {
+			st.broken += 1
+			for k in 0 ..< 6 do if bits & (1 << u8(k)) != 0 do st.broken_by[k] += 1
+			opac[i] = 0
+			append(&dead, i)
+			continue
+		}
 		opac[i] = sigmoid64(f64(params[i][R_OPACITY]))
 		if opac[i] <= MCMC_MIN_OPACITY do append(&dead, i)
 		else do append(&alive, i)
 	}
 	st.dead = len(dead)
+	for d in dead {
+		if m[d] == {} && v[d] == {} do st.dead_untouched += 1
+		if opac[d] >= 0.0049 do st.dead_floor += 1
+	}
+	{
+		// quantiles of a sample of the live
+		step := max(1, live / 65536)
+		smp: [dynamic]f64
+		defer delete(smp)
+		for i := 0; i < live; i += step do append(&smp, opac[i])
+		slice.sort(smp[:])
+		if len(smp) > 0 {
+			st.o10, st.o50, st.o90 = smp[len(smp) / 10], smp[len(smp) / 2], smp[len(smp) * 9 / 10]
+		}
+	}
 	if len(dead) > 0 && len(alive) > 0 {
 		picks := sample_by(alive[:], opac, len(dead), gen)
 		defer delete(picks)
-		split_into(params, m, v, picks, dead[:])
+		split_into(params, m, v, picks, dead[:], &st)
 	}
 	target := min(cap, int(f64(live) * (1 + MCMC_GROW)))
 	st.live = live
 	if target > live {
-		for i in 0 ..< live do opac[i] = sigmoid64(f64(params[i][R_OPACITY]))
+		for i in 0 ..< live {
+			opac[i] = sigmoid64(f64(params[i][R_OPACITY]))
+			if !(opac[i] >= 0) do opac[i] = 0 // not finite: never a source
+		}
 		all := make([]int, live)
 		defer delete(all)
 		for i in 0 ..< live do all[i] = i
@@ -406,7 +506,7 @@ mcmc_refine :: proc(params, m, v: []Record, live, cap: int, gen: rand.Generator)
 		into := make([]int, target - live)
 		defer delete(into)
 		for j in 0 ..< len(into) do into[j] = live + j
-		split_into(params, m, v, picks, into)
+		split_into(params, m, v, picks, into, &st)
 		st.added = target - live
 		st.live = target
 	}
