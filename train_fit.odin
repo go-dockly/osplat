@@ -295,9 +295,18 @@ struct Adam_Params {
 	eps: f32,
 	bc1: f32,  // 1 - beta1^t
 	bc2: f32,  // 1 - beta2^t
-	n: u32,
+	n: u32,    // the live splats (cpu/mcmc.odin); the buffers may hold more
 	one_minus_beta1: f32, // from the CPU: 1 - f32(0.999) is 1.3e-5 off 0.001
 	one_minus_beta2: f32,
+	// cpu.Mcmc: all zero for plain Adam
+	visible_only: u32, // skip the splats this view culls (culls != 0): m and v unchanged
+	opacity_reg: f32,  // already over the live count
+	scale_reg: f32,    // already over 3 times the live count
+	noise: f32,        // the position's rate times noise_lr; 0: none
+	step: u32,         // t, the noise's draw
+	seed: u32,
+	_p0: u32,
+	_p1: u32,
 }
 
 @group(0) @binding(0) var<uniform> A: Adam_Params;
@@ -306,20 +315,74 @@ struct Adam_Params {
 @group(0) @binding(3) var<storage, read_write> m: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> v: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> frozen: array<u32>; // a bit per splat
+@group(0) @binding(6) var<storage, read> culls: array<u32>;  // this step's, per splat
+
+// cpu.pcg and cpu.noise_uniform
+fn pcg(x: u32) -> u32 {
+	let s = x * 747796405u + 2891336453u;
+	let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+	return (w >> 22u) ^ w;
+}
+fn uniform01(i: u32, k: u32) -> f32 {
+	let h = pcg(i ^ pcg(A.step ^ pcg(k + A.seed)));
+	return (f32(h >> 8u) + 0.5) / 16777216.0;
+}
+
+fn sigmoid(x: f32) -> f32 {
+	return 1.0 / (1.0 + exp(-x));
+}
 
 @compute @workgroup_size(256)
 fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
 	let i = gid.x + gid.y * nwg.x * 256u;
 	if (i >= A.n) { return; }
 	if (((frozen[i >> 5u] >> (i & 31u)) & 1u) != 0u) { return; }
-	for (var k = 0u; k < 4u; k++) {
-		let j = i * 4u + k;
-		let g = grads[j];
-		let mj = A.beta1 * m[j] + A.one_minus_beta1 * g;
-		let vj = A.beta2 * v[j] + A.one_minus_beta2 * g * g;
-		m[j] = mj;
-		v[j] = vj;
-		params[j] -= A.lr[k] * (mj / A.bc1) / (sqrt(vj / A.bc2) + A.eps);
+	if (A.visible_only == 0u || culls[i] == 0u) {
+		// the regularisers' gradients: opacity's through the sigmoid, scale's through exp
+		let p0 = params[i * 4u];
+		let p1 = params[i * 4u + 1u];
+		let o = sigmoid(p0.w);
+		var add: array<vec4<f32>, 4>;
+		add[0] = vec4<f32>(0.0, 0.0, 0.0, A.opacity_reg * o * (1.0 - o));
+		add[1] = vec4<f32>(A.scale_reg * exp(p1.xyz), 0.0);
+		for (var k = 0u; k < 4u; k++) {
+			let j = i * 4u + k;
+			let g = grads[j] + add[k];
+			let mj = A.beta1 * m[j] + A.one_minus_beta1 * g;
+			let vj = A.beta2 * v[j] + A.one_minus_beta2 * g * g;
+			m[j] = mj;
+			v[j] = vj;
+			params[j] -= A.lr[k] * (mj / A.bc1) / (sqrt(vj / A.bc2) + A.eps);
+		}
+		// the colour in [0, 1], as cpu.adam_step: what 8 bits hold
+		let c = i * 4u + 3u;
+		params[c] = vec4<f32>(clamp(params[c].xyz, vec3<f32>(0.0), vec3<f32>(1.0)), params[c].w);
+	}
+	if (A.noise > 0.0) {
+		// cpu.mcmc_noise, from the parameters just updated
+		let p0 = params[i * 4u];
+		let p1 = params[i * 4u + 1u];
+		let q = params[i * 4u + 2u] / length(params[i * 4u + 2u]);
+		let x = q.x; let y = q.y; let z = q.z; let w = q.w;
+		// rows as cpu.quat_mat; WGSL builds by columns
+		let R = transpose(mat3x3<f32>(
+			vec3<f32>(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)),
+			vec3<f32>(2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)),
+			vec3<f32>(2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)),
+		));
+		let sc = exp(p1.xyz);
+		let M = mat3x3<f32>(R[0] * sc.x, R[1] * sc.y, R[2] * sc.z);
+		let sigma = M * transpose(M);
+		let u0 = uniform01(i, 0u);
+		let u1 = uniform01(i, 1u);
+		let u2 = uniform01(i, 2u);
+		let u3 = uniform01(i, 3u);
+		let r1 = sqrt(-2.0 * log(u0));
+		let r2 = sqrt(-2.0 * log(u2));
+		let TAU = 6.283185307179586;
+		let e = vec3<f32>(r1 * cos(TAU * u1), r1 * sin(TAU * u1), r2 * cos(TAU * u3));
+		let fade = sigmoid(-100.0 * (sigmoid(p0.w) - 0.005));
+		params[i * 4u] = vec4<f32>(p0.xyz + A.noise * fade * (sigma * e), p0.w);
 	}
 }
 `
@@ -340,8 +403,14 @@ Adam_Params :: struct {
 	bc1, bc2:     f32,
 	n:            u32,
 	one_minus_beta1, one_minus_beta2: f32, // in f64, then rounded: 1 - f32(0.999) is 1.3e-5 off
+	visible_only:  u32,
+	opacity_reg:   f32,
+	scale_reg:     f32,
+	noise:         f32,
+	step, seed:    u32,
+	_p:            [2]u32,
 }
-#assert(size_of(Adam_Params) == 96)
+#assert(size_of(Adam_Params) == 128)
 
 Fit_Pass :: enum {
 	Loss,
@@ -351,6 +420,8 @@ Fit_Pass :: enum {
 Train_Fit :: struct {
 	w, h, n:      u32,
 	adam_cfg:     cpu.Adam,
+	mcmc:         cpu.Mcmc, // all zero: plain Adam
+	live:         u32,      // the splats Adam updates: the first live (n unless refining)
 	loss_params:  wgpu.Buffer,
 	lp:           Loss_Params,
 	exposure:     wgpu.Buffer, // per slot two vec4: gain (w: fitted), offset; slot 0 identity, the last the loss's
@@ -381,6 +452,7 @@ Train_Fit :: struct {
 // photos may have an exposure (slots 1 to that; slot 0 is none).
 train_fit_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu, adam: cpu.Adam, exposure_slots := 0) -> (f: Train_Fit, ok: bool) {
 	f.w, f.h, f.n = st.w, st.h, st.n
+	f.live = st.n
 	f.adam_cfg = adam
 	px := u64(f.w * f.h)
 	nn := u64(f.n)
@@ -447,17 +519,18 @@ train_fit_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu, adam: cpu.Adam, exposure_sl
 	f.loss_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "loss", layout = f.loss_bgl, entryCount = len(lg), entries = &lg[0]})
 
 	f.adam_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train adam.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_ADAM_WGSL}})
-	ae := [6]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .Storage), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .Storage), buf(5, .ReadOnlyStorage)}
+	ae := [7]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .Storage), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .Storage), buf(5, .ReadOnlyStorage), buf(6, .ReadOnlyStorage)}
 	f.adam_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "adam", entryCount = len(ae), entries = &ae[0]})
 	f.adam_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "adam", bindGroupLayoutCount = 1, bindGroupLayouts = &f.adam_bgl})
 	f.adam = compute(g, f.adam_pl, f.adam_module, "adam")
-	ag := [6]wgpu.BindGroupEntry{
+	ag := [7]wgpu.BindGroupEntry{
 		{binding = 0, buffer = f.adam_params, size = size_of(Adam_Params)},
 		{binding = 1, buffer = st.tp.params, size = nn * 64},
 		{binding = 2, buffer = st.tp.grads, size = nn * 64},
 		{binding = 3, buffer = f.m, size = nn * 64},
 		{binding = 4, buffer = f.v, size = nn * 64},
 		{binding = 5, buffer = f.frozen, size = frozen_bytes(f.n)},
+		{binding = 6, buffer = st.tp.culls, size = nn * 4},
 	}
 	f.adam_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "adam", layout = f.adam_bgl, entryCount = len(ag), entries = &ag[0]})
 	if f.blur_h == nil || f.ssim == nil || f.dblur_h == nil || f.grad == nil || f.exp_stats_pipe == nil || f.exp_solve == nil || f.adam == nil {
@@ -499,8 +572,8 @@ train_fit_freeze :: proc(g: ^Gpu, f: ^Train_Fit, frozen: []bool) {
 	wgpu.QueueWriteBuffer(g.queue, f.frozen, 0, raw_data(bits), uint(len(bits) * 4))
 }
 
-// Adam's step t (from 1): the bias corrections. Written before the submit
-// that runs that step.
+// Adam's step t (from 1): the bias corrections, the live count and the MCMC
+// terms (f.mcmc). Written before the submit that runs that step.
 train_fit_set_step :: proc(g: ^Gpu, f: ^Train_Fit, t: int) {
 	lr := cpu.adam_rates(f.adam_cfg)
 	a := Adam_Params{
@@ -512,8 +585,13 @@ train_fit_set_step :: proc(g: ^Gpu, f: ^Train_Fit, t: int) {
 		},
 		beta1 = f32(f.adam_cfg.beta1), beta2 = f32(f.adam_cfg.beta2), eps = f32(f.adam_cfg.eps),
 		bc1 = f32(1 - math.pow(f.adam_cfg.beta1, f64(t))), bc2 = f32(1 - math.pow(f.adam_cfg.beta2, f64(t))),
-		n = f.n,
+		n = f.live,
 		one_minus_beta1 = f32(1 - f.adam_cfg.beta1), one_minus_beta2 = f32(1 - f.adam_cfg.beta2),
+		visible_only = u32(f.mcmc.visible_only),
+		opacity_reg = f32(f.mcmc.opacity_reg / f64(max(f.live, 1))),
+		scale_reg = f32(f.mcmc.scale_reg / f64(3 * max(f.live, 1))),
+		noise = f32(f.adam_cfg.lr_position * f.mcmc.noise_lr),
+		step = u32(t), seed = f.mcmc.seed,
 	}
 	wgpu.QueueWriteBuffer(g.queue, f.adam_params, 0, &a, size_of(a))
 }
@@ -556,7 +634,7 @@ train_adam_encode :: proc(f: ^Train_Fit, enc: wgpu.CommandEncoder) {
 	pass := fit_pass(f, enc, .Adam, &writes)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, f.adam_group)
 	wgpu.ComputePassEncoderSetPipeline(pass, f.adam)
-	nx, ny := dispatch_2d(f.n, 256)
+	nx, ny := dispatch_2d(max(f.live, 1), 256)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
 	wgpu.ComputePassEncoderEnd(pass)
 	wgpu.ComputePassEncoderRelease(pass)
@@ -586,6 +664,14 @@ FIT_TIMED :: 10
 FIT_LOSS_TOLERANCE :: 1e-4 // the loss, relative
 FIT_GRAD_TOLERANCE :: 1e-3 // dL/dC, of the largest
 FIT_ADAM_TOLERANCE :: 1e-3 // a parameter's change, relative; m and v 1e-5
+FIT_NOISE_TOLERANCE :: 1e-3 // a position's MCMC noise, of its size
+FIT_DETAILS :: 6 // of a failing comparison, lines printed
+FIT_NOISE_SHARE :: 1e-3 // the check's MCMC noise, of training's
+FIT_MV_TOLERANCE :: 1e-5 // m and v, relative to their terms
+
+// Train_Splat's parameters by index (cpu.TRAIN_PARAMS), for the details
+TRAIN_PARAM_NAMES := [cpu.TRAIN_PARAMS]string{"x", "y", "z", "log scale 0", "log scale 1", "log scale 2", "rot x", "rot y", "rot z", "rot w", "opacity", "red", "green", "blue"}
+FIT_LIVE_TOLERANCE :: 1e-6 // the image with half the splats live, against the rest drawn invisible
 FIT_FALL :: 0.8 // each view's last loss under this share of its first
 FIT_EXPOSURE_TOLERANCE :: 1e-4 // a fitted gain or offset, against the CPU's
 FIT_EXPOSURE_KINK :: 1e-5 // |exposed colour − target| under this: L1's sign is f32's rounding
@@ -611,6 +697,15 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 	f, ok = train_fit_init(g, &st, cpu.adam_default(f64(extent)), 2)
 	defer train_fit_destroy(&f)
 	if !ok do return false
+	// Adam as training from points runs it (cpu/mcmc.odin): only the splats a
+	// view sees, the regularisers, the noise; the CPU's mcmc_adam_step judges it
+	f.mcmc = cpu.mcmc_default(5)
+	// The noise at FIT_NOISE_SHARE of training's: the comparison is linear in
+	// it, and at its full size it throws a capture's faint splats (Brush's
+	// home cut: many at 1 to 5% opacity) metres in a step, so the loss rose
+	// (orbit 9 times on the Mac); training from points starts every splat at
+	// 0.5 and moves the dead every 100 steps
+	f.mcmc.noise_lr *= FIT_NOISE_SHARE
 	bg8 := BACKGROUND
 	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
 	train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
@@ -673,6 +768,8 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		p.opacity_logit += u(0.5)
 		for j in 0 ..< 3 do p.colour[j] = clamp(p.colour[j] + u(0.1), 0, 1)
 	}
+	// every 4th nearly transparent: the noise moves those (opacity 0.0025)
+	for &p, i in params do if i % 4 == 3 do p.opacity_logit = -6
 	start := make([]Train_Splat_32, n)
 	defer delete(start)
 	copy(start, params)
@@ -692,7 +789,9 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 	r_p := r_g2 + nn * 64
 	r_m := r_p + nn * 64
 	r_v := r_m + nn * 64
-	r_hist := r_v + nn * 64
+	r_c1 := r_v + nn * 64
+	r_c2 := r_c1 + nn * 4
+	r_hist := r_c2 + nn * 4
 	r_size := r_hist + u64(steps) * 4
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "fit readback", usage = {.MapRead, .CopyDst}, size = r_size})
 	defer release_buffer(rb)
@@ -718,7 +817,9 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.dl_dc, 0, rb, r_dl, u64(px) * 16)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, f.loss_out, 0, rb, r_loss, 16)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.grads, 0, rb, r_g1, nn * 64)
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.culls, 0, rb, r_c1, nn * 4)
 		case 1:
+			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.culls, 0, rb, r_c2, nn * 4)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.grads, 0, rb, r_g2, nn * 64)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, r_p, nn * 64)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, f.m, 0, rb, r_m, nn * 64)
@@ -742,6 +843,7 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 	gp := ([^]f32)(&bytes[r_p])[:n * 16]
 	gm := ([^]f32)(&bytes[r_m])[:n * 16]
 	gv := ([^]f32)(&bytes[r_v])[:n * 16]
+	gc := [2][]u32{([^]u32)(&bytes[r_c1])[:n], ([^]u32)(&bytes[r_c2])[:n]}
 	hist := make([]f64, steps)
 	defer delete(hist)
 	for s in 0 ..< steps do hist[s] = f64(([^]f32)(&bytes[r_hist])[s])
@@ -784,9 +886,16 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		s := start[i]
 		cp[i * cpu.TRAIN_PARAMS + j] = f64(([^]f32)(&s)[SLOT[j]])
 	}
+	visible := make([]bool, n)
+	defer delete(visible)
+	culled := 0
 	for gs, t in ([][]f32{g1, g2}) {
 		for i in 0 ..< n do for j in 0 ..< cpu.TRAIN_PARAMS do cg[i * cpu.TRAIN_PARAMS + j] = f64(gs[i * 16 + SLOT[j]])
-		cpu.adam_step(f.adam_cfg, t + 1, cp, cg, cm, cv)
+		for i in 0 ..< n {
+			visible[i] = gc[t][i] == 0
+			if !visible[i] do culled += 1
+		}
+		cpu.mcmc_adam_step(f.adam_cfg, f.mcmc, t + 1, n, cp, cg, cm, cv, visible, nil)
 	}
 	lr := cpu.adam_rates(f.adam_cfg)
 	adam_bad, mv_bad := 0, 0
@@ -799,26 +908,78 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		// allowed: FIT_ADAM_TOLERANCE of the CPU's change, and the f32
 		// rounding of the parameter (two of its ulps); e is the error over that
 		allowed := FIT_ADAM_TOLERANCE * abs(cp[k] - before) + 2.4e-7 * max(abs(before), abs(cp[k])) + 1e-6 * lr[j]
+		// the position's noise, two steps of it: Box-Muller's radius in f32,
+		// sqrt(-2 log u) for u near 1, keeps few bits; FIT_NOISE_TOLERANCE of
+		// the noise's size (its rate, fade and largest variance)
+		if j < 3 && f.mcmc.noise_lr > 0 {
+			q := cp[i * cpu.TRAIN_PARAMS:][:cpu.TRAIN_PARAMS]
+			o := 1 / (1 + math.exp(-q[10]))
+			fade := 1 / (1 + math.exp(100 * (o - cpu.MCMC_MIN_OPACITY)))
+			s2 := math.exp(2 * max(q[3], q[4], q[5]))
+			allowed += FIT_NOISE_TOLERANCE * 2 * f.adam_cfg.lr_position * f.mcmc.noise_lr * fade * s2
+		}
 		e := abs(got - cp[k]) / allowed
 		adam_worst = max(adam_worst, e)
-		if e > 1 do adam_bad += 1
+		if e > 1 {
+			// a failing check prints its details: the first few off
+			if adam_bad < FIT_DETAILS {
+				q := cp[i * cpu.TRAIN_PARAMS:][:cpu.TRAIN_PARAMS]
+				fmt.printfln(
+					"check fit      adam     off: splat %d %s, culled %d %d, opacity %.5f, scales %.2e %.2e %.2e  |  before %.9g gpu %.9g cpu %.9g  |  %.1f of allowed %.2e",
+					i, TRAIN_PARAM_NAMES[j], gc[0][i], gc[1][i], 1 / (1 + math.exp(-q[10])), math.exp(q[3]), math.exp(q[4]), math.exp(q[5]), before, got, cp[k], e, allowed,
+				)
+			}
+			adam_bad += 1
+		}
 		// m against the size of its terms: after two steps it is
 		// b1 (1 - b1) g1 + (1 - b1) g2, which cancels where g2 turns against
-		// g1; v is a sum of positive terms
+		// g1; v is a sum of positive terms, judged against them too.
+		// The regularisers' gradient r is added to the image's; where the two
+		// nearly cancel, the f32 sum keeps few bits, so the terms are |g| + |r|
+		// (r from the parameters after the steps: its size is what counts)
+		r: f64
+		{
+			q := cp[i * cpu.TRAIN_PARAMS:][:cpu.TRAIN_PARAMS]
+			if j == 10 {
+				o := 1 / (1 + math.exp(-q[10]))
+				r = f.mcmc.opacity_reg / f64(n) * o * (1 - o)
+			} else if j >= 3 && j < 6 {
+				r = f.mcmc.scale_reg / f64(3 * n) * math.exp(q[j])
+			}
+		}
 		b1 := f.adam_cfg.beta1
-		m_scale := b1 * (1 - b1) * abs(f64(g1[i * 16 + SLOT[j]])) + (1 - b1) * abs(f64(g2[i * 16 + SLOT[j]]))
+		b2 := f.adam_cfg.beta2
+		t1 := abs(f64(g1[i * 16 + SLOT[j]])) + r
+		t2 := abs(f64(g2[i * 16 + SLOT[j]])) + r
+		m_scale := b1 * (1 - b1) * t1 + (1 - b1) * t2
+		v_scale := b2 * (1 - b2) * t1 * t1 + (1 - b2) * t2 * t2
 		// (values under 1e-30 judged against 1e-30: near f32's smallest
 		// normal a value keeps few bits, and eps (1e-15) outweighs its root)
-		em := abs(f64(gm[i * 16 + SLOT[j]]) - cm[k]) / max(m_scale, 1e-30)
-		ev := abs(f64(gv[i * 16 + SLOT[j]]) - cv[k]) / max(abs(cv[k]), 1e-30)
+		// (and against m itself: with no gradient from the image, m is the
+		// regularisers' alone, all of one sign)
+		// Step 2's regulariser comes from step 1's parameter, which may be
+		// FIT_ADAM_TOLERANCE of its change (at most its rate) off the CPU's:
+		// r inherits that, relatively (opacity's: (1 - 2o) dlogit; scale's:
+		// dlog), so its share of the terms widens the limit (v twice: g²).
+		// Seen on the lizard: m from the regulariser alone 6e-6 to 9e-6 off.
+		share := r / max(t1, t2, 1e-300)
+		r_tol := share * FIT_ADAM_TOLERANCE * lr[j]
+		em := abs(f64(gm[i * 16 + SLOT[j]]) - cm[k]) / max(m_scale, abs(cm[k]), 1e-30) / (FIT_MV_TOLERANCE + r_tol)
+		ev := abs(f64(gv[i * 16 + SLOT[j]]) - cv[k]) / max(abs(cv[k]), v_scale, 1e-30) / (FIT_MV_TOLERANCE + 2 * r_tol)
 		mv_worst = max(mv_worst, em, ev)
-		if em > 1e-5 || ev > 1e-5 do mv_bad += 1
+		if em > 1 || ev > 1 {
+			if mv_bad < FIT_DETAILS do fmt.printfln(
+				"check fit      adam     m or v off: splat %d %s, culled %d %d  |  g %.3e %.3e r %.3e  |  m gpu %.6e cpu %.6e (%.1e)  v gpu %.6e cpu %.6e (%.1e)",
+				i, TRAIN_PARAM_NAMES[j], gc[0][i], gc[1][i], g1[i * 16 + SLOT[j]], g2[i * 16 + SLOT[j]], r, gm[i * 16 + SLOT[j]], cm[k], em, gv[i * 16 + SLOT[j]], cv[k], ev,
+			)
+			mv_bad += 1
+		}
 	}
 	wgpu.BufferUnmap(rb)
 	adam_ok := adam_bad == 0 && mv_bad == 0
 	check_line(
-		"check fit      adam     2 steps on the GPU's gradients, %d parameters: worst error %.2f of allowed (%.0e of the change and two f32 ulps), m and v %.1e (m of its terms)  |  %d off, m or v %d off  |  %s",
-		n * cpu.TRAIN_PARAMS, adam_worst, FIT_ADAM_TOLERANCE, mv_worst, adam_bad, mv_bad, "ok" if adam_ok else "MISMATCH",
+		"check fit      adam     2 steps on the GPU's gradients, %d parameters, %d splat-steps culled (left alone), MCMC's regularisers and noise: worst error %.2f of allowed (%.0e of the change and two f32 ulps), m and v %.2f of allowed (%.0e of their terms, more where the regulariser leads)  |  %d off, m or v %d off  |  %s",
+		n * cpu.TRAIN_PARAMS, culled, adam_worst, FIT_ADAM_TOLERANCE, mv_worst, FIT_MV_TOLERANCE, adam_bad, mv_bad, "ok" if adam_ok else "MISMATCH",
 	)
 
 	// the fit: each view's loss in the first round and the last
@@ -875,6 +1036,81 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 	check_line(
 		"check fit      frozen   every other splat frozen, %d steps: %d of %d frozen changed (must be 0), %d of %d free moved  |  %s",
 		K, max(frozen_bad, 0), n - free, moved, free, "ok" if freeze_ok else "MISMATCH",
+	)
+
+	// live: only the first half drawn and trained (a refine's cap,
+	// cpu/mcmc.odin). The image must be the one where the second half is
+	// invisible (opacity logit -30) and every splat live, and a round of
+	// steps must leave the second half bit for bit. Run after full steps, so
+	// the flags past the live ones are stale: the compaction must not read them.
+	live_bad, live_moved := 0, 0
+	live_img: f64 = -1
+	{
+		half := u32(n / 2)
+		pb := nn * 64
+		lrb := wgpu.DeviceCreateBuffer(g.device, &{label = "fit live readback", usage = {.MapRead, .CopyDst}, size = 2 * pb + 2 * u64(px) * 16})
+		defer release_buffer(lrb)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, lrb, 0, pb)
+		submit(g, enc)
+		// the image at live = half
+		st.tp.live = half
+		train_project_set_camera(g, &st.tp, cams[0])
+		enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_step_encode(&st, enc)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, lrb, 2 * pb, u64(px) * 16)
+		submit(g, enc)
+		if !map_wait(g, lrb, 2 * pb + 2 * u64(px) * 16) do return false
+		p0 := slice.clone(wgpu.BufferGetConstMappedRangeSlice(lrb, 0, uint(n), Train_Splat_32))
+		defer delete(p0)
+		wgpu.BufferUnmap(lrb)
+		// every splat live, the second half invisible
+		inv := slice.clone(p0)
+		defer delete(inv)
+		for k in int(half) ..< n do inv[k].opacity_logit = -30
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(inv), uint(pb))
+		st.tp.live = u32(n)
+		train_project_set_camera(g, &st.tp, cams[0])
+		enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_step_encode(&st, enc)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, lrb, 2 * pb + u64(px) * 16, u64(px) * 16)
+		submit(g, enc)
+		// a round of steps at live = half, from p0
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(p0), uint(pb))
+		st.tp.live = half
+		f.live = half
+		for k in 0 ..< K {
+			train_project_set_camera(g, &st.tp, cams[k])
+			train_fit_set_step(g, &f, steps + K + k + 1)
+			enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
+			train_fit_target(enc, targets, &f, k)
+			train_step_encode(&st, enc, &f)
+			submit(g, enc)
+		}
+		st.tp.live = u32(n)
+		f.live = u32(n)
+		enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, lrb, pb, pb)
+		submit(g, enc)
+		if !map_wait(g, lrb, 2 * pb + 2 * u64(px) * 16) do return false
+		after := wgpu.BufferGetConstMappedRangeSlice(lrb, uint(pb), uint(n), Train_Splat_32)
+		for k in 0 ..< n {
+			same := after[k] == p0[k]
+			if k >= int(half) && !same do live_bad += 1
+			if k < int(half) && !same do live_moved += 1
+		}
+		ia := wgpu.BufferGetConstMappedRangeSlice(lrb, uint(2 * pb), uint(px), [4]f32)
+		ib := wgpu.BufferGetConstMappedRangeSlice(lrb, uint(2 * pb + u64(px) * 16), uint(px), [4]f32)
+		live_img = 0
+		for k in 0 ..< px do for c in 0 ..< 4 do live_img = max(live_img, abs(f64(ia[k][c]) - f64(ib[k][c])))
+		wgpu.BufferUnmap(lrb)
+		// back to where the exposure check expects to start
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(p0), uint(pb))
+	}
+	live_ok := live_bad == 0 && live_moved > 0 && live_img >= 0 && live_img <= FIT_LIVE_TOLERANCE
+	check_line(
+		"check fit      live     the first %d of %d live: image against the rest invisible, max %.1e (limit %.0e); %d steps: %d of %d past the live changed (must be 0), %d of %d live moved  |  %s",
+		n / 2, n, live_img, FIT_LIVE_TOLERANCE, K, live_bad, n - n / 2, live_moved, n / 2, "ok" if live_ok else "MISMATCH",
 	)
 
 	// exposure: view 0's target through a known gain and offset, the image as
@@ -977,9 +1213,9 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		exp_gain[0], exp_gain[1], exp_gain[2], exp_err, exp_loss_err, exp_dl_err, exp_kinks, 3 * px, "ok" if exp_ok else "MISMATCH",
 	)
 
-	all_ok := zero_ok && loss_ok && adam_ok && fall_ok && freeze_ok && exp_ok
+	all_ok := zero_ok && loss_ok && adam_ok && fall_ok && freeze_ok && live_ok && exp_ok
 	if !all_ok do line, _ = strings.replace(line, "ok", "MISMATCH", 1, context.temp_allocator)
-	check_headline("%s  |  at the targets' splats %.0e  |  step 1 vs CPU: loss %.1e, dL/dC %.1e, adam %.2f of allowed  |  frozen %d changed  |  exposure %.1e", strings.trim_right(line, ","), zero_worst, loss_err, dl_err, adam_worst, max(frozen_bad, 0), exp_err)
+	check_headline("%s  |  at the targets' splats %.0e  |  step 1 vs CPU: loss %.1e, dL/dC %.1e, adam %.2f of allowed  |  frozen %d changed  |  past the live %d changed, image %.0e  |  exposure %.1e", strings.trim_right(line, ","), zero_worst, loss_err, dl_err, adam_worst, max(frozen_bad, 0), live_bad, live_img, exp_err)
 	for s in 0 ..< steps do check_line("check fit      step %2d  %-8s loss %.5f", s + 1, names[s % K], hist[s])
 
 	// timing: FIT_TIMED more steps, each pass on the GPU

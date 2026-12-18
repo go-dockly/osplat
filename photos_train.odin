@@ -37,7 +37,16 @@ package main
 // training-photo scores use none: sandtable draws without one. The log gives
 // their spread over the photos seen.
 //
-// No densification yet.
+// --from-points (max_splats > 0): the splats come from COLMAP's points
+// (cpu.points_to_splats) and densify by 3DGS-MCMC (cpu/mcmc.odin). Every
+// buffer holds max_splats; the first `live` draw and train. Adam runs only on
+// the splats a view sees, with MCMC's regularisers and its noise on the
+// nearly transparent; every MCMC_REFINE_EVERY steps from MCMC_REFINE_START to
+// 5/6 of the run, the parameters and Adam's moments are read back, the dead
+// moved onto live splats picked by opacity and the live grown by 5% up to the
+// cap (cpu.mcmc_refine), and written back. No cut: the whole scene trains and
+// is written. The position's rate is 3DGS's whole schedule, 1.6e-4 to 1.6e-6
+// times the cameras' radius.
 
 import "core:fmt"
 import "core:math"
@@ -61,6 +70,9 @@ PHOTO_PAIRS_HEADROOM :: 1.25 // over the most tile pairs a photo wants at the st
 PHOTO_FROZEN_LOGIT :: -30    // a frozen splat's opacity for the cut's cover: drawn as nothing
 PHOTO_COVER :: 0.5           // a pixel is the cut's where its splats cover this much
 PHOTO_PROBE :: 4             // of every PHOTO_HOLD_OUT training photos by name, this one is scored too
+PHOTO_MCMC_LR_POSITION_START :: 1.6e-4 // --from-points: 3DGS's schedule from the start
+PHOTO_MCMC_PAIRS_PER_SPLAT :: 6        // --from-points: tile pairs held per splat of the cap (home's capture wants 2.8)
+PHOTO_REFINE_LOG_EVERY :: 10           // refines between log lines
 
 Photo_Score :: struct {
 	psnr, ssim: f64, // the whole photo, mean over the photos
@@ -170,7 +182,7 @@ checkpoint_path :: proc(export: string, s: int) -> string {
 	return fmt.tprintf("%s_%d%s", export[:len(export) - len(ext)], s, ext)
 }
 
-photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "") -> bool {
+photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0) -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -183,11 +195,15 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		"photos: %d in %s at %d x %d (%d to train, %d held out: every %dth by name; %d badly posed left out)",
 		len(m.images), ps.images, ps.w, ps.h, ps.n_used, ps.n_held, PHOTO_HOLD_OUT, ps.n_off,
 	)
-	n := len(splats)
+	mcmc := max_splats > 0
+	live := len(splats)
+	// n: the buffers' splats; with --from-points the cap
+	n := max(max_splats, live) if mcmc else live
 	if n * 64 > int(g.limits.maxStorageBufferBindingSize) {
 		fmt.eprintfln("photos: %d splats need %d MiB in one binding; the adapter binds %d MiB", n, n * 64 >> 20, g.limits.maxStorageBufferBindingSize >> 20)
 		return false
 	}
+	fmt.printfln("photos: the adapter binds %d MiB in one buffer; %d splats take %d MiB", g.limits.maxStorageBufferBindingSize >> 20, n, n * 64 >> 20)
 	used, held: [dynamic]int
 	defer delete(used)
 	defer delete(held)
@@ -208,14 +224,17 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	defer delete(frozen)
 	n_train := 0
 	for s, k in splats {
-		frozen[k] = !cpu.inside_cut_splat(cut, s)
+		frozen[k] = !mcmc && !cpu.inside_cut_splat(cut, s)
 		if !frozen[k] do n_train += 1
 	}
+	if mcmc do n_train = n // the slots past the live: not frozen, not yet drawn
 	if n_train == 0 {
 		fmt.eprintln("photos: no splat inside the cut")
 		return false
 	}
-	if n_train < n {
+	if mcmc {
+		fmt.printfln("photos: %d splats from COLMAP's points train, densifying up to %d (3DGS-MCMC)", live, n)
+	} else if n_train < n {
 		fmt.printfln("photos: %d of %d splats inside the cut train (%.1f%%); the rest draw, frozen", n_train, n, 100 * f64(n_train) / f64(n))
 	} else {
 		fmt.printfln("photos: all %d splats train (no --cut)", n)
@@ -250,6 +269,8 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	params := make([]Train_Splat_32, n)
 	defer delete(params)
 	for s, i in splats do params[i] = train_splat_32(cpu.train_splat_from_packed(s))
+	// the slots past the live: never drawn, until a refine copies a splat there
+	for i in live ..< n do params[i] = {rot = {0, 0, 0, 1}, opacity_logit = PHOTO_FROZEN_LOGIT}
 	if bake_path != "" && !photo_bake_sh(&ps, bake_path, extent, params) do return false
 	bg8 := BACKGROUND
 	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
@@ -260,7 +281,11 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	// forward pass per photo (a step past its capacity draws a clipped image;
 	// the log says if one did).
 	capacity: u32
-	{
+	if mcmc {
+		limit := g.limits.maxStorageBufferBindingSize / 4
+		capacity = u32(min(u64(n) * PHOTO_MCMC_PAIRS_PER_SPLAT, limit, u64(max(u32))))
+		fmt.printfln("photos: tile pairs: capacity %d (%d per splat of the cap, binding limit %d)", capacity, PHOTO_MCMC_PAIRS_PER_SPLAT, limit)
+	} else {
 		t0 := time.tick_now()
 		st0 := train_step_init(g, u32(n), w, h) or_return
 		defer train_step_destroy(&st0)
@@ -287,6 +312,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 
 	st := train_step_init(g, u32(n), w, h, capacity) or_return
 	defer train_step_destroy(&st)
+	st.tp.live = u32(live)
 	train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 
 	// the cut's pixels in each held-out photo: frozen splats transparent
@@ -357,7 +383,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 
 	// the parameters back; the cut's written to export
 	write :: proc(g: ^Gpu, st: ^Train_Step_Gpu, frozen: []bool, n_train: int, export: string) -> bool {
-		n := len(frozen)
+		n := int(st.tp.live)
 		size := u64(n) * 64
 		rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo params readback", usage = {.MapRead, .CopyDst}, size = size})
 		defer release_buffer(rb)
@@ -366,7 +392,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		submit_wait(g, enc)
 		if !map_wait(g, rb, size) do return false
 		all := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(n), Train_Splat_32)
-		out := make([]Train_Splat_32, n_train)
+		out := make([]Train_Splat_32, min(n_train, n))
 		defer delete(out)
 		j := 0
 		for p, k in all do if !frozen[k] {
@@ -374,7 +400,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			j += 1
 		}
 		wgpu.BufferUnmap(rb)
-		return export_trained(out, export)
+		return export_trained(out[:j], export)
 	}
 
 	adam := cpu.adam_default(radius)
@@ -382,11 +408,13 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	adam.lr_rotation *= lr_scale
 	adam.lr_opacity *= lr_scale
 	adam.lr_colour *= lr_scale
-	lr0 := PHOTO_LR_POSITION_START * radius * lr_scale
+	lr0 := (PHOTO_MCMC_LR_POSITION_START if mcmc else PHOTO_LR_POSITION_START) * radius * lr_scale
 	lr1 := PHOTO_LR_POSITION_END * radius * lr_scale
 	adam.lr_position = lr0
 	f := train_fit_init(g, &st, adam, len(m.images) if exposure else 0) or_return
 	defer train_fit_destroy(&f)
+	f.live = u32(live)
+	if mcmc do f.mcmc = cpu.mcmc_default(17)
 	train_fit_freeze(g, &f, frozen)
 	{
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
@@ -448,6 +476,15 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	defer delete(tgt)
 	photo_to_target(rgb[order[0]], tgt)
 	clipped := 0
+	// --from-points: the refines' generator and their log's sums
+	refine_rng := rand.create(13)
+	refine_gen := rand.default_random_generator(&refine_rng)
+	refines, refines_logged, moved, added: int
+	refine_ms: f64
+	if mcmc do fmt.printfln(
+		"train: 3DGS-MCMC: Adam only where a photo sees, opacity and scale regularisers %.2g and %.2g, noise x%.0e; refine every %d steps from %d to %d: the dead (opacity <= %.3f) moved, %.0f%% added up to %d",
+		cpu.MCMC_OPACITY_REG, cpu.MCMC_SCALE_REG, f64(cpu.MCMC_NOISE_LR), cpu.MCMC_REFINE_EVERY, cpu.MCMC_REFINE_START, cpu.mcmc_refine_stop(steps), cpu.MCMC_MIN_OPACITY, 100 * cpu.MCMC_GROW, n,
+	)
 	t1 := time.tick_now()
 	for s in 0 ..< steps {
 		i := order[s % len(order)]
@@ -491,6 +528,22 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 				)
 			}
 		}
+		if mcmc && cpu.mcmc_refine_due(s + 1, steps) {
+			tr := time.tick_now()
+			rs := photo_refine(g, &st, &f, refine_gen) or_return
+			refine_ms += 1000 * time.duration_seconds(time.tick_since(tr))
+			refines += 1
+			moved += rs.dead
+			added += rs.added
+			if refines % PHOTO_REFINE_LOG_EVERY == 0 || s + 1 == cpu.mcmc_refine_stop(steps) / cpu.MCMC_REFINE_EVERY * cpu.MCMC_REFINE_EVERY {
+				fmt.printfln(
+					"train: refine at step %d: %d live of %d  |  the last %d refines: %d dead moved, %d added  |  %.0f ms a refine",
+					s + 1, rs.live, n, refines - refines_logged, moved, added, refine_ms / f64(refines - refines_logged),
+				)
+				refines_logged = refines
+				moved, added, refine_ms = 0, 0, 0
+			}
+		}
 		if exposure && ((s + 1) % PHOTO_SCORE_EVERY == 0 || s == steps - 1) do exposure_line(g, &f, erb, seen)
 		if (s + 1) % PHOTO_SCORE_EVERY == 0 && s + 1 < steps {
 			sc := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
@@ -505,5 +558,38 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	report("after ", after, tafter, &before, &tbefore, masks != nil)
 	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, scoring and the log included)", steps, secs, 1000 * secs / f64(steps))
 	if clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than the capacity %d: their images were clipped", clipped, st.capacity)
+	if mcmc do fmt.printfln("train: %d live splats of the cap %d", st.tp.live, n)
 	return write(g, &st, frozen, n_train, export)
+}
+
+// One refine of --from-points (cpu.mcmc_refine): the live splats' parameters
+// and Adam's moments read back, with room for the 5% it adds, refined and
+// written back; the live count follows.
+@(private = "file")
+photo_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, gen: rand.Generator) -> (rs: cpu.Refine_Stats, ok: bool) {
+	live := int(st.tp.live)
+	n := int(st.n)
+	k := min(n, live + live / 20 + 2) // the live and all a refine adds
+	size := u64(k) * 64
+	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "refine readback", usage = {.MapRead, .CopyDst}, size = 3 * size})
+	defer release_buffer(rb)
+	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, 0, size)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, f.m, 0, rb, size, size)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, f.v, 0, rb, 2 * size, size)
+	submit_wait(g, enc)
+	if !map_wait(g, rb, 3 * size) do return rs, false
+	all := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(3 * k), cpu.Record)
+	recs := slice.clone(all)
+	defer delete(recs)
+	wgpu.BufferUnmap(rb)
+	p, m, v := recs[:k], recs[k:][:k], recs[2 * k:][:k]
+	rs = cpu.mcmc_refine(p, m, v, live, n, gen)
+	assert(rs.live <= k)
+	wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(p), uint(rs.live * 64))
+	wgpu.QueueWriteBuffer(g.queue, f.m, 0, raw_data(m), uint(rs.live * 64))
+	wgpu.QueueWriteBuffer(g.queue, f.v, 0, raw_data(v), uint(rs.live * 64))
+	st.tp.live = u32(rs.live)
+	f.live = u32(rs.live)
+	return rs, true
 }

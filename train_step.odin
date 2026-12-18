@@ -118,8 +118,9 @@ fn rect_of(s: Splat) -> vec2<u32> {
 @compute @workgroup_size(256)
 fn flag(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
 	let i = linear_id(gid, nwg);
-	if (i >= C.n) { return; }
-	let visible = culls[i] == 0u;
+	if (i >= SP.n) { return; }
+	// past the live splats (C.n) nothing is drawn: the scan must see 0 there
+	let visible = i < C.n && culls[i] == 0u;
 	flags[i] = select(0u, 1u, visible);
 	var r = vec2<u32>(1u, 0u);
 	if (visible) { r = rect_of(splats[i]); }

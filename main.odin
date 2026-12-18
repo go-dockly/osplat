@@ -72,12 +72,16 @@ Options :: struct {
 	photo_bake_sh: bool,     // --photo-bake-sh: the SH averaged over the training cameras, as base colour
 	photo_sh:      bool,     // --photo-sh: judge with the .ply's view-dependent colour too
 	photo_dump:    string,   // --photo-dump: write the worst, median and best photo here
+	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/mcmc.odin)
+	max_splats:    int,      // --max-splats: the cap of --from-points (default MAX_SPLATS_DEFAULT)
 	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
 	raster:        Raster_Variant, // the tile raster's batch and sub-tiles
 	bin:           Bin_Variant,    // where binning gets each splat's tiles
 	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
 	stats:         bool,           // count what the raster did in the last frame (tiles_count)
 }
+
+MAX_SPLATS_DEFAULT :: 3_000_000
 
 // How long each sweep phase settles (pipeline switch, readbacks of the
 // phase before) before it is recorded.
@@ -135,6 +139,10 @@ usage :: proc() {
                  the scores use none (sandtable draws without one)
   --photo-sh     with --train 0: also judge with the .ply's view-dependent colour (SH 1 to 3)
   --photo-dump DIR  with --train 0: write the worst, median and best photo, render beside photo
+  --from-points  with --colmap and --train N, no cloud: start from COLMAP's points3D.txt and densify
+                 (3DGS-MCMC) up to --max-splats; the whole scene trains, --export writes it all
+                 (cut it afterwards: --cut ... --export with the trained file)
+  --max-splats N --from-points' cap, default 3000000
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
   --bin MODE     folded (default: the project pass stored each splat's tiles) or count (binning works them out)
   --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit
@@ -287,6 +295,12 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.photo_bake_sh = true
 		case "--photo-exposure":
 			o.photo_exposure = true
+		case "--from-points":
+			o.from_points = true
+		case "--max-splats":
+			v := next(args, &i) or_return
+			o.max_splats = strconv.parse_int(v) or_return
+			if o.max_splats < 1 do return o, false
 		case "--photo-lr":
 			v := next(args, &i) or_return
 			o.photo_lr = strconv.parse_f64(v) or_return
@@ -343,6 +357,20 @@ main :: proc() {
 	// --colmap --train N: training on the photos keeps every splat (the cut
 	// says which train) and must write what it trained
 	photo_training := opts.colmap != "" && opts.train > 0 && opts.check == {}
+	if opts.from_points {
+		if !photo_training || opts.path != "" {
+			fmt.eprintln("photos: --from-points trains from COLMAP's points: it goes with --colmap DIR and --train N, and no cloud file")
+			os.exit(2)
+		}
+		if opts.cut.kind != .None || opts.photo_bake_sh || opts.photo_exposure {
+			fmt.eprintln("photos: --from-points trains the whole scene: no --cut (cut the trained file afterwards), --photo-bake-sh or --photo-exposure")
+			os.exit(2)
+		}
+		if opts.max_splats == 0 do opts.max_splats = MAX_SPLATS_DEFAULT
+	} else if opts.max_splats > 0 {
+		fmt.eprintln("photos: --max-splats is --from-points' cap")
+		os.exit(2)
+	}
 	if photo_training {
 		if opts.keep < 1 || opts.crop != nil {
 			fmt.eprintln("photos: --keep and --crop do not go with training on photos: --cut says which splats train, and every splat draws")
@@ -399,7 +427,29 @@ main :: proc() {
 	ground_y: f32 // the ground plane the cut is drawn on: the 5th percentile of height
 	default_heights := [2]f32{-1, 10}
 	source_is_ply := true
-	if opts.path != "" {
+	if opts.from_points {
+		// COLMAP's points as the starting splats (cpu/mcmc.odin)
+		t0 := time.tick_now()
+		model, err := cpu.read_colmap(opts.colmap)
+		if err != "" {
+			fmt.eprintfln("photos: %s", err)
+			os.exit(1)
+		}
+		if len(model.points) == 0 {
+			fmt.eprintfln("photos: %s has no points in points3D.txt", model.dir)
+			os.exit(1)
+		}
+		cloud = cpu.points_to_splats(model.points, opts.max_splats)
+		cloud_alloc = cloud
+		info.center, info.extent = cpu.robust_bounds(cloud, 0.02, 0.98)
+		source_is_ply = false
+		fmt.printfln(
+			"points: %d of COLMAP's %d points as splats (opacity %.2f, %.2f times the rms distance to the 3 nearest); %.1f s",
+			len(cloud), len(model.points), cpu.MCMC_INIT_OPACITY, cpu.MCMC_INIT_SCALE, time.duration_seconds(time.tick_since(t0)),
+		)
+		fmt.printfln("bounds: centre %.2f, extent %.2f m (2nd-98th percentile, RUB)", info.center, info.extent)
+		cpu.colmap_free(model)
+	} else if opts.path != "" {
 		source_is_ply = file_is_ply(opts.path)
 		if source_is_ply {
 			err: cpu.Ply_Error
@@ -554,7 +604,7 @@ main :: proc() {
 		}
 		bake := opts.path if opts.photo_bake_sh else ""
 		if opts.train > 0 {
-			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake) else 1)
+			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats) else 1)
 		}
 		if opts.photo_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")

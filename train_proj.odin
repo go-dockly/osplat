@@ -279,7 +279,8 @@ Train_Camera :: struct {
 #assert(size_of(Train_Camera) == 160)
 
 Train_Project :: struct {
-	n:           u32,
+	n:           u32,         // the buffers' splats
+	live:        u32,         // those drawn and trained: the first live (n unless training refines, cpu/mcmc.odin)
 	camera:      wgpu.Buffer,
 	params:      wgpu.Buffer, // Train_Splat_32 per splat
 	splats:      wgpu.Buffer, // train.odin's Splat per splat
@@ -295,6 +296,7 @@ Train_Project :: struct {
 
 train_project_init :: proc(g: ^Gpu, n: u32) -> (tp: Train_Project, ok: bool) {
 	tp.n = n
+	tp.live = n
 	nn := u64(n)
 	tp.camera = wgpu.DeviceCreateBuffer(g.device, &{label = "train camera", usage = {.Uniform, .CopyDst}, size = size_of(Train_Camera)})
 	tp.params = wgpu.DeviceCreateBuffer(g.device, &{label = "train parameters", usage = {.Storage, .CopyDst, .CopySrc}, size = nn * 64})
@@ -328,7 +330,7 @@ train_project_init :: proc(g: ^Gpu, n: u32) -> (tp: Train_Project, ok: bool) {
 }
 
 train_project_set_camera :: proc(g: ^Gpu, tp: ^Train_Project, cam: cpu.Project_Camera) {
-	c := Train_Camera{view = cam.view, proj = cam.proj, screen = cam.screen, ortho = u32(cam.ortho), margin = cam.margin, n = tp.n, near = cam.near, far = cam.far}
+	c := Train_Camera{view = cam.view, proj = cam.proj, screen = cam.screen, ortho = u32(cam.ortho), margin = cam.margin, n = tp.live, near = cam.near, far = cam.far}
 	wgpu.QueueWriteBuffer(g.queue, tp.camera, 0, &c, size_of(c))
 }
 

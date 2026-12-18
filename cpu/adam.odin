@@ -37,7 +37,9 @@ adam_rates :: proc(a: Adam) -> (lr: [TRAIN_PARAMS]f64) {
 	return
 }
 
-// step t counts from 1
+// step t counts from 1. The colour is kept in [0, 1] after its update: the
+// viewer, sandtable and the exported file hold it in 8 bits, so a colour
+// trained past 1 (to make up for a low opacity) is clipped there.
 adam_step :: proc(a: Adam, t: int, params, grads, m, v: []f64) {
 	assert(len(params) == len(grads) && len(m) == len(params) && len(v) == len(params))
 	lr := adam_rates(a)
@@ -48,5 +50,6 @@ adam_step :: proc(a: Adam, t: int, params, grads, m, v: []f64) {
 		m[i] = a.beta1 * m[i] + (1 - a.beta1) * g
 		v[i] = a.beta2 * v[i] + (1 - a.beta2) * g * g
 		params[i] -= lr[i % TRAIN_PARAMS] * (m[i] / bc1) / (math.sqrt(v[i] / bc2) + a.eps)
+		if i % TRAIN_PARAMS >= 11 do params[i] = clamp(params[i], 0, 1)
 	}
 }
