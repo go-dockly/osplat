@@ -182,7 +182,7 @@ checkpoint_path :: proc(export: string, s: int) -> string {
 	return fmt.tprintf("%s_%d%s", export[:len(export) - len(ext)], s, ext)
 }
 
-photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1) -> bool {
+photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1, sh_degree := 0) -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -314,6 +314,13 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	defer train_step_destroy(&st)
 	st.tp.live = u32(live)
 	train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+	// 0059: SH beside the colour, baked into it at the end
+	shs: Train_Sh
+	if sh_degree > 0 {
+		shs = train_sh_init(g, &st.tp, sh_degree) or_return
+		st.sh = &shs
+	}
+	defer if st.sh != nil do train_sh_destroy(&shs)
 
 	// the cut's pixels in each held-out photo: frozen splats transparent
 	masks: [][]u8
@@ -517,6 +524,14 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		}
 		last^ = nf
 	}
+	sh_moves: cpu.Refine_Moves
+	defer cpu.refine_moves_destroy(&sh_moves)
+	if st.sh != nil {
+		fmt.printfln(
+			"train: SH up to degree %d (one more every %d steps, from 0), at the colour's rate x%.3g; baked into base colour at the end (the checkpoints are not baked)",
+			sh_degree, cpu.SH_TRAIN_UP_EVERY, cpu.SH_TRAIN_LR_SHARE,
+		)
+	}
 	t1 := time.tick_now()
 	for s in 0 ..< steps {
 		i := order[s % len(order)]
@@ -526,6 +541,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
 		train_project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
 		train_fit_set_step(g, &f, s + 1)
+		if st.sh != nil do train_sh_set_step(g, st.sh, st.tp.live, cpu.sh_train_degree_at(sh_degree, s + 1), f.adam_cfg.lr_colour * cpu.SH_TRAIN_LR_SHARE, f.adam_cfg, s + 1, f.mcmc.visible_only)
 		if exposure {
 			train_fit_set_exposure(g, &f, i + 1)
 			seen[i] = true
@@ -563,7 +579,9 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		}
 		if mcmc && cpu.mcmc_refine_due(s + 1, steps) {
 			tr := time.tick_now()
-			rs := photo_refine(g, &st, &f, refine_gen) or_return
+			cpu.refine_moves_clear(&sh_moves)
+			rs := photo_refine(g, &st, &f, refine_gen, &sh_moves if st.sh != nil else nil) or_return
+			if st.sh != nil do train_sh_apply_moves(g, st.sh, &sh_moves, st.tp.live)
 			refine_ms += 1000 * time.duration_seconds(time.tick_since(tr))
 			refines += 1
 			cpu.refine_stats_add(&rsum, rs)
@@ -602,6 +620,35 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	after := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
 	tafter := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
 	report("after ", after, tafter, &before, &tbefore, masks != nil)
+	if st.sh != nil {
+		// the bake: what sandtable draws, scored again
+		nl := int(st.tp.live)
+		size := u64(nl) * 64
+		prb := wgpu.DeviceCreateBuffer(g.device, &{label = "bake params readback", usage = {.MapRead, .CopyDst}, size = size})
+		defer release_buffer(prb)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, prb, 0, size)
+		submit_wait(g, enc)
+		if !map_wait(g, prb, size) do return false
+		pr := slice.clone(wgpu.BufferGetConstMappedRangeSlice(prb, 0, uint(nl), Train_Splat_32))
+		defer delete(pr)
+		wgpu.BufferUnmap(prb)
+		cams: [dynamic]cpu.Project_Camera
+		defer delete(cams)
+		every := max(1, ps.n_used / PHOTO_BAKE_CAMERAS)
+		k := 0
+		for i in ps.order {
+			if ps.held[i] || ps.off[i] do continue
+			if k % every == 0 do append(&cams, photo_camera(&ps, i, extent))
+			k += 1
+		}
+		if !train_sh_bake(g, st.sh, pr, cams[:], sh_degree) do return false
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(pr), uint(size))
+		train_sh_set_step(g, st.sh, st.tp.live, 0, 0, f.adam_cfg, steps, false)
+		baked := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
+		tbaked := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
+		report("baked ", baked, tbaked, &before, &tbefore, masks != nil)
+	}
 	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, scoring and the log included)", steps, secs, 1000 * secs / f64(steps))
 	if clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than the capacity %d: their images were clipped", clipped, st.capacity)
 	if mcmc do fmt.printfln("train: %d live splats of the cap %d", st.tp.live, n)
@@ -613,7 +660,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 // and Adam's moments read back, with room for the 5% it adds, refined and
 // written back; the live count follows.
 @(private = "file")
-photo_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, gen: rand.Generator) -> (rs: cpu.Refine_Stats, ok: bool) {
+photo_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, gen: rand.Generator, moves: ^cpu.Refine_Moves = nil) -> (rs: cpu.Refine_Stats, ok: bool) {
 	live := int(st.tp.live)
 	n := int(st.n)
 	k := min(n, live + live / 20 + 2) // the live and all a refine adds
@@ -631,7 +678,7 @@ photo_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, gen: rand.Gene
 	defer delete(recs)
 	wgpu.BufferUnmap(rb)
 	p, m, v := recs[:k], recs[k:][:k], recs[2 * k:][:k]
-	rs = cpu.mcmc_refine(p, m, v, live, n, gen)
+	rs = cpu.mcmc_refine(p, m, v, live, n, gen, moves)
 	assert(rs.live <= k)
 	wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(p), uint(rs.live * 64))
 	wgpu.QueueWriteBuffer(g.queue, f.m, 0, raw_data(m), uint(rs.live * 64))

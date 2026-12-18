@@ -268,6 +268,7 @@ Train_Step_Gpu :: struct {
 	tiles_x, tiles_y:   u32,
 	capacity:           u32,
 	tp:                 Train_Project,
+	sh:                 ^Train_Sh, // 0059: SH beside the colour; nil: base colour only
 	tb:                 Train_Blend,
 	step_params:        wgpu.Buffer,
 	flags, keys, vals:  wgpu.Buffer,
@@ -462,6 +463,7 @@ train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^T
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, st.tp.group)
 	wgpu.ComputePassEncoderSetPipeline(pass, st.tp.project)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
+	if st.sh != nil do train_sh_encode_forward(st.sh, pass)
 	end(pass)
 
 	pass = begin(st, enc, .Compact, &writes)
@@ -521,9 +523,11 @@ train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^T
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, st.tp.group)
 	wgpu.ComputePassEncoderSetPipeline(pass, st.tp.back)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
+	if st.sh != nil do train_sh_encode_back(st.sh, pass)
 	end(pass)
 
 	if fit != nil do train_adam_encode(fit, enc)
+	if fit != nil && st.sh != nil do train_sh_encode_adam(st.sh, enc)
 
 	if st.queries != nil do wgpu.CommandEncoderResolveQuerySet(enc, st.queries, 0, 2 * len(Step_Pass), st.resolve, 0)
 }

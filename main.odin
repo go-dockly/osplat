@@ -74,6 +74,7 @@ Options :: struct {
 	photo_dump:    string,   // --photo-dump: write the worst, median and best photo here
 	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/mcmc.odin)
 	max_splats:    int,      // --max-splats: the cap of --from-points (default MAX_SPLATS_DEFAULT)
+	sh_degree:     int,      // --sh-degree: SH trained beside the colour, baked into it at export (0059)
 	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
 	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
 	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
@@ -145,6 +146,8 @@ usage :: proc() {
                  (3DGS-MCMC) up to --max-splats; the whole scene trains, --export writes it all
                  (cut it afterwards: --cut ... --export with the trained file)
   --max-splats N --from-points' cap, default 3000000
+  --sh-degree N  with --colmap --train: SH up to degree N (1 to 3) trained beside the colour (one degree
+                 more every 1,000 steps), baked into base colour at --export; scored before and after the bake
   --mcmc-opacity-reg X  --from-points' opacity regulariser, default 0.01 (0: none)
   --mcmc-noise-lr X     --from-points' position noise, default 5e5 (0: none)
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
@@ -310,6 +313,10 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.mcmc_noise_lr = strconv.parse_f64(v) or_return
 			if o.mcmc_noise_lr < 0 do return o, false
+		case "--sh-degree":
+			v := next(args, &i) or_return
+			o.sh_degree = strconv.parse_int(v) or_return
+			if o.sh_degree < 0 || o.sh_degree > 3 do return o, false
 		case "--max-splats":
 			v := next(args, &i) or_return
 			o.max_splats = strconv.parse_int(v) or_return
@@ -617,7 +624,7 @@ main :: proc() {
 		}
 		bake := opts.path if opts.photo_bake_sh else ""
 		if opts.train > 0 {
-			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr) else 1)
+			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree) else 1)
 		}
 		if opts.photo_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")
@@ -768,6 +775,10 @@ main :: proc() {
 		if .Fit in C {
 			fit_cams, fit_names := check_cameras(info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})
 			check_done("fit", train_fit_check(&g, cloud, fit_cams[:], fit_names[:], info.extent))
+		}
+		if .Sh in C {
+			sh_cams, _ := check_cameras(info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})
+			check_done("sh", train_sh_check(&g, cloud, sh_cams[1])) // inside: many culled
 		}
 		if .View in C {
 			// the cut, live in the project pass: an ellipse round the middle

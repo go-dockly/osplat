@@ -424,7 +424,7 @@ sample_by :: proc(cands: []int, weight: []f64, k: int, gen: rand.Generator) -> [
 // Splits each picked splat into itself and copies into the slots `into`
 // (picks[j] is copied to into[j]); their m and v cleared.
 @(private = "file")
-split_into :: proc(params, m, v: []Record, picks, into: []int, st: ^Refine_Stats) {
+split_into :: proc(params, m, v: []Record, picks, into: []int, st: ^Refine_Stats, moves: ^[dynamic][2]i32 = nil) {
 	count := make(map[int]int)
 	defer delete(count)
 	for s in picks do count[s] += 1
@@ -446,12 +446,14 @@ split_into :: proc(params, m, v: []Record, picks, into: []int, st: ^Refine_Stats
 		params[d] = params[s]
 		m[d] = {}
 		v[d] = {}
+		if moves != nil do append(moves, [2]i32{i32(s), i32(d)})
 	}
 }
 
 // One refine on the read-back records: the dead moved onto live splats picked
 // by opacity, then MCMC_GROW more up to cap. Returns the new live count.
-mcmc_refine :: proc(params, m, v: []Record, live, cap: int, gen: rand.Generator) -> (st: Refine_Stats) {
+// moves (0059): every copy, by phase, for the SH that live beside the records.
+mcmc_refine :: proc(params, m, v: []Record, live, cap: int, gen: rand.Generator, moves: ^Refine_Moves = nil) -> (st: Refine_Stats) {
 	st.live_before = live
 	opac := make([]f64, live)
 	defer delete(opac)
@@ -489,7 +491,7 @@ mcmc_refine :: proc(params, m, v: []Record, live, cap: int, gen: rand.Generator)
 	if len(dead) > 0 && len(alive) > 0 {
 		picks := sample_by(alive[:], opac, len(dead), gen)
 		defer delete(picks)
-		split_into(params, m, v, picks, dead[:], &st)
+		split_into(params, m, v, picks, dead[:], &st, &moves.phase[0] if moves != nil else nil)
 	}
 	target := min(cap, int(f64(live) * (1 + MCMC_GROW)))
 	st.live = live
@@ -506,7 +508,7 @@ mcmc_refine :: proc(params, m, v: []Record, live, cap: int, gen: rand.Generator)
 		into := make([]int, target - live)
 		defer delete(into)
 		for j in 0 ..< len(into) do into[j] = live + j
-		split_into(params, m, v, picks, into, &st)
+		split_into(params, m, v, picks, into, &st, &moves.phase[1] if moves != nil else nil)
 		st.added = target - live
 		st.live = target
 	}
