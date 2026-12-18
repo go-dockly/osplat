@@ -159,12 +159,14 @@ fn ssim(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
 		let a2 = 2.0 * (exy - mx * my) + P.c2;
 		let b1 = mx * mx + my * my + P.c1;
 		let b2 = exx - mx * mx + eyy - my * my + P.c2;
-		let s = a1 * a2 / (b1 * b2);
+		// cpu.ssim_partials: nothing divides by a2, which crosses zero (0058)
+		let q = 1.0 / (b1 * b2);
+		let s = a1 * a2 * q;
 		let dS = -P.lambda * P.inv_n;
 		let p = gid.y * P.w + gid.x;
-		let dm = dS * s * (2.0 * my / a1 - 2.0 * my / a2 - 2.0 * mx / b1 + 2.0 * mx / b2);
+		let dm = dS * (2.0 * my * (a2 - a1) * q - 2.0 * mx * s / b1 + 2.0 * mx * s / b2);
 		let dxx = dS * (-s / b2);
-		let dxy = dS * 2.0 * s / a2;
+		let dxy = dS * 2.0 * a1 * q;
 		let at = p * 9u;
 		ds[at] = dm.x; ds[at + 1u] = dm.y; ds[at + 2u] = dm.z;
 		ds[at + 3u] = dxx.x; ds[at + 4u] = dxx.y; ds[at + 5u] = dxx.z;
@@ -316,6 +318,10 @@ struct Adam_Params {
 @group(0) @binding(4) var<storage, read_write> v: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> frozen: array<u32>; // a bit per splat
 @group(0) @binding(6) var<storage, read> culls: array<u32>;  // this step's, per splat
+@group(0) @binding(7) var<storage, read> blend_grads: array<f32>; // the blend's 9 per splat
+// cpu/nonfinite.odin's record: counts, then the first splat whose gradient was
+// not finite (claim A) and the first that the update made not finite (claim B)
+@group(0) @binding(8) var<storage, read_write> bad: array<atomic<u32>>;
 
 // cpu.pcg and cpu.noise_uniform
 fn pcg(x: u32) -> u32 {
@@ -332,22 +338,64 @@ fn sigmoid(x: f32) -> f32 {
 	return 1.0 / (1.0 + exp(-x));
 }
 
+// by the bits: Metal compiles with fast maths, where x != x may fold to false
+fn finite4(v: vec4<f32>) -> vec4<bool> {
+	return (bitcast<vec4<u32>>(v) & vec4<u32>(0x7f800000u)) != vec4<u32>(0x7f800000u);
+}
+fn finite_splat(p: array<vec4<f32>, 4>) -> bool {
+	return all(finite4(p[0])) && all(finite4(p[1])) && all(finite4(p[2])) && all(finite4(p[3]));
+}
+fn put_vec(at: u32, v: vec4<f32>) {
+	atomicStore(&bad[at], bitcast<u32>(v.x));
+	atomicStore(&bad[at + 1u], bitcast<u32>(v.y));
+	atomicStore(&bad[at + 2u], bitcast<u32>(v.z));
+	atomicStore(&bad[at + 3u], bitcast<u32>(v.w));
+}
+
 @compute @workgroup_size(256)
 fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
 	let i = gid.x + gid.y * nwg.x * 256u;
 	if (i >= A.n) { return; }
 	if (((frozen[i >> 5u] >> (i & 31u)) & 1u) != 0u) { return; }
+	var before: array<vec4<f32>, 4>;
+	for (var k = 0u; k < 4u; k++) { before[k] = params[i * 4u + k]; }
+	var gsum: array<vec4<f32>, 4>;
 	if (A.visible_only == 0u || culls[i] == 0u) {
+		// 0057: a gradient not finite leaves the splat as it is (m, v and the
+		// parameters), counted by part; the first one is kept for the replay
+		var gr: array<vec4<f32>, 4>;
+		for (var k = 0u; k < 4u; k++) { gr[k] = grads[i * 4u + k]; }
+		let f0 = finite4(gr[0]);
+		let f1 = finite4(gr[1]);
+		let f2 = finite4(gr[2]);
+		let f3 = finite4(gr[3]);
+		let parts = array<bool, 5>(all(f0.xyz), f0.w, all(f1.xyz), all(f2), all(f3.xyz));
+		if (!(parts[0] && parts[1] && parts[2] && parts[3] && parts[4])) {
+			atomicAdd(&bad[0], 1u);
+			for (var k = 0u; k < 5u; k++) { if (!parts[k]) { atomicAdd(&bad[1u + k], 1u); } }
+			if (atomicAdd(&bad[6], 1u) == 0u) {
+				atomicStore(&bad[16], i);
+				atomicStore(&bad[17], A.step);
+				atomicStore(&bad[18], culls[i]);
+				for (var k = 0u; k < 4u; k++) {
+					put_vec(20u + 4u * k, before[k]);
+					put_vec(36u + 4u * k, gr[k]);
+				}
+				for (var k = 0u; k < 9u; k++) { atomicStore(&bad[52u + k], bitcast<u32>(blend_grads[i * 9u + k])); }
+			}
+			return;
+		}
 		// the regularisers' gradients: opacity's through the sigmoid, scale's through exp
-		let p0 = params[i * 4u];
-		let p1 = params[i * 4u + 1u];
+		let p0 = before[0];
+		let p1 = before[1];
 		let o = sigmoid(p0.w);
 		var add: array<vec4<f32>, 4>;
 		add[0] = vec4<f32>(0.0, 0.0, 0.0, A.opacity_reg * o * (1.0 - o));
 		add[1] = vec4<f32>(A.scale_reg * exp(p1.xyz), 0.0);
 		for (var k = 0u; k < 4u; k++) {
 			let j = i * 4u + k;
-			let g = grads[j] + add[k];
+			let g = gr[k] + add[k];
+			gsum[k] = g;
 			let mj = A.beta1 * m[j] + A.one_minus_beta1 * g;
 			let vj = A.beta2 * v[j] + A.one_minus_beta2 * g * g;
 			m[j] = mj;
@@ -383,6 +431,21 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 		let e = vec3<f32>(r1 * cos(TAU * u1), r1 * sin(TAU * u1), r2 * cos(TAU * u3));
 		let fade = sigmoid(-100.0 * (sigmoid(p0.w) - 0.005));
 		params[i * 4u] = vec4<f32>(p0.xyz + A.noise * fade * (sigma * e), p0.w);
+	}
+	// 0057: finite gradient in, parameters not finite out (the update or the noise)
+	var after: array<vec4<f32>, 4>;
+	for (var k = 0u; k < 4u; k++) { after[k] = params[i * 4u + k]; }
+	if (finite_splat(before) && !finite_splat(after)) {
+		atomicAdd(&bad[7], 1u);
+		if (atomicAdd(&bad[8], 1u) == 0u) {
+			atomicStore(&bad[64], i);
+			atomicStore(&bad[65], A.step);
+			for (var k = 0u; k < 4u; k++) {
+				put_vec(68u + 4u * k, before[k]);
+				put_vec(84u + 4u * k, gsum[k]);
+				put_vec(100u + 4u * k, after[k]);
+			}
+		}
 	}
 }
 `
@@ -433,6 +496,7 @@ Train_Fit :: struct {
 	adam_params:  wgpu.Buffer,
 	m, v:         wgpu.Buffer, // n x 16 f32, Adam's moments
 	frozen:       wgpu.Buffer, // a bit per splat: Adam skips it (all clear at init)
+	bad:          wgpu.Buffer, // cpu.NONFINITE_BYTES: Adam's non-finite counts and first records (0057)
 	loss_module:  wgpu.ShaderModule,
 	loss_bgl:     wgpu.BindGroupLayout,
 	loss_pl:      wgpu.PipelineLayout,
@@ -479,6 +543,11 @@ train_fit_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu, adam: cpu.Adam, exposure_sl
 	f.m = wgpu.DeviceCreateBuffer(g.device, &{label = "adam m", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})
 	f.v = wgpu.DeviceCreateBuffer(g.device, &{label = "adam v", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})
 	f.frozen = wgpu.DeviceCreateBuffer(g.device, &{label = "adam frozen", usage = {.Storage, .CopyDst}, size = frozen_bytes(f.n)})
+	f.bad = wgpu.DeviceCreateBuffer(g.device, &{label = "adam nonfinite", usage = {.Storage, .CopySrc, .CopyDst}, size = cpu.NONFINITE_BYTES})
+	{
+		zero: [cpu.NONFINITE_BYTES / 4]u32
+		wgpu.QueueWriteBuffer(g.queue, f.bad, 0, &zero, cpu.NONFINITE_BYTES)
+	}
 
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
@@ -519,11 +588,11 @@ train_fit_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu, adam: cpu.Adam, exposure_sl
 	f.loss_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "loss", layout = f.loss_bgl, entryCount = len(lg), entries = &lg[0]})
 
 	f.adam_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train adam.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_ADAM_WGSL}})
-	ae := [7]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .Storage), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .Storage), buf(5, .ReadOnlyStorage), buf(6, .ReadOnlyStorage)}
+	ae := [9]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .Storage), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .Storage), buf(5, .ReadOnlyStorage), buf(6, .ReadOnlyStorage), buf(7, .ReadOnlyStorage), buf(8, .Storage)}
 	f.adam_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "adam", entryCount = len(ae), entries = &ae[0]})
 	f.adam_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "adam", bindGroupLayoutCount = 1, bindGroupLayouts = &f.adam_bgl})
 	f.adam = compute(g, f.adam_pl, f.adam_module, "adam")
-	ag := [7]wgpu.BindGroupEntry{
+	ag := [9]wgpu.BindGroupEntry{
 		{binding = 0, buffer = f.adam_params, size = size_of(Adam_Params)},
 		{binding = 1, buffer = st.tp.params, size = nn * 64},
 		{binding = 2, buffer = st.tp.grads, size = nn * 64},
@@ -531,6 +600,8 @@ train_fit_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu, adam: cpu.Adam, exposure_sl
 		{binding = 4, buffer = f.v, size = nn * 64},
 		{binding = 5, buffer = f.frozen, size = frozen_bytes(f.n)},
 		{binding = 6, buffer = st.tp.culls, size = nn * 4},
+		{binding = 7, buffer = st.tp.blend_grads, size = nn * GRAD_FLOATS * 4},
+		{binding = 8, buffer = f.bad, size = cpu.NONFINITE_BYTES},
 	}
 	f.adam_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "adam", layout = f.adam_bgl, entryCount = len(ag), entries = &ag[0]})
 	if f.blur_h == nil || f.ssim == nil || f.dblur_h == nil || f.grad == nil || f.exp_stats_pipe == nil || f.exp_solve == nil || f.adam == nil {
@@ -647,9 +718,23 @@ train_fit_destroy :: proc(f: ^Train_Fit) {
 	for pl in ([]wgpu.PipelineLayout{f.loss_pl, f.adam_pl}) do if pl != nil do wgpu.PipelineLayoutRelease(pl)
 	for l in ([]wgpu.BindGroupLayout{f.loss_bgl, f.adam_bgl}) do if l != nil do wgpu.BindGroupLayoutRelease(l)
 	for m in ([]wgpu.ShaderModule{f.loss_module, f.adam_module}) do if m != nil do wgpu.ShaderModuleRelease(m)
-	for b in ([]wgpu.Buffer{f.loss_params, f.exposure, f.exp_stats, f.target, f.sums, f.ds, f.loss_out, f.adam_params, f.m, f.v, f.frozen, f.resolve}) do release_buffer(b)
+	for b in ([]wgpu.Buffer{f.loss_params, f.exposure, f.exp_stats, f.target, f.sums, f.ds, f.loss_out, f.adam_params, f.m, f.v, f.frozen, f.bad, f.resolve}) do release_buffer(b)
 	if f.queries != nil do wgpu.QuerySetRelease(f.queries)
 	f^ = {}
+}
+
+// Adam's non-finite counts since the fit began, and the first records (0057)
+train_fit_nonfinite :: proc(g: ^Gpu, f: ^Train_Fit) -> (nf: cpu.Nonfinite, ok: bool) {
+	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "nonfinite readback", usage = {.MapRead, .CopyDst}, size = cpu.NONFINITE_BYTES})
+	defer release_buffer(rb)
+	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, f.bad, 0, rb, 0, cpu.NONFINITE_BYTES)
+	submit_wait(g, enc)
+	if !map_wait(g, rb, cpu.NONFINITE_BYTES) do return nf, false
+	w := wgpu.BufferGetConstMappedRangeSlice(rb, 0, cpu.NONFINITE_BYTES / 4, u32)
+	nf = cpu.nonfinite_parse(w)
+	wgpu.BufferUnmap(rb)
+	return nf, true
 }
 
 // view k's target into the loss's
@@ -1127,6 +1212,95 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		n / 2, n, live_img, FIT_LIVE_TOLERANCE, K, live_bad, n - n / 2, live_moved, n / 2, "ok" if live_ok else "MISMATCH",
 	)
 
+	// nonfinite (0057): the fit so far skipped nothing; then one Adam step
+	// on view 0's gradients with splat J's rotation gradient NaN, and splat
+	// B at log scale 100 (exp overflows f32: the regulariser's gradient and
+	// the noise are infinite). J must keep its parameters, m and v bit for
+	// bit and be claim A's record, with the parameters it had; B must be
+	// claim B's; the other splats move.
+	nf_ok := false
+	nf_fit_skips: u32
+	nf_note: string
+	{
+		J, B := n / 3, n / 3 + 1
+		pb := nn * 64
+		nf0, ok0 := train_fit_nonfinite(g, &f)
+		if !ok0 do return false
+		nf_fit_skips = nf0.skips + nf0.made
+		p0 := make([]Train_Splat_32, n)
+		defer delete(p0)
+		prb := wgpu.DeviceCreateBuffer(g.device, &{label = "fit nonfinite readback", usage = {.MapRead, .CopyDst}, size = 4 * pb})
+		defer release_buffer(prb)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, prb, 0, pb)
+		submit(g, enc)
+		if !map_wait(g, prb, 4 * pb) do return false
+		copy(p0, wgpu.BufferGetConstMappedRangeSlice(prb, 0, uint(n), Train_Splat_32))
+		wgpu.BufferUnmap(prb)
+		// view 0's gradients, without Adam
+		train_project_set_camera(g, &st.tp, cams[0])
+		enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_fit_target(enc, targets, &f, 0)
+		train_step_encode(&st, enc)
+		train_loss_encode(&f, enc)
+		submit(g, enc)
+		// redo the backward with dL/dC from the loss, then poison J and zero B
+		enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_step_encode(&st, enc)
+		submit(g, enc)
+		nan := math.nan_f32()
+		wgpu.QueueWriteBuffer(g.queue, st.tp.grads, u64(J) * 64 + 32, &nan, 4)
+		zero: Train_Splat_32
+		wgpu.QueueWriteBuffer(g.queue, st.tp.grads, u64(B) * 64, &zero, 64)
+		// B's scale only now: drawn at log scale 100 it would poison the image
+		pB := p0[B]
+		pB.log_scale = {100, 100, 100}
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, u64(B) * 64, &pB, 64)
+		vis := f.mcmc.visible_only
+		f.mcmc.visible_only = false // every splat through Adam, culled or not
+		train_fit_set_step(g, &f, steps + 2 * K + 1)
+		enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.m, 0, prb, pb, pb)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.v, 0, prb, 2 * pb, pb)
+		train_adam_encode(&f, enc)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, prb, 3 * pb, pb)
+		submit(g, enc)
+		f.mcmc.visible_only = vis
+		mv0 := make([]u32, 2 * n * 16)
+		defer delete(mv0)
+		if !map_wait(g, prb, 4 * pb) do return false
+		copy(mv0, wgpu.BufferGetConstMappedRangeSlice(prb, uint(pb), uint(2 * n * 16), u32))
+		after := slice.clone(wgpu.BufferGetConstMappedRangeSlice(prb, uint(3 * pb), uint(n), Train_Splat_32))
+		defer delete(after)
+		wgpu.BufferUnmap(prb)
+		enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.m, 0, prb, pb, pb)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.v, 0, prb, 2 * pb, pb)
+		submit(g, enc)
+		if !map_wait(g, prb, 4 * pb) do return false
+		mv1 := wgpu.BufferGetConstMappedRangeSlice(prb, uint(pb), uint(2 * n * 16), u32)
+		j_mv_same := slice.equal(mv0[J * 16:][:16], mv1[J * 16:][:16]) && slice.equal(mv0[(n + J) * 16:][:16], mv1[(n + J) * 16:][:16])
+		wgpu.BufferUnmap(prb)
+		nf1, ok1 := train_fit_nonfinite(g, &f)
+		if !ok1 do return false
+		pj := transmute(cpu.Record)p0[J]
+		moved_n := 0
+		for k in 0 ..< n do if k != J && k != B && after[k] != p0[k] do moved_n += 1
+		a, has_a := nf1.first.?
+		bm, has_b := nf1.first_made.?
+		j_same := after[J] == p0[J]
+		rec_ok := has_a && int(a.index) == J && a.params == pj && math.is_nan(a.grads[cpu.R_ROT]) && nf1.by_part[3] == nf0.by_part[3] + 1
+		made_ok := has_b && int(bm.index) == B && nf1.made > nf0.made
+		nf_ok = nf_fit_skips == 0 && j_same && j_mv_same && rec_ok && made_ok && moved_n > 0 && nf1.skips == nf0.skips + 1
+		nf_note = fmt.tprintf(
+			"the fit skipped %d (must be 0); NaN gradient: splat kept %v, m and v kept %v, recorded %v, skips +%d; overflow: recorded as made %v (splat %d); %d of %d others moved",
+			nf_fit_skips, j_same, j_mv_same, rec_ok, nf1.skips - nf0.skips, made_ok, bm.index if has_b else 0, moved_n, n - 2,
+		)
+		if !nf_ok do fmt.println(cpu.nonfinite_report(nf1, cams[0]))
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(p0), uint(pb))
+	}
+	check_line("check fit      nonfinite  %s  |  %s", nf_note, "ok" if nf_ok else "MISMATCH")
+
 	// exposure: view 0's target through a known gain and offset, the image as
 	// the splats draw it now, exposure slot 1, with slot 2 already fitted to
 	// SG, SO. The GPU's fitted gain and offset, and the exposure relative to
@@ -1227,7 +1401,7 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		exp_gain[0], exp_gain[1], exp_gain[2], exp_err, exp_loss_err, exp_dl_err, exp_kinks, 3 * px, "ok" if exp_ok else "MISMATCH",
 	)
 
-	all_ok := zero_ok && loss_ok && adam_ok && fall_ok && freeze_ok && live_ok && exp_ok
+	all_ok := zero_ok && loss_ok && adam_ok && fall_ok && freeze_ok && live_ok && nf_ok && exp_ok
 	if !all_ok do line, _ = strings.replace(line, "ok", "MISMATCH", 1, context.temp_allocator)
 	check_headline("%s  |  at the targets' splats %.0e  |  step 1 vs CPU: loss %.1e, dL/dC %.1e, adam %.2f of allowed  |  frozen %d changed  |  past the live %d changed, image %.0e  |  exposure %.1e", strings.trim_right(line, ","), zero_worst, loss_err, dl_err, adam_worst, max(frozen_bad, 0), live_bad, live_img, exp_err)
 	for s in 0 ..< steps do check_line("check fit      step %2d  %-8s loss %.5f", s + 1, names[s % K], hist[s])

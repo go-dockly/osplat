@@ -303,7 +303,7 @@ train_project_init :: proc(g: ^Gpu, n: u32) -> (tp: Train_Project, ok: bool) {
 	tp.splats = wgpu.DeviceCreateBuffer(g.device, &{label = "train projected", usage = {.Storage, .CopySrc}, size = nn * TRAIN_SPLAT_BYTES})
 	tp.culls = wgpu.DeviceCreateBuffer(g.device, &{label = "train culls", usage = {.Storage, .CopySrc}, size = nn * 4})
 	tp.blend_grads = wgpu.DeviceCreateBuffer(g.device, &{label = "train blend gradients", usage = {.Storage, .CopyDst, .CopySrc}, size = nn * GRAD_FLOATS * 4})
-	tp.grads = wgpu.DeviceCreateBuffer(g.device, &{label = "train parameter gradients", usage = {.Storage, .CopySrc}, size = nn * 64})
+	tp.grads = wgpu.DeviceCreateBuffer(g.device, &{label = "train parameter gradients", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})  // CopyDst: check fit writes a NaN in (0057)
 	tp.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_proj.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_PROJ_WGSL}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}

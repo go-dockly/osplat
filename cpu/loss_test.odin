@@ -137,3 +137,31 @@ adam_quadratic :: proc(t: ^testing.T) {
 	}
 	for i in 0 ..< n do testing.expectf(t, abs(p[i] - target[i]) < 1e-2, "param %d: %g, want %g", i, p[i], target[i])
 }
+
+// At a2 = 0 (render and photo anticorrelated by -C2/2 at a pixel) the
+// partials are finite and continuous: the old form S (2 my / a2) was 0 x inf,
+// a NaN in dL/dC (0058). Elsewhere they equal the old form.
+@(test)
+ssim_partials_finite_where_a2_is_zero :: proc(t: ^testing.T) {
+	old :: proc(a1, a2, b1, b2, ux, uy: f64) -> Ssim_Partials {
+		s := a1 * a2 / (b1 * b2)
+		return {s, s * (2 * uy / a1 - 2 * uy / a2 - 2 * ux / b1 + 2 * ux / b2), -s / b2, 2 * s / a2}
+	}
+	ux, uy := 0.31, 0.27
+	a1 := 2 * ux * uy + SSIM_C1
+	b1 := ux * ux + uy * uy + SSIM_C1
+	b2 := 0.004 + SSIM_C2
+	for uy0 in ([]f64{uy, 0}) {
+		z := ssim_partials(a1, 0, b1, b2, ux, uy0)
+		for v in ([]f64{z.s, z.dm, z.dxx, z.dxy}) do testing.expectf(t, !math.is_nan(v) && !math.is_inf(v), "not finite at a2 = 0 (my %v): %v", uy0, z)
+		near := ssim_partials(a1, 1e-12, b1, b2, ux, uy0)
+		testing.expectf(t, abs(near.dm - z.dm) <= 1e-6 * max(abs(z.dm), 1) && abs(near.dxy - z.dxy) <= 1e-6 * abs(z.dxy), "jumps at a2 = 0: %v against %v", z, near)
+	}
+	for a2 in ([]f64{-3e-4, 2e-5, 0.01, 0.5}) {
+		n, o := ssim_partials(a1, a2, b1, b2, ux, uy), old(a1, a2, b1, b2, ux, uy)
+		for k in 0 ..< 4 {
+			a, b := (transmute([4]f64)n)[k], (transmute([4]f64)o)[k]
+			testing.expectf(t, abs(a - b) <= 1e-12 * max(abs(b), 1e-9), "a2 %v: term %d %v against the old %v", a2, k, a, b)
+		}
+	}
+}

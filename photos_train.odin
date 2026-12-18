@@ -490,9 +490,37 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		"train: 3DGS-MCMC: Adam only where a photo sees, opacity and scale regularisers %.2g and %.2g, noise x%.0e, in a world of radius 1 as gsplat's (ours %.1f m); refine every %d steps from %d to %d: the dead (opacity <= %.3f) moved, %.0f%% added up to %d",
 		f.mcmc.opacity_reg, f.mcmc.scale_reg, f.mcmc.noise_lr, radius, cpu.MCMC_REFINE_EVERY, cpu.MCMC_REFINE_START, cpu.mcmc_refine_stop(steps), cpu.MCMC_MIN_OPACITY, 100 * cpu.MCMC_GROW, n,
 	)
+	// 0057: which photo each step trained on, for the replay of Adam's first
+	// non-finite gradient; the counts at the last log
+	step_photo := make([]i32, steps)
+	defer delete(step_photo)
+	nf_last: cpu.Nonfinite
+	nf_reported := false
+	nonfinite_log :: proc(g: ^Gpu, f: ^Train_Fit, ps: ^Photo_Set, step_photo: []i32, extent: f32, last: ^cpu.Nonfinite, reported: ^bool, final: bool) {
+		nf, ok := train_fit_nonfinite(g, f)
+		if !ok do return
+		if nf.skips != last.skips || nf.made != last.made {
+			parts := cpu.NONFINITE_PARTS
+			fmt.printf("train:   nonfinite: %d splat-steps skipped by Adam since the last line; by part:", nf.skips - last.skips)
+			for k in 0 ..< 5 do if nf.by_part[k] != last.by_part[k] do fmt.printf(" %s %d", parts[k], nf.by_part[k] - last.by_part[k])
+			fmt.printfln("  |  %d made not finite by the update or the noise", nf.made - last.made)
+		}
+		if (!reported^ && (nf.first != nil || nf.first_made != nil)) || final {
+			cam: Maybe(cpu.Project_Camera)
+			if a, has := nf.first.?; has && a.step >= 1 && int(a.step) <= len(step_photo) {
+				cam = photo_camera(ps, int(step_photo[a.step - 1]), extent)
+			}
+			if final || nf.first != nil || nf.first_made != nil {
+				fmt.println(cpu.nonfinite_report(nf, cam))
+				reported^ = true
+			}
+		}
+		last^ = nf
+	}
 	t1 := time.tick_now()
 	for s in 0 ..< steps {
 		i := order[s % len(order)]
+		step_photo[s] = i32(i)
 		t := f64(s) / f64(max(steps - 1, 1))
 		f.adam_cfg.lr_position = math.exp((1 - t) * math.ln(lr0) + t * math.ln(lr1))
 		wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
@@ -550,6 +578,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 					100 * f64(rsum.dead_untouched) / f64(max(rsum.dead, 1)), 100 * f64(rsum.dead_floor) / f64(max(rsum.dead, 1)), rsum.born, 100 * f64(rsum.born_low) / f64(max(rsum.born, 1)),
 					rsum.clamped, cpu.MCMC_N_MAX - 1, rsum.max_picks, rs.o10, rs.o50, rs.o90,
 				)
+				nonfinite_log(g, &f, &ps, step_photo, extent, &nf_last, &nf_reported, false)
 				if rsum.broken > 0 {
 					names := cpu.BROKEN_NAMES
 					fmt.printf("train:   broken (not finite, moved like the dead): %d; by part:", rsum.broken)
@@ -576,6 +605,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, scoring and the log included)", steps, secs, 1000 * secs / f64(steps))
 	if clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than the capacity %d: their images were clipped", clipped, st.capacity)
 	if mcmc do fmt.printfln("train: %d live splats of the cap %d", st.tp.live, n)
+	nonfinite_log(g, &f, &ps, step_photo, extent, &nf_last, &nf_reported, true)
 	return write(g, &st, frozen, n_train, export)
 }
 
