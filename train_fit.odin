@@ -307,8 +307,8 @@ struct Adam_Params {
 	noise: f32,        // cpu.mcmc_noise_factor: the position's rate times noise_lr over the radius²; 0: none
 	step: u32,         // t, the noise's draw
 	seed: u32,
-	_p0: u32,
-	_p1: u32,
+	noise_kind: u32,   // 0: MCMC's (cpu.mcmc_noise), 1: Brush's (cpu.brush_noise, 0061)
+	noise_clamp: f32,  // Brush's: each axis within +- this
 }
 
 @group(0) @binding(0) var<uniform> A: Adam_Params;
@@ -359,6 +359,7 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 	if (((frozen[i >> 5u] >> (i & 31u)) & 1u) != 0u) { return; }
 	var before: array<vec4<f32>, 4>;
 	for (var k = 0u; k < 4u; k++) { before[k] = params[i * 4u + k]; }
+	let o_before = sigmoid(before[0].w); // Brush's noise fades by the forward's opacity
 	var gsum: array<vec4<f32>, 4>;
 	if (A.visible_only == 0u || culls[i] == 0u) {
 		// 0057: a gradient not finite leaves the splat as it is (m, v and the
@@ -406,7 +407,28 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 		let c = i * 4u + 3u;
 		params[c] = vec4<f32>(clamp(params[c].xyz, vec3<f32>(0.0), vec3<f32>(1.0)), params[c].w);
 	}
-	if (A.noise > 0.0) {
+	if (A.noise > 0.0 && A.noise_kind == 1u) {
+		// cpu.brush_noise: the view's splats, (1 - o)^150 by squaring, isotropic, clamped
+		if (culls[i] == 0u) {
+			let u0 = uniform01(i, 0u);
+			let u1 = uniform01(i, 1u);
+			let u2 = uniform01(i, 2u);
+			let u3 = uniform01(i, 3u);
+			let r1 = sqrt(-2.0 * log(u0));
+			let r2 = sqrt(-2.0 * log(u2));
+			let TAU = 6.283185307179586;
+			let e = vec3<f32>(r1 * cos(TAU * u1), r1 * sin(TAU * u1), r2 * cos(TAU * u3));
+			let x = max(1.0 - o_before, 0.0);
+			let x2 = x * x;
+			let x4 = x2 * x2;
+			let x16 = x4 * x4 * x4 * x4;
+			let x128 = x16 * x16 * x16 * x16 * x16 * x16 * x16 * x16;
+			let fade = x128 * x16 * x4 * x2;
+			let c = vec3<f32>(A.noise_clamp);
+			let p0 = params[i * 4u];
+			params[i * 4u] = vec4<f32>(p0.xyz + clamp(A.noise * fade * e, -c, c), p0.w);
+		}
+	} else if (A.noise > 0.0) {
 		// cpu.mcmc_noise, from the parameters just updated
 		let p0 = params[i * 4u];
 		let p1 = params[i * 4u + 1u];
@@ -471,7 +493,8 @@ Adam_Params :: struct {
 	scale_reg:     f32,
 	noise:         f32,
 	step, seed:    u32,
-	_p:            [2]u32,
+	noise_kind:    u32,
+	noise_clamp:   f32,
 }
 #assert(size_of(Adam_Params) == 128)
 
@@ -663,6 +686,7 @@ train_fit_set_step :: proc(g: ^Gpu, f: ^Train_Fit, t: int) {
 		scale_reg = f32(cpu.mcmc_scale_reg(f.mcmc, int(f.live))),
 		noise = f32(cpu.mcmc_noise_factor(f.mcmc, f.adam_cfg.lr_position)),
 		step = u32(t), seed = f.mcmc.seed,
+		noise_kind = 1 if f.mcmc.brush_noise else 0, noise_clamp = f32(f.mcmc.noise_clamp),
 	}
 	wgpu.QueueWriteBuffer(g.queue, f.adam_params, 0, &a, size_of(a))
 }
@@ -1401,9 +1425,89 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		exp_gain[0], exp_gain[1], exp_gain[2], exp_err, exp_loss_err, exp_dl_err, exp_kinks, 3 * px, "ok" if exp_ok else "MISMATCH",
 	)
 
-	all_ok := zero_ok && loss_ok && adam_ok && fall_ok && freeze_ok && live_ok && nf_ok && exp_ok
+	// Brush's noise (0061): one step from view 0 with every rate 0, so only the
+	// noise moves a position, against cpu.brush_noise with the culls the GPU
+	// read back: a culled splat must keep its position bit for bit, a bn_visible
+	// one move by the CPU's noise (FIT_NOISE_TOLERANCE of its scale, the rate
+	// times the fade, plus two f32 ulps: f32's log of u near 1 keeps few bits
+	// in Box-Muller's radius, an error absolute in the normal, not relative to
+	// the draw; lavapipe had 1.5% of a draw of 0.002 off). The rate puts the faint splats' noise at about a
+	// hundredth of the extent and the clamp at a third of the rate's, so many
+	// axes are bn_clamped.
+	bn_ok := false
+	bn_note: string
+	bn_seen: f64 // the worst, of allowed
+	{
+		pb := nn * 64
+		prb := wgpu.DeviceCreateBuffer(g.device, &{label = "fit brush noise readback", usage = {.MapRead, .CopyDst}, size = 2 * pb + nn * 4})
+		defer release_buffer(prb)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, prb, 0, pb)
+		submit(g, enc)
+		if !map_wait(g, prb, pb) do return false
+		p0 := slice.clone(wgpu.BufferGetConstMappedRangeSlice(prb, 0, uint(n), Train_Splat_32))
+		defer delete(p0)
+		wgpu.BufferUnmap(prb)
+		saved_adam, saved_mcmc := f.adam_cfg, f.mcmc
+		f.adam_cfg.lr_position, f.adam_cfg.lr_log_scale, f.adam_cfg.lr_rotation, f.adam_cfg.lr_opacity, f.adam_cfg.lr_colour = 0, 0, 0, 0, 0
+		rate := 3e-4 * f64(extent)
+		factor := rate * cpu.BRUSH_NOISE_WEIGHT
+		f.mcmc = {brush_noise = true, noise_lr = cpu.BRUSH_NOISE_WEIGHT, noise_rate = rate, noise_clamp = factor / 3, seed = 11, radius = 1}
+		T := steps + 2 * K + 7
+		train_project_set_camera(g, &st.tp, cams[0])
+		train_fit_set_step(g, &f, T)
+		enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_fit_target(enc, targets, &f, 0)
+		train_step_encode(&st, enc, &f)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, prb, pb, pb)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.culls, 0, prb, 2 * pb, nn * 4)
+		submit(g, enc)
+		f.adam_cfg, f.mcmc = saved_adam, saved_mcmc
+		if !map_wait(g, prb, 2 * pb + nn * 4) do return false
+		p1 := wgpu.BufferGetConstMappedRangeSlice(prb, uint(pb), uint(n), Train_Splat_32)
+		cl := wgpu.BufferGetConstMappedRangeSlice(prb, uint(2 * pb), uint(n), u32)
+		bn_culled_moved, bn_bad, bn_visible, bn_moved, bn_clamped := 0, 0, 0, 0, 0
+		bn_worst: f64
+		for i in 0 ..< n {
+			a, b := p0[i].pos, p1[i].pos
+			if cl[i] != 0 {
+				if a != b do bn_culled_moved += 1
+				continue
+			}
+			bn_visible += 1
+			o := 1 / (1 + math.exp(-f64(p0[i].opacity_logit)))
+			e := cpu.noise_normal3(u32(i), u32(T), 11)
+			d := cpu.brush_noise(o, factor, factor / 3, u32(i), u32(T), 11)
+			raw := factor * cpu.brush_fade(o)
+			if a != b do bn_moved += 1
+			for k in 0 ..< 3 {
+				if abs(raw * e[k]) > factor / 3 do bn_clamped += 1
+				allowed := FIT_NOISE_TOLERANCE * raw + 2.4e-7 * max(abs(f64(a[k])), abs(f64(b[k]))) + 1e-30
+				err := abs(f64(b[k]) - (f64(a[k]) + d[k])) / allowed
+				bn_worst = max(bn_worst, err)
+				if err > 1 {
+					if bn_bad < FIT_DETAILS do fmt.printfln(
+						"check fit      brush noise off: splat %d axis %d, opacity %.5f  |  before %.9g gpu %.9g cpu %.9g  |  %.1f of allowed",
+						i, k, o, a[k], b[k], f64(a[k]) + d[k], err,
+					)
+					bn_bad += 1
+				}
+			}
+		}
+		wgpu.BufferUnmap(prb)
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(p0), uint(pb))
+		bn_seen = bn_worst
+		bn_ok = bn_bad == 0 && bn_culled_moved == 0 && bn_moved > 0 && bn_clamped > 0
+		bn_note = fmt.tprintf(
+			"one step at rates 0: %d of %d visible moved, %d axes clamped; worst %.2f of allowed, %d off; %d of %d culled moved (must be 0)",
+			bn_moved, bn_visible, bn_clamped, bn_worst, bn_bad, bn_culled_moved, n - bn_visible,
+		)
+	}
+	check_line("check fit      brush noise  %s  |  %s", bn_note, "ok" if bn_ok else "MISMATCH")
+
+	all_ok := zero_ok && loss_ok && adam_ok && fall_ok && freeze_ok && live_ok && nf_ok && exp_ok && bn_ok
 	if !all_ok do line, _ = strings.replace(line, "ok", "MISMATCH", 1, context.temp_allocator)
-	check_headline("%s  |  at the targets' splats %.0e  |  step 1 vs CPU: loss %.1e, dL/dC %.1e, adam %.2f of allowed  |  frozen %d changed  |  past the live %d changed, image %.0e  |  exposure %.1e", strings.trim_right(line, ","), zero_worst, loss_err, dl_err, adam_worst, max(frozen_bad, 0), live_bad, live_img, exp_err)
+	check_headline("%s  |  at the targets' splats %.0e  |  step 1 vs CPU: loss %.1e, dL/dC %.1e, adam %.2f of allowed  |  frozen %d changed  |  past the live %d changed, image %.0e  |  exposure %.1e  |  brush noise %.2f of allowed", strings.trim_right(line, ","), zero_worst, loss_err, dl_err, adam_worst, max(frozen_bad, 0), live_bad, live_img, exp_err, bn_seen)
 	for s in 0 ..< steps do check_line("check fit      step %2d  %-8s loss %.5f", s + 1, names[s % K], hist[s])
 
 	// timing: FIT_TIMED more steps, each pass on the GPU

@@ -104,3 +104,44 @@ brush_start :: proc(t: ^testing.T) {
 	testing.expect_value(t, p0.rgba & 0xffffff, u32(0) | u32(0) << 8 | u32(200) << 16)
 	testing.expect(t, p0.rot == {0, 0, 0, 1})
 }
+
+// Brush's noise: the fade, the clamp, the draw, and in mcmc_adam_step only
+// the view's splats, by the opacity before the update
+@(test)
+brush_noise_terms :: proc(t: ^testing.T) {
+	testing.expect(t, brush_fade(0) == 1)
+	f1 := brush_fade(0.01)
+	testing.expectf(t, abs(f1 - math.pow(0.99, 150)) < 1e-14, "fade at 0.01: %v, want 0.99^150 = %v", f1, math.pow(0.99, 150))
+	testing.expectf(t, abs(brush_fade(0.05) - math.pow(0.95, 150)) < 1e-16, "fade at 0.05: %v", brush_fade(0.05))
+	testing.expect(t, brush_fade(1) == 0 && brush_fade(1.5) == 0)
+	e := noise_normal3(7, 3, 11)
+	d := brush_noise(0, 2, 1e9, 7, 3, 11)
+	testing.expectf(t, d == 2 * e, "unclamped at opacity 0: %v, want 2 x %v", d, e)
+	c := brush_noise_shaped(0, 1, 0.5, {2, -3, 0.25})
+	testing.expectf(t, c == {0.5, -0.5, 0.25}, "clamped: %v", c)
+
+	// three splats, rates 0: only the noise moves; splat 1 culled
+	P :: TRAIN_PARAMS
+	n := 3
+	params := make([]f64, n * P, context.temp_allocator)
+	grads := make([]f64, n * P, context.temp_allocator)
+	m := make([]f64, n * P, context.temp_allocator)
+	v := make([]f64, n * P, context.temp_allocator)
+	for i in 0 ..< n {
+		params[i * P + 6] = 1 // rotation
+		params[i * P + 10] = -4.0 + f64(i) // opacity logit
+		grads[i * P + 10] = 5 // the update would move the opacity: the fade must not see it
+	}
+	start := make([]f64, n * P, context.temp_allocator)
+	copy(start, params)
+	a := Adam{beta1 = 0.9, beta2 = 0.999, eps = 1e-15, lr_opacity = 0.5}
+	mc := Mcmc{brush_noise = true, noise_lr = BRUSH_NOISE_WEIGHT, noise_rate = 0.01, noise_clamp = 1e9}
+	vis := []bool{true, false, true}
+	mcmc_adam_step(a, mc, 4, n, params, grads, m, v, vis, nil)
+	for i in 0 ..< n {
+		o := 1 / (1 + math.exp(-start[i * P + 10]))
+		want: [3]f64
+		if vis[i] do want = brush_noise(o, 0.01 * BRUSH_NOISE_WEIGHT, 1e9, u32(i), 4, 0)
+		for k in 0 ..< 3 do testing.expectf(t, abs(params[i * P + k] - want[k]) < 1e-15, "splat %d axis %d: moved %v, want %v (culled %v)", i, k, params[i * P + k], want[k], !vis[i])
+	}
+}

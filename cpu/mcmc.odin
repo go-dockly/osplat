@@ -250,7 +250,10 @@ Mcmc :: struct {
 	visible_only: bool, // Adam skips the splats the view culls: m and v unchanged
 	opacity_reg:  f64,
 	scale_reg:    f64,
-	noise_lr:     f64,  // 0: no noise
+	noise_lr:     f64,  // 0: no noise; with brush_noise Brush's weight (BRUSH_NOISE_WEIGHT)
+	brush_noise:  bool, // 0061: Brush's noise instead (cpu.brush_noise): the view's splats, (1 - o)^150, isotropic, clamped
+	noise_clamp:  f64,  // brush_noise: each axis within +- this (Brush: the box's median size)
+	noise_rate:   f64,  // brush_noise: the position rate it scales by; 0: the Adam's (the check sets one with every rate 0)
 	radius:       f64,  // the scene's: the cameras' radius as the position's rate (cpu.adam_default's extent); 0 counts as 1
 	seed:         u32,
 }
@@ -266,6 +269,7 @@ mcmc_radius :: proc(mc: Mcmc) -> f64 {
 
 // the noise's factor on fade Σ ε: the position's rate times noise_lr over R²
 mcmc_noise_factor :: proc(mc: Mcmc, lr_position: f64) -> f64 {
+	if mc.brush_noise do return mc.noise_lr * (mc.noise_rate if mc.noise_rate > 0 else lr_position)
 	r := mcmc_radius(mc)
 	return lr_position * mc.noise_lr / (r * r)
 }
@@ -319,6 +323,7 @@ mcmc_adam_step :: proc(a: Adam, mc: Mcmc, t: int, live: int, params, grads, m, v
 	for i in 0 ..< live {
 		if frozen != nil && frozen[i] do continue
 		p := params[i * P:][:P]
+		o_before := sigmoid64(p[10]) // Brush's noise fades by the forward's opacity
 		if !mc.visible_only || visible == nil || visible[i] {
 			g: [P]f64
 			copy(g[:], grads[i * P:][:P])
@@ -333,7 +338,12 @@ mcmc_adam_step :: proc(a: Adam, mc: Mcmc, t: int, live: int, params, grads, m, v
 				if j >= 11 do p[j] = clamp(p[j], 0, 1) // as adam_step
 			}
 		}
-		if mc.noise_lr > 0 {
+		if mc.noise_lr > 0 && mc.brush_noise {
+			if visible == nil || visible[i] {
+				d := brush_noise(o_before, mcmc_noise_factor(mc, a.lr_position), mc.noise_clamp, u32(i), u32(t), mc.seed)
+				for k in 0 ..< 3 do p[k] += d[k]
+			}
+		} else if mc.noise_lr > 0 {
 			d := mcmc_noise(p, mcmc_noise_factor(mc, a.lr_position), u32(i), u32(t), mc.seed)
 			for k in 0 ..< 3 do p[k] += d[k]
 		}

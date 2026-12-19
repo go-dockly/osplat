@@ -22,6 +22,13 @@ package cpu
 // the median size of the points' 75% box]; opacity 0.5, rotation identity,
 // the point's colour.
 //
+// Noise (train.rs, step; 0061): after Adam, every splat the view does not cull
+// moves by N(0, I) (1 - o)^150 times the position's rate times 50, each axis
+// within +- the box's median size; o is the opacity the forward drew with
+// (before the update). Isotropic, not shaped by the splat as MCMC's: a faint
+// small splat moves as far as a faint large one. Brush has no opacity or
+// scale regulariser (its opacity decay comes with the refine).
+//
 // Adam (train.rs, AdamScaled): beta 0.9 and 0.999, eps 1e-15, every splat
 // stepped every step, the culled with a zero gradient (their m and v decay
 // and the momentum carries them): Brush's renderer hands culled splats a zero
@@ -44,6 +51,8 @@ BRUSH_LR_COEFFS_DC :: 2e-3  // on SH's DC term
 BRUSH_LR_SH_SCALE :: 10.0   // the higher bands: the DC's rate over this
 BRUSH_BOUND_PERCENTILE :: 0.8 // the box the position's rate is scaled by
 BRUSH_INIT_PERCENTILE :: 0.75 // the box the start's scales are clamped by
+BRUSH_NOISE_WEIGHT :: 50.0 // mean_noise_weight
+BRUSH_NOISE_POWER :: 150   // the fade (1 - o)^this
 BRUSH_INIT_OPACITY :: 0.5
 BRUSH_INIT_SCALE_MIN :: 1e-3
 BRUSH_INIT_SCALE_BOX :: 0.1 // of the median size, at most
@@ -107,6 +116,29 @@ brush_adam :: proc(median_size: f64) -> Adam {
 // the higher SH bands' rate (0059's rest coefficients are in SH units)
 brush_lr_sh_rest :: proc() -> f64 {
 	return BRUSH_LR_COEFFS_DC / BRUSH_LR_SH_SCALE
+}
+
+// Brush's position noise for splat i at step t (noise_normal3's draw, as the
+// GPU's): factor = the position's rate times BRUSH_NOISE_WEIGHT, o the opacity
+// before the update. (1 - o)^150 by squaring, as the shader does.
+brush_noise :: proc(o, factor, clamp_to: f64, i, t, seed: u32) -> [3]f64 {
+	return brush_noise_shaped(o, factor, clamp_to, noise_normal3(i, t, seed))
+}
+
+brush_noise_shaped :: proc(o, factor, clamp_to: f64, e: [3]f64) -> (d: [3]f64) {
+	fade := brush_fade(o)
+	for k in 0 ..< 3 do d[k] = clamp(factor * fade * e[k], -clamp_to, clamp_to)
+	return
+}
+
+// (1 - o)^150 = x^128 x^16 x^4 x^2
+brush_fade :: proc(o: f64) -> f64 {
+	x := max(1 - o, 0)
+	x2 := x * x
+	x4 := x2 * x2
+	x16 := x4 * x4 * x4 * x4
+	x128 := x16 * x16 * x16 * x16 * x16 * x16 * x16 * x16
+	return x128 * x16 * x4 * x2
 }
 
 // Brush's start from COLMAP's points, in the viewer's frame (as
