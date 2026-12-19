@@ -145,11 +145,12 @@ usage :: proc() {
   --photo-sh     with --train 0: also judge with the .ply's view-dependent colour (SH 1 to 3)
   --photo-dump DIR  with --train 0: write the worst, median and best photo, render beside photo
   --from-points  with --colmap and --train N, no cloud: start from COLMAP's points3D.txt and densify
-                 (3DGS-MCMC) up to --max-splats; the whole scene trains, --export writes it all
+                 (--recipe) up to --max-splats; the whole scene trains, --export writes it all
                  (cut it afterwards: --cut ... --export with the trained file)
-  --max-splats N --from-points' cap, default 3000000 (10000000 with --recipe brush, Brush's)
-  --recipe NAME  --from-points' recipe: mcmc (gsplat's 3DGS-MCMC, the default) or brush (Brush's, as far
-                 as it is ported: the rates, their schedule, the start and a dense Adam since 0060)
+  --max-splats N --from-points' cap, default 10000000 (Brush's; 3000000 with --recipe mcmc)
+  --recipe NAME  --from-points' recipe: brush (Brush's, the default since 0066: rates, start, noise,
+                 refine, background, Adam-mini for the SH; the README's "Brush's recipe") or mcmc
+                 (gsplat's 3DGS-MCMC, 0052)
   --sh-degree N  with --colmap --train: SH up to degree N (1 to 3) trained beside the colour (one degree
                  more every 1,000 steps), baked into base colour at --export; scored before and after the bake
   --mcmc-opacity-reg X  --from-points' opacity regulariser, default 0.01 (0: none)
@@ -403,6 +404,7 @@ main :: proc() {
 			fmt.eprintln("photos: --from-points trains the whole scene: no --cut (cut the trained file afterwards), --photo-bake-sh or --photo-exposure")
 			os.exit(2)
 		}
+		if !opts.recipe_set do opts.recipe = .Brush // 0066: Brush's recipe is the default
 		if opts.max_splats == 0 do opts.max_splats = cpu.BRUSH_MAX_SPLATS if opts.recipe == .Brush else MAX_SPLATS_DEFAULT
 	} else if opts.recipe_set {
 		fmt.eprintln("photos: --recipe is --from-points' recipe")

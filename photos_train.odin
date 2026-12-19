@@ -233,7 +233,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		return false
 	}
 	if mcmc {
-		fmt.printfln("photos: %d splats from COLMAP's points train, densifying up to %d (3DGS-MCMC)", live, n)
+		fmt.printfln("photos: %d splats from COLMAP's points train, densifying up to %d (%s)", live, n, "Brush's recipe" if recipe == .Brush else "3DGS-MCMC")
 	} else if n_train < n {
 		fmt.printfln("photos: %d of %d splats inside the cut train (%.1f%%); the rest draw, frozen", n_train, n, 100 * f64(n_train) / f64(n))
 	} else {
