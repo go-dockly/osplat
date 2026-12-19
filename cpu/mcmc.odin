@@ -280,7 +280,6 @@ mcmc_scale_reg :: proc(mc: Mcmc, live: int) -> f64 {
 	return mc.scale_reg / (f64(3 * max(live, 1)) * mcmc_radius(mc))
 }
 
-@(private = "file")
 sigmoid64 :: proc(x: f64) -> f64 {
 	return 1 / (1 + math.exp(-x))
 }

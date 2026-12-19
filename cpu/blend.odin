@@ -195,13 +195,17 @@ blend_forward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background
 
 // Adds dL/d(parameters) into `grads` (indexed like `splats`), given dL/dC per
 // pixel and the forward's `pixels` from the same splats, order and alpha_max.
-blend_backward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background: [3]f64, alpha_max: f64, pixels: []Blend_Pixel, dL_dC: [][3]f64, grads: []Blend_Grad) {
+// refine (0062, optional, per slot): Brush's refine weight of the step, the
+// sum over a splat's unclamped fragments of |dL/dcentre * (w, h)| over the
+// pixel's final alpha (at least 1e-5): brush_refine_weight.
+blend_backward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background: [3]f64, alpha_max: f64, pixels: []Blend_Pixel, dL_dC: [][3]f64, grads: []Blend_Grad, refine: []f64 = nil) {
 	lists := blend_lists(splats, order, w, h, context.temp_allocator)
 	for y in 0 ..< h do for x in 0 ..< w {
 		i := y * w + x
 		pc := [2]f64{f64(x) + 0.5, f64(y) + 0.5}
 		g := dL_dC[i]
 		T := pixels[i].T
+		a_final := 1 - T
 		acc := background // the colour behind the fragment, unoccluded
 		list := blend_list_at(lists, x, y)
 		for k := int(pixels[i].last) - 1; k >= 0; k -= 1 { 	// far to near
@@ -223,7 +227,9 @@ blend_backward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, backgroun
 			dp_ddx := -(a * f.dx + b * f.dy)
 			dp_ddy := -(c * f.dy + b * f.dx)
 			// dx = px - μx, dy = μy - py
-			gr.centre += dL_dpower * [2]f64{-dp_ddx, dp_ddy}
+			dc := dL_dpower * [2]f64{-dp_ddx, dp_ddy}
+			gr.centre += dc
+			if refine != nil do refine[slot] += brush_refine_weight(dc, w, h, a_final)
 		}
 	}
 }

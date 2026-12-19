@@ -59,6 +59,10 @@ struct Train_Params {
 	tiles_x: u32,
 	n: u32,                 // slots
 	background: vec4<f32>,  // rgb, and alpha_max in w
+	refine_on: u32,         // 0062: add Brush's refine weight per fragment into refine_step
+	_r0: u32,
+	_r1: u32,
+	_r2: u32,
 }
 
 @group(0) @binding(0) var<uniform> TP: Train_Params;
@@ -70,6 +74,7 @@ struct Train_Params {
 @group(0) @binding(6) var<storage, read_write> image: array<vec4<f32>>;  // rgb with the background, T
 @group(0) @binding(7) var<storage, read> dl_dc: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read_write> grads: array<atomic<f32>>; // 9 per slot
+@group(0) @binding(9) var<storage, read_write> refine_step: array<atomic<f32>>; // 0062: per slot, this step's
 
 @compute @workgroup_size(256)
 fn from_projected(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -206,6 +211,7 @@ fn backward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocat
 		T = bitcast<f32>(pr.y);
 		g = dl_dc[i].rgb;
 	}
+	let a_final = max(1.0 - T, 1e-5); // the pixel's alpha, for Brush's refine weight
 	if (t == 0u) {
 		r_lo = ranges[2u * tile];
 		r_hi = ranges[2u * tile + 1u];
@@ -252,6 +258,11 @@ fn backward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocat
 			let dp_ddy = -(s.conic.z * f.dy + s.conic.y * f.dx);
 			atomicAdd(&grads[at + 0u], dp * -dp_ddx); // dx = px - centre.x
 			atomicAdd(&grads[at + 1u], dp * dp_ddy);  // dy = centre.y - py
+			if (TP.refine_on != 0u) {
+				// cpu.brush_refine_weight: |dL/dcentre * (w, h)| / the pixel's alpha
+				let dc = vec2<f32>(dp * -dp_ddx, dp * dp_ddy) * TP.screen;
+				atomicAdd(&refine_step[b_slot[k]], length(dc) / a_final);
+			}
 		}
 		start += cnt;
 	}
@@ -263,8 +274,10 @@ Train_Params :: struct {
 	tiles_x:    u32,
 	n:          u32,
 	background: [4]f32, // alpha_max in w
+	refine_on:  u32,
+	_r:         [3]u32,
 }
-#assert(size_of(Train_Params) == 32)
+#assert(size_of(Train_Params) == 48)
 
 TRAIN_SPLAT_BYTES :: 48
 GRAD_FLOATS :: cpu.BLEND_PARAMS // 9 a slot
@@ -279,6 +292,8 @@ Train_Blend :: struct {
 	image:     wgpu.Buffer,
 	dl_dc:     wgpu.Buffer,
 	grads:     wgpu.Buffer,
+	refine_step: wgpu.Buffer, // 0062: per slot, Brush's refine weight of the step (when refine_on)
+	refine_on: bool,
 	module:    wgpu.ShaderModule,
 	from_projected, forward, backward: wgpu.ComputePipeline,
 	bgl:       wgpu.BindGroupLayout,
@@ -328,14 +343,15 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 	tb.pixels = wgpu.DeviceCreateBuffer(g.device, &{label = "train pixels", usage = {.Storage, .CopySrc}, size = px * 8})
 	tb.image = wgpu.DeviceCreateBuffer(g.device, &{label = "train image", usage = {.Storage, .CopySrc}, size = px * 16})
 	tb.dl_dc = wgpu.DeviceCreateBuffer(g.device, &{label = "train dL/dC", usage = {.Storage, .CopyDst, .CopySrc}, size = px * 16})
+	tb.refine_step = wgpu.DeviceCreateBuffer(g.device, &{label = "train refine weight", usage = {.Storage, .CopyDst, .CopySrc}, size = max(n, 1) * 4})
 
 	tb.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_WGSL}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
 	}
-	entries := [9]wgpu.BindGroupLayoutEntry{
+	entries := [10]wgpu.BindGroupLayoutEntry{
 		buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .Storage), buf(3, .ReadOnlyStorage), buf(4, .ReadOnlyStorage),
-		buf(5, .Storage), buf(6, .Storage), buf(7, .ReadOnlyStorage), buf(8, .Storage),
+		buf(5, .Storage), buf(6, .Storage), buf(7, .ReadOnlyStorage), buf(8, .Storage), buf(9, .Storage),
 	}
 	tb.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "train", entryCount = len(entries), entries = &entries[0]})
 	tb.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "train", bindGroupLayoutCount = 1, bindGroupLayouts = &tb.bgl})
@@ -349,7 +365,7 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 		fmt.eprintln("train: no pipeline (the error is printed above)")
 		return tb, false
 	}
-	e := [9]wgpu.BindGroupEntry{
+	e := [10]wgpu.BindGroupEntry{
 		{binding = 0, buffer = tb.params, size = size_of(Train_Params)},
 		{binding = 1, buffer = on.projected, size = n * size_of(cpu.Projected)},
 		{binding = 2, buffer = on.splats, size = n * TRAIN_SPLAT_BYTES},
@@ -359,6 +375,7 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 		{binding = 6, buffer = tb.image, size = px * 16},
 		{binding = 7, buffer = tb.dl_dc, size = px * 16},
 		{binding = 8, buffer = on.grads, size = n * GRAD_FLOATS * 4},
+		{binding = 9, buffer = tb.refine_step, size = max(n, 1) * 4},
 	}
 	tb.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "train", layout = tb.bgl, entryCount = len(e), entries = &e[0]})
 	return tb, true
@@ -368,6 +385,7 @@ train_blend_set :: proc(g: ^Gpu, tb: ^Train_Blend, background: [3]f32, alpha_max
 	params := Train_Params{
 		screen = {f32(tb.w), f32(tb.h)}, tiles_x = tb.tiles_x, n = tb.n,
 		background = {background.r, background.g, background.b, alpha_max},
+		refine_on = 1 if tb.refine_on else 0,
 	}
 	wgpu.QueueWriteBuffer(g.queue, tb.params, 0, &params, size_of(params))
 }
@@ -395,7 +413,7 @@ train_blend_destroy :: proc(tb: ^Train_Blend) {
 	if tb.pl != nil do wgpu.PipelineLayoutRelease(tb.pl)
 	if tb.bgl != nil do wgpu.BindGroupLayoutRelease(tb.bgl)
 	if tb.module != nil do wgpu.ShaderModuleRelease(tb.module)
-	for b in ([]wgpu.Buffer{tb.params, tb.pixels, tb.image, tb.dl_dc}) do release_buffer(b)
+	for b in ([]wgpu.Buffer{tb.params, tb.pixels, tb.image, tb.dl_dc, tb.refine_step}) do release_buffer(b)
 	if tb.owns do for b in ([]wgpu.Buffer{tb.splats, tb.grads}) do release_buffer(b)
 	tb^ = {}
 }

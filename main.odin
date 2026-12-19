@@ -147,7 +147,7 @@ usage :: proc() {
   --from-points  with --colmap and --train N, no cloud: start from COLMAP's points3D.txt and densify
                  (3DGS-MCMC) up to --max-splats; the whole scene trains, --export writes it all
                  (cut it afterwards: --cut ... --export with the trained file)
-  --max-splats N --from-points' cap, default 3000000
+  --max-splats N --from-points' cap, default 3000000 (10000000 with --recipe brush, Brush's)
   --recipe NAME  --from-points' recipe: mcmc (gsplat's 3DGS-MCMC, the default) or brush (Brush's, as far
                  as it is ported: the rates, their schedule, the start and a dense Adam since 0060)
   --sh-degree N  with --colmap --train: SH up to degree N (1 to 3) trained beside the colour (one degree
@@ -295,6 +295,11 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			if !(o.keep > 0 && o.keep <= 1) do return o, false
 		case "--colmap":
 			o.colmap = next(args, &i) or_return
+			if strings.has_prefix(o.colmap, "--") {
+				// an empty $C: the next flag would be read as the folder (0065)
+				fmt.eprintfln("--colmap wants a folder, not the flag %s (an empty shell variable?)", o.colmap)
+				return o, false
+			}
 		case "--photo-sh":
 			o.photo_sh = true
 		case "--photo-dump":
@@ -398,7 +403,7 @@ main :: proc() {
 			fmt.eprintln("photos: --from-points trains the whole scene: no --cut (cut the trained file afterwards), --photo-bake-sh or --photo-exposure")
 			os.exit(2)
 		}
-		if opts.max_splats == 0 do opts.max_splats = MAX_SPLATS_DEFAULT
+		if opts.max_splats == 0 do opts.max_splats = cpu.BRUSH_MAX_SPLATS if opts.recipe == .Brush else MAX_SPLATS_DEFAULT
 	} else if opts.recipe_set {
 		fmt.eprintln("photos: --recipe is --from-points' recipe")
 		os.exit(2)

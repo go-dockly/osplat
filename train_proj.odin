@@ -390,6 +390,8 @@ TRAIN_PROJECT_CHECK_MAX :: 500_000
 TRAIN_PROJECT_TOLERANCE :: 1e-3  // centre in px, covariance and radius relative
 TRAIN_PROJECT_GRAD_TOLERANCE :: 1e-2
 TRAIN_PROJECT_BAD_SHARE :: 2e-3
+TRAIN_REFINE_TOLERANCE :: 1e-2 // 0062: the refine weight and the extent, relative (f32 projection against f64)
+TRAIN_REFINE_MAX_SLACK :: 1e-3 // 0062: the record's max of two equal steps over the second's (the atomics' order)
 
 // --check: the training projection and its backward on the cloud's splats
 // (as cpu.train_splat_from_packed makes them, with quaternions of length

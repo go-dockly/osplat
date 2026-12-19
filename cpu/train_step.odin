@@ -30,6 +30,8 @@ Train_Step :: struct {
 	pixels:      []Blend_Pixel,
 	blend_grads: []Blend_Grad,  // per splat
 	grads:       []Train_Grad,  // per splat; zero if culled
+	refine:      []f64,         // 0062: per splat, Brush's refine weight of the step (blend_backward's)
+	extent:      []f64,         // 0062: per splat, Brush's on-screen extent (brush_screen_extent); 0 if culled
 }
 
 // The key the GPU's compaction writes: the view depth from f32 maths.
@@ -63,7 +65,10 @@ train_step :: proc(splats: []Train_Splat, cam: Project_Camera, background: [3]f6
 	radix_sort_pairs(st.keys, st.order, tmp_k, tmp_v, DEPTH_KEY_BITS)
 	st.image, st.pixels = blend_forward(st.blend, st.order, w, h, background, alpha_max)
 	st.blend_grads = make([]Blend_Grad, n)
-	blend_backward(st.blend, st.order, w, h, background, alpha_max, st.pixels, dL_dC, st.blend_grads)
+	st.refine = make([]f64, n)
+	blend_backward(st.blend, st.order, w, h, background, alpha_max, st.pixels, dL_dC, st.blend_grads, st.refine)
+	st.extent = make([]f64, n)
+	for i in st.order do st.extent[i] = brush_screen_extent(st.blend[i], w, h)
 	st.grads = make([]Train_Grad, n)
 	for i in st.order do st.grads[i] = project_train_backward(splats[i], cam, st.blend_grads[i])
 	return
@@ -79,5 +84,7 @@ train_step_destroy :: proc(st: ^Train_Step, allocator := context.allocator) {
 	delete(st.pixels)
 	delete(st.blend_grads)
 	delete(st.grads)
+	delete(st.refine)
+	delete(st.extent)
 	st^ = {}
 }

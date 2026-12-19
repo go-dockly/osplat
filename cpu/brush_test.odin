@@ -145,3 +145,272 @@ brush_noise_terms :: proc(t: ^testing.T) {
 		for k in 0 ..< 3 do testing.expectf(t, abs(params[i * P + k] - want[k]) < 1e-15, "splat %d axis %d: moved %v, want %v (culled %v)", i, k, params[i * P + k], want[k], !vis[i])
 	}
 }
+
+// the refine weight: on a 1 x 1 image with one splat it is the splat's
+// centre gradient (tested against finite differences in blend_test) times
+// (w, h), over the pixel's alpha
+@(test)
+brush_refine_weight_one_pixel :: proc(t: ^testing.T) {
+	s := []Blend_Splat{{centre = {0.8, 0.3}, conic = {0.9, 0.2, 0.5}, colour = {0.9, 0.2, 0.1}, opacity = 0.7, radius = 3}}
+	order := []u32{0}
+	img, px := blend_forward(s, order, 1, 1, {0.1, 0.1, 0.1}, 0.99, context.temp_allocator)
+	_ = img
+	dl := [][3]f64{{0.3, -0.2, 0.5}}
+	grads := make([]Blend_Grad, 1, context.temp_allocator)
+	refine := make([]f64, 1, context.temp_allocator)
+	blend_backward(s, order, 1, 1, {0.1, 0.1, 0.1}, 0.99, px, dl, grads, refine)
+	a := 1 - px[0].T
+	want := math.sqrt(grads[0].centre.x * grads[0].centre.x + grads[0].centre.y * grads[0].centre.y) / a
+	testing.expectf(t, want > 0 && abs(refine[0] - want) < 1e-12 * want, "refine %v, want |dL/dcentre| / alpha %v", refine[0], want)
+}
+
+// the extent: where the splat's alpha falls to 1/255, found by scanning
+@(test)
+brush_extent_scan :: proc(t: ^testing.T) {
+	s := Blend_Splat{conic = {0.08, 0.03, 0.02}, opacity = 0.6}
+	w, h := 200, 100
+	// the half width on x of the ellipse o exp(power) = 1/255, power = -0.5 (a x² + c y²) - b x y
+	half_x, half_y: f64
+	for k in 0 ..< 400000 {
+		th := f64(k) / 400000 * 2 * math.PI
+		ux, uy := math.cos(th), math.sin(th)
+		q := s.conic[0] * ux * ux + s.conic[2] * uy * uy + 2 * s.conic[1] * ux * uy
+		r := math.sqrt(2 * math.ln(255 * s.opacity) / q)
+		half_x = max(half_x, abs(r * ux))
+		half_y = max(half_y, abs(r * uy))
+	}
+	want := max(half_x / f64(w), half_y / f64(h))
+	got := brush_screen_extent(s, w, h)
+	testing.expectf(t, abs(got - want) < 1e-6 * want, "extent %v, scanned %v", got, want)
+	testing.expect(t, brush_screen_extent({conic = {1, 0, 1}, opacity = 0.5 / 255}, w, h) == 0)
+	testing.expect(t, brush_screen_extent({conic = {1, 1, 1}, opacity = 0.5}, w, h) == 0)
+}
+
+// the record: a max of the weights, a count of the steps seen, the most
+// extent; not finite to 0, huge held at 1e32; the culled untouched
+@(test)
+brush_record_steps :: proc(t: ^testing.T) {
+	r := brush_record_make(5, context.temp_allocator)
+	vis := []bool{true, true, false, true, true}
+	brush_record_gather(&r, {3, 1, 9, math.nan_f64(), 1e40}, {0.1, 0.5, 0.9, 0.2, 0.2}, vis)
+	brush_record_gather(&r, {2, 4, 9, math.inf_f64(1), 5}, {0.3, 0.2, 0.9, 0.1, 0.1}, vis)
+	testing.expectf(t, r.weight[0] == 3 && r.weight[1] == 4, "weights %v: a max", r.weight)
+	testing.expectf(t, r.weight[3] == 0 && r.weight[4] == 1e32, "not finite and huge: %v", r.weight)
+	testing.expectf(t, r.seen[0] == 2 && r.seen[2] == 0 && r.weight[2] == 0 && r.extent[2] == 0, "culled: %v %v %v", r.seen, r.weight, r.extent)
+	testing.expectf(t, r.extent[0] == 0.3 && r.extent[1] == 0.5, "extent %v: a max", r.extent)
+}
+
+@(private = "file")
+rec_splat :: proc(pos: [3]f32, ls: [3]f32, o: f64) -> (p: Record) {
+	for k in 0 ..< 3 {
+		p[R_POS + k] = pos[k]
+		p[R_LOG_SCALE + k] = ls[k]
+	}
+	p[R_OPACITY] = f32(math.ln(o / (1 - o)))
+	p[R_ROT + 3] = 1
+	p[R_COLOUR] = 0.5
+	return
+}
+
+// the split: a long x axis shrinks by 1/√2, the short ones hardly; the two
+// sit ± 1/√2 of it along x round the old centre; opacity 1 - (1 - o)^(1/√2);
+// a splat wider than half the image shrinks to half the image; turned
+@(test)
+brush_split_geometry :: proc(t: ^testing.T) {
+	p := rec_splat({1, 2, 3}, {0, f32(math.ln(0.1)), f32(math.ln(0.1))}, 0.6)
+	a, b := brush_split(p, 0.1)
+	k_short := 1 - 0.01 * (1 - 1 / math.SQRT_TWO)
+	testing.expectf(t, abs(f64(a[R_POS]) - (1 - 1 / math.SQRT_TWO)) < 1e-6 && abs(f64(b[R_POS]) - (1 + 1 / math.SQRT_TWO)) < 1e-6, "x: %v %v", a[R_POS], b[R_POS])
+	short := 0.1 * math.sqrt(1 - k_short * k_short) // the short axes move too, a little
+	testing.expectf(t, abs(f64(a[R_POS + 1]) - (2 - short)) < 1e-6 && abs(f64(b[R_POS + 2]) - (3 + short)) < 1e-6, "y, z: %v %v, want -+ %v", a[R_POS + 1], b[R_POS + 2], short)
+	testing.expectf(t, abs(math.exp(f64(a[R_LOG_SCALE])) - 1 / math.SQRT_TWO) < 1e-6, "long scale %v", math.exp(f64(a[R_LOG_SCALE])))
+	testing.expectf(t, abs(math.exp(f64(b[R_LOG_SCALE + 1])) - 0.1 * k_short) < 1e-7, "short scale %v, want %v", math.exp(f64(b[R_LOG_SCALE + 1])), 0.1 * k_short)
+	o := sigmoid64(f64(a[R_OPACITY]))
+	testing.expectf(t, abs(o - (1 - math.pow(0.4, 1 / math.SQRT_TWO))) < 1e-6 && a[R_OPACITY] == b[R_OPACITY], "opacity %v", o)
+	// wider than half the image (2.0 of it): the long axis to 0.25
+	c, _ := brush_split(p, 2.0)
+	testing.expectf(t, abs(math.exp(f64(c[R_LOG_SCALE])) - 0.25) < 1e-6, "oversized long scale %v, want 0.5 / 2", math.exp(f64(c[R_LOG_SCALE])))
+	// turned 90° about z (x y z w = 0 0 sin45 cos45, unnormalised x2): the long axis along y
+	q := p
+	h := f32(math.SQRT_TWO)
+	q[R_ROT], q[R_ROT + 1], q[R_ROT + 2], q[R_ROT + 3] = 0, 0, h, h
+	d, e := brush_split(q, 0.1)
+	testing.expectf(t, abs(f64(e[R_POS + 1]) - (2 + 1 / math.SQRT_TWO)) < 1e-5 && abs(f64(d[R_POS + 1]) - (2 - 1 / math.SQRT_TWO)) < 1e-5, "turned: y %v %v", d[R_POS + 1], e[R_POS + 1])
+	testing.expectf(t, d[R_ROT + 2] == h && abs(f64(e[R_ROT + 2]) - 1 / math.SQRT_TWO) < 1e-6, "rotations: parent as it was %v, child normalised %v", d[R_ROT + 2], e[R_ROT + 2])
+}
+
+// sampling without replacement: distinct, never a zero weight, all when too
+// few, and weighted (the heavy half picked far more often)
+@(test)
+brush_sample_weighted :: proc(t: ^testing.T) {
+	rng := rand.create(9)
+	gen := rand.default_random_generator(&rng)
+	w := make([]f64, 1000, context.temp_allocator)
+	for &x, i in w do x = 0 if i % 10 == 0 else (10 if i < 500 else 1)
+	heavy, light := 0, 0
+	for _ in 0 ..< 50 {
+		s := brush_sample(w, 100, gen)
+		defer delete(s)
+		testing.expect_value(t, len(s), 100)
+		for j in 1 ..< len(s) do testing.expect(t, s[j] > s[j - 1])
+		for i in s {
+			testing.expect(t, w[i] > 0)
+			if i < 500 do heavy += 1
+			else do light += 1
+		}
+	}
+	testing.expectf(t, heavy > 5 * light, "heavy %d, light %d", heavy, light)
+	few := []f64{0, 2, 0, math.nan_f64(), 1}
+	s := brush_sample(few, 4, gen)
+	defer delete(s)
+	testing.expectf(t, len(s) == 2 && s[0] == 1 && s[1] == 4, "too few: %v", s)
+}
+
+// a refine: each prune reason, the replacements into the pruned slots, the
+// oversized, growth's count (a quarter of those over less the pruned), the
+// cap, moments cleared, the decay, the SH copies
+@(test)
+brush_refine_counts :: proc(t: ^testing.T) {
+	rng := rand.create(4)
+	gen := rand.default_random_generator(&rng)
+	live := 40
+	room := 80
+	params := make([]Record, room, context.temp_allocator)
+	m := make([]Record, room, context.temp_allocator)
+	v := make([]Record, room, context.temp_allocator)
+	rec := make([][4]f32, live, context.temp_allocator)
+	for i in 0 ..< live {
+		params[i] = rec_splat({f32(i % 7), 0, 0}, {-2, -2, -2}, 0.5)
+		m[i][0], v[i][0] = 1, 1
+		rec[i] = {0.001, 3, 0.01, 0} // seen, under the threshold, small
+	}
+	params[0][R_OPACITY] = -6       // 0.0025 < 1/255
+	params[1][R_LOG_SCALE + 1] = 10 // e^10 > 100 x 10
+	params[2][R_POS + 2] = 5000     // far
+	params[3][R_COLOUR + 1] = math.nan_f32()
+	for i in 10 ..< 30 do rec[i].x = 0.01 // 20 over: a quarter is 5, less 4 pruned: 1
+	rec[35].z = 0.9                       // oversized
+	rec[36] = {}                          // never seen: not a candidate
+	r: Brush_Refine
+	defer brush_refine_destroy(&r)
+	mv: Refine_Moves
+	defer refine_moves_destroy(&mv)
+	st := brush_refine(&r, params, m, v, rec, live, 1000, 1000, 30000, {0, 0, 0}, {10, 10, 10}, gen, &mv)
+	testing.expectf(t, st.pruned == 4 && st.pruned_by == {1, 1, 1, 1}, "pruned %d by %v", st.pruned, st.pruned_by)
+	testing.expectf(t, st.replaced == 4 && st.oversized == 1 && st.over_threshold == 20 && st.grown == 1, "replaced %d, oversized %d, over %d, grown %d", st.replaced, st.oversized, st.over_threshold, st.grown)
+	testing.expectf(t, st.live == 42 && st.splats == 42 && st.free == 0, "live %d, splats %d, free %d", st.live, st.splats, st.free)
+	testing.expect_value(t, len(mv.phase[0]), 6)
+	dests: [dynamic]i32
+	defer delete(dests)
+	for mo in mv.phase[0] {
+		append(&dests, mo[1])
+		testing.expectf(t, m[mo[0]] == {} && m[mo[1]] == {} && v[mo[0]] == {}, "moments of %v not cleared", mo)
+		testing.expect(t, mo[0] != 36 && mo[0] >= 4)
+	}
+	slice.sort(dests[:])
+	testing.expectf(t, slice.equal(dests[:], []i32{0, 1, 2, 3, 40, 41}), "children into the pruned slots, then past the live: %v", dests[:])
+	// the decay at iter 1000 of 30000 on an untouched splat: 0.5 - 0.004 x 29/30
+	untouched := -1
+	for i in 4 ..< live {
+		hit := false
+		for mo in mv.phase[0] do if int(mo[0]) == i || int(mo[1]) == i do hit = true
+		if !hit {
+			untouched = i
+			break
+		}
+	}
+	testing.expect(t, untouched >= 0)
+	o := sigmoid64(f64(params[untouched][R_OPACITY]))
+	testing.expectf(t, abs(o - (0.5 - 0.004 * (1 - 1000.0 / 30000))) < 1e-6, "decayed %v", o)
+	testing.expectf(t, m[untouched][0] == 1, "an unpicked splat's moments kept: %v", m[untouched][0])
+
+	// the cap: 41 splats at a cap of 41 grows nothing and splits no oversized
+	r2: Brush_Refine
+	defer brush_refine_destroy(&r2)
+	for i in 0 ..< live do params[i] = rec_splat({0, 0, 0}, {-2, -2, -2}, 0.5)
+	for i in 0 ..< live do rec[i] = {0.01, 1, 0.9, 0}
+	st2 := brush_refine(&r2, params, m, v, rec, live, live, 1000, 30000, {0, 0, 0}, {10, 10, 10}, gen, nil)
+	testing.expectf(t, st2.grown == 0 && st2.oversized == 0 && st2.live == live, "at the cap: grown %d, oversized %d, live %d", st2.grown, st2.oversized, st2.live)
+	// past growth's stop: no growth
+	st3 := brush_refine(&r2, params, m, v, rec, live, 1000, 15000, 30000, {0, 0, 0}, {10, 10, 10}, gen, nil)
+	testing.expectf(t, st3.grown == 0 && st3.oversized == live, "after 15,000: grown %d, oversized %d", st3.grown, st3.oversized)
+	testing.expect(t, brush_refine_due(200, 30000) && !brush_refine_due(0, 30000) && !brush_refine_due(300, 30000) && brush_refine_due(28400, 30000) && !brush_refine_due(28600, 30000))
+}
+
+// Brush's background: in [0, 0.1), half the draws clamped to 0, mean 0.025,
+// the channels drawn apart
+@(test)
+brush_background_draws :: proc(t: ^testing.T) {
+	rng := rand.create(2)
+	gen := rand.default_random_generator(&rng)
+	n := 20000
+	zeros, apart := 0, 0
+	sum: f64
+	for _ in 0 ..< n {
+		b := brush_background(gen)
+		for c in 0 ..< 3 {
+			testing.expect(t, b[c] >= 0 && b[c] < 0.1)
+			if b[c] == 0 do zeros += 1
+			sum += f64(b[c])
+		}
+		if b[0] != b[1] do apart += 1
+	}
+	testing.expectf(t, abs(f64(zeros) / f64(3 * n) - 0.5) < 0.02, "zeros %d of %d", zeros, 3 * n)
+	testing.expectf(t, abs(sum / f64(3 * n) - 0.025) < 0.001, "mean %v", sum / f64(3 * n))
+	testing.expect(t, apart > n / 2)
+}
+
+// Adam-mini against Brush's own form: a row of 16 x 3 coefficients in SH
+// units, the DC first, one v a row, five steps; owgpu's base colour in RGB
+// must follow SH_C0 dc + 0.5, and the bands match
+@(test)
+brush_adam_mini_matches_brush :: proc(t: ^testing.T) {
+	a := Adam{beta1 = 0.9, beta2 = 0.999, eps = 1e-15}
+	lr_dc, lr_rest := 2e-3, 2e-4
+	// Brush's row
+	row: [48]f64
+	m: [48]f64
+	v_brush: f64
+	// owgpu's
+	base := [3]f64{0.4, 0.5, 0.6}
+	for c in 0 ..< 3 do row[c] = (base[c] - 0.5) / SH_C0_64
+	rest: [45]f64
+	for j in 0 ..< 45 {
+		rest[j] = 0.01 * f64(j % 7) - 0.02
+		row[3 + j] = rest[j]
+	}
+	m_base: [3]f64
+	m_rest: [45]f64
+	v_row: f64
+	for step in 1 ..< 6 {
+		gbase := [3]f64{0.03 * f64(step), -0.02, 0.01}
+		grest: [45]f64
+		for j in 0 ..< 45 do grest[j] = 0.001 * f64((j * step) % 5) - 0.002
+		// Brush: g in SH units
+		g: [48]f64
+		for c in 0 ..< 3 do g[c] = SH_C0_64 * gbase[c]
+		for j in 0 ..< 45 do g[3 + j] = grest[j]
+		sq: f64
+		for x in g do sq += x * x
+		v_brush = a.beta2 * v_brush + (1 - a.beta2) * sq / 48
+		bc1 := 1 - math.pow(a.beta1, f64(step))
+		bc2 := 1 - math.pow(a.beta2, f64(step))
+		for k in 0 ..< 48 {
+			m[k] = a.beta1 * m[k] + (1 - a.beta1) * g[k]
+			lr := lr_dc if k < 3 else lr_rest
+			row[k] -= lr * (m[k] / bc1) / (math.sqrt(v_brush / bc2) + a.eps)
+		}
+		testing.expect(t, brush_sh_adam_mini(&base, &m_base, gbase, rest[:], m_rest[:], grest[:], &v_row, lr_dc, lr_rest, a, step))
+	}
+	for c in 0 ..< 3 do testing.expectf(t, abs(base[c] - (SH_C0_64 * row[c] + 0.5)) < 1e-12, "base %d: %v, Brush's %v", c, base[c], SH_C0_64 * row[c] + 0.5)
+	for j in 0 ..< 45 do if abs(rest[j] - row[3 + j]) > 1e-12 {
+		testing.expectf(t, false, "band coefficient %d: %v, Brush's %v", j, rest[j], row[3 + j])
+		break
+	}
+	// a NaN anywhere skips the step
+	b2 := base
+	g2 := [45]f64{}
+	g2[7] = math.nan_f64()
+	testing.expect(t, !brush_sh_adam_mini(&b2, &m_base, {1, 1, 1}, rest[:], m_rest[:], g2[:], &v_row, lr_dc, lr_rest, a, 6))
+	testing.expect(t, b2 == base)
+}

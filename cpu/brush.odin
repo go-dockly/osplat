@@ -29,12 +29,27 @@ package cpu
 // small splat moves as far as a faint large one. Brush has no opacity or
 // scale regulariser (its opacity decay comes with the refine).
 //
+// Refine record (stats.rs, RefineRecord, and the renderer's backward and
+// forward; 0062): per splat, over the steps since the last refine,
+//   weight  the most one step gave: the sum over the splat's fragments of
+//           |dL/dcentre (pixels) * (w, h)| / the pixel's final alpha (at
+//           least 1e-5), Brush's v_refine_weight; Brush leaves out fragments
+//           at its alpha cap, owgpu those its alpha_max clamps
+//   seen    the steps whose view did not cull it
+//   extent  the most of its on-screen half size over the image's, max(ex / w,
+//           ey / h), ex and ey where its alpha falls to 1/255: sqrt(2 ln(255
+//           o) cov_xx) and sqrt(2 ln(255 o) cov_yy) of the 2D covariance
+//           (with its 0.3 px² blur; Brush's compute_bbox_extent)
+// The loss is the same mean over 3 w h channels as Brush's, so the weight's
+// scale, and the growth threshold 0.0025 on it, carry over.
+//
 // Adam (train.rs, AdamScaled): beta 0.9 and 0.999, eps 1e-15, every splat
 // stepped every step, the culled with a zero gradient (their m and v decay
 // and the momentum carries them): Brush's renderer hands culled splats a zero
 // row, and its Adam steps the whole tensor.
 
 import "core:math"
+import "core:math/rand"
 import "core:slice"
 
 Recipe :: enum {
@@ -53,6 +68,9 @@ BRUSH_BOUND_PERCENTILE :: 0.8 // the box the position's rate is scaled by
 BRUSH_INIT_PERCENTILE :: 0.75 // the box the start's scales are clamped by
 BRUSH_NOISE_WEIGHT :: 50.0 // mean_noise_weight
 BRUSH_NOISE_POWER :: 150   // the fade (1 - o)^this
+BRUSH_GROWTH_THRESHOLD :: 0.0025 // growth_grad_threshold, on the record's weight (0063)
+BRUSH_GROWTH_FRACTION :: 0.25    // growth_select_fraction
+BRUSH_SPLIT_SCREEN :: 0.5        // split_at_screen_size, on the record's extent
 BRUSH_INIT_OPACITY :: 0.5
 BRUSH_INIT_SCALE_MIN :: 1e-3
 BRUSH_INIT_SCALE_BOX :: 0.1 // of the median size, at most
@@ -141,6 +159,52 @@ brush_fade :: proc(o: f64) -> f64 {
 	return x128 * x16 * x4 * x2
 }
 
+// one fragment's share of the refine weight: dc is dL/dcentre in pixels
+brush_refine_weight :: proc(dc: [2]f64, w, h: int, a_final: f64) -> f64 {
+	x, y := dc.x * f64(w), dc.y * f64(h)
+	return math.sqrt(x * x + y * y) / max(a_final, 1e-5)
+}
+
+// Brush's on-screen extent of a projected splat, as a share of the image;
+// 0 where it never reaches alpha 1/255 or its conic is degenerate
+brush_screen_extent :: proc(s: Blend_Splat, w, h: int) -> f64 {
+	a, b, c := s.conic[0], s.conic[1], s.conic[2]
+	det := a * c - b * b
+	if det <= 0 || !(s.opacity * 255 >= 1) do return 0
+	p := 2 * math.ln(255 * s.opacity) / det
+	return max(math.sqrt(p * c) / f64(w), math.sqrt(p * a) / f64(h))
+}
+
+// The record over the live splats (Brush's RefineRecord)
+Brush_Record :: struct {
+	weight, seen, extent: []f64,
+}
+
+brush_record_make :: proc(n: int, allocator := context.allocator) -> Brush_Record {
+	return {make([]f64, n, allocator), make([]f64, n, allocator), make([]f64, n, allocator)}
+}
+
+brush_record_destroy :: proc(r: ^Brush_Record, allocator := context.allocator) {
+	delete(r.weight, allocator)
+	delete(r.seen, allocator)
+	delete(r.extent, allocator)
+	r^ = {}
+}
+
+// one step into the record; a weight not finite counts as 0, a large one is
+// held at 1e32 (Brush's project_backwards, in f32 there: its sum of an f32
+// overflow is inf, so 0)
+brush_record_gather :: proc(r: ^Brush_Record, weight, extent: []f64, visible: []bool) {
+	for i in 0 ..< len(r.weight) {
+		if !visible[i] do continue
+		wv := weight[i]
+		wv = min(wv, 1e32) if wv >= 0 && wv <= math.F64_MAX else 0 // NaN, inf and negatives to 0
+		r.weight[i] = max(r.weight[i], wv)
+		r.seen[i] += 1
+		r.extent[i] = max(r.extent[i], extent[i])
+	}
+}
+
 // Brush's start from COLMAP's points, in the viewer's frame (as
 // points_to_splats; over max_n points, a random max_n of them, the
 // distances taken over all)
@@ -201,4 +265,338 @@ select_nth :: proc(v: []f32, k: int) -> f32 {
 @(private = "file")
 is_finite_f32 :: #force_inline proc(x: f32) -> bool {
 	return transmute(u32)x & 0x7f80_0000 != 0x7f80_0000 // bits: Metal's fast maths aside, as 0057
+}
+
+// ---------------------------------------------------------------------------
+// Brush's refine (0063; train.rs refine and refine_splats), on the records
+// read back as MCMC's are. Every BRUSH_REFINE_EVERY steps (Brush's iter, the
+// 0-based step just done, a multiple of it and not 0) while the run is at
+// most BRUSH_REFINE_UNTIL of the way:
+//   prune    opacity under 1/255, a scale or the centre's distance from the
+//            box's centre (on any axis) past 100 times the box's largest half
+//            side, any parameter not finite
+//   replace  as many as were pruned, sampled without replacement by opacity
+//            among the splats seen since the last refine
+//   oversize every seen splat wider than half the image (the record's
+//            extent), up to the cap, in index order
+//   grow     while iter is under the growth stop (15,000, at most the run):
+//            of the seen splats whose record weight passes 0.0025, a quarter
+//            (rounded) less the pruned, up to the cap, sampled without
+//            replacement by weight; a splat picked twice splits once
+//   split    every picked splat into itself and a child: each axis's scale
+//            times k = 1 - (s² / max s²) (1 - k_max), k_max = min(1/√2, 0.5 /
+//            its extent), so the long axis shrinks by k_max and the short ones
+//            hardly; parent and child offset by -+ R (sqrt(1 - k²) s) along
+//            the axes, the centroid kept; both opacity 1 - (1 - o)^(1/√2)
+//            clamped to [1/255, 1 - 1/255]; the child's rotation normalised,
+//            the parent's left as it is; both their Adam moments cleared
+//   decay    every splat's opacity less 0.004 (1 - iter / steps), clamped to
+//            [1e-12, 1 - 1e-12]
+// Brush removes the pruned and appends the children; owgpu puts the children
+// into the pruned slots first, then past the live, so no live splat moves
+// (the SH's copies stay a plain copy, cpu.Refine_Moves phase 0). Slots left
+// empty (fewer children than pruned, which Brush's sampling only allows when
+// there are fewer candidates) wait in Brush_Refine.free at opacity logit
+// BRUSH_FREE_LOGIT, drawn as nothing and counted as no splat. The box
+// (centre and half sides) for the prune is the one from the last refine;
+// the caller takes the new one after (brush_bounds over the live).
+
+BRUSH_REFINE_EVERY :: 200
+BRUSH_REFINE_UNTIL :: 0.95
+BRUSH_GROWTH_STOP :: 15000
+BRUSH_MIN_OPACITY :: 1.0 / 255
+BRUSH_BOUND_FACTOR :: 100.0
+BRUSH_OPACITY_DECAY :: 0.004
+BRUSH_FREE_LOGIT :: -30
+BRUSH_MAX_SPLATS :: 10_000_000
+BRUSH_BACKGROUND_NOISE :: 0.1 // background_noise_strength
+
+// Brush's training background (0064; train.rs sample_background_color): its
+// base, black, plus a uniform draw in [-0.1, 0.1) a channel, clamped to
+// [0, 1], new every step. Where the splats leave a pixel's alpha short of 1
+// the background shows, so a hole costs loss whatever its colour: coverage
+// is pushed to opaque. Scores stay on the viewer's fixed background.
+brush_background :: proc(gen: rand.Generator) -> (bg: [3]f32) {
+	for c in 0 ..< 3 do bg[c] = clamp(f32(rand.float64_range(-BRUSH_BACKGROUND_NOISE, BRUSH_BACKGROUND_NOISE, gen)), 0, 1)
+	return
+}
+
+Brush_Refine :: struct {
+	free: [dynamic]int, // empty slots under the live count, ascending
+}
+
+Brush_Refine_Stats :: struct {
+	live_before, live, splats: int, // slots in use before and after; splats: those not free
+	pruned:      int,
+	pruned_by:   [4]int, // opacity, scale, bounds, not finite
+	replaced, oversized, grown: int,
+	over_threshold: int,
+	free:        int,
+}
+
+BRUSH_PRUNE_NAMES :: [4]string{"opacity", "scale", "bounds", "not finite"}
+
+brush_refine_due :: proc(iter, steps: int) -> bool {
+	return iter > 0 && iter % BRUSH_REFINE_EVERY == 0 && f64(iter) / f64(max(steps, 1)) <= BRUSH_REFINE_UNTIL
+}
+
+brush_growth_stop :: proc(steps: int) -> int {
+	return min(BRUSH_GROWTH_STOP, steps)
+}
+
+brush_refine_destroy :: proc(r: ^Brush_Refine) {
+	delete(r.free)
+	r^ = {}
+}
+
+// params, m and v hold the live (live rows) and room past them, up to the
+// cap or twice the live, whichever is less; rec is the record of the live.
+brush_refine :: proc(r: ^Brush_Refine, params, m, v: []Record, rec: [][4]f32, live, cap, iter, steps: int, box_centre, box_extent: [3]f64, gen: rand.Generator, moves: ^Refine_Moves = nil) -> (st: Brush_Refine_Stats) {
+	st.live_before = live
+	is_free := make([]bool, live)
+	defer delete(is_free)
+	for f in r.free do is_free[f] = true
+	maxb := BRUSH_BOUND_FACTOR * max(box_extent.x, box_extent.y, box_extent.z)
+
+	// prune
+	pruned := make([dynamic]int)
+	defer delete(pruned)
+	for i in 0 ..< live {
+		if is_free[i] do continue
+		p := params[i]
+		why := -1
+		for x in p[:15] do if !is_finite_f32(x) do why = 3
+		if why < 0 {
+			if sigmoid64(f64(p[R_OPACITY])) < BRUSH_MIN_OPACITY do why = 0
+			else {
+				for k in 0 ..< 3 do if math.exp(f64(p[R_LOG_SCALE + k])) > maxb do why = 1
+				if why < 0 do for k in 0 ..< 3 do if abs(f64(p[R_POS + k]) - box_centre[k]) > maxb do why = 2
+			}
+		}
+		if why >= 0 {
+			st.pruned_by[why] += 1
+			append(&pruned, i)
+			is_free[i] = true
+			params[i] = brush_free_record()
+			m[i], v[i] = {}, {}
+		}
+	}
+	st.pruned = len(pruned)
+	splats := 0
+	for i in 0 ..< live do if !is_free[i] do splats += 1
+
+	picked := make([]bool, live)
+	defer delete(picked)
+	n_picked := 0
+	weights := make([]f64, live)
+	defer delete(weights)
+	seen :: proc(rec: [][4]f32, i: int) -> bool {return rec[i].y > 0}
+
+	// replace the pruned
+	if st.pruned > 0 {
+		for i in 0 ..< live do weights[i] = 0 if is_free[i] || !seen(rec, i) else sigmoid64(f64(params[i][R_OPACITY]))
+		picks := brush_sample(weights, st.pruned, gen)
+		defer delete(picks)
+		for s in picks do if !picked[s] {
+			picked[s] = true
+			n_picked += 1
+		}
+		st.replaced = n_picked
+	}
+	// oversized
+	budget := max(cap - (splats + n_picked), 0)
+	for i in 0 ..< live {
+		if budget == 0 do break
+		if is_free[i] || !seen(rec, i) || !(f64(rec[i].z) > BRUSH_SPLIT_SCREEN) do continue
+		if !picked[i] {
+			picked[i] = true
+			n_picked += 1
+			st.oversized += 1
+			budget -= 1
+		}
+	}
+	// grow
+	if iter < brush_growth_stop(steps) {
+		for i in 0 ..< live {
+			over := !is_free[i] && seen(rec, i) && f64(rec[i].x) > BRUSH_GROWTH_THRESHOLD
+			weights[i] = f64(rec[i].x) if over else 0
+			if over do st.over_threshold += 1
+		}
+		grow := int(math.round(f64(st.over_threshold) * BRUSH_GROWTH_FRACTION))
+		grow = max(grow - st.pruned, 0)
+		grow = min(grow, max(cap - (splats + n_picked), 0))
+		if grow > 0 {
+			picks := brush_sample(weights, grow, gen)
+			defer delete(picks)
+			for s in picks do if !picked[s] {
+				picked[s] = true
+				n_picked += 1
+				st.grown += 1
+			}
+		}
+	}
+
+	// split, children into the free slots, then past the live
+	free_all := make([dynamic]int)
+	defer delete(free_all)
+	for i in 0 ..< live do if is_free[i] do append(&free_all, i)
+	used := 0
+	new_live := live
+	for s in 0 ..< live do if picked[s] {
+		d: int
+		if used < len(free_all) {
+			d = free_all[used]
+			used += 1
+		} else {
+			d = new_live
+			new_live += 1
+		}
+		assert(d < len(params), "brush_refine: no room for a child")
+		parent, child := brush_split(params[s], f64(rec[s].z))
+		params[s], params[d] = parent, child
+		m[s], v[s], m[d], v[d] = {}, {}, {}, {}
+		if moves != nil do append(&moves.phase[0], [2]i32{i32(s), i32(d)})
+	}
+	clear(&r.free)
+	for k in used ..< len(free_all) do append(&r.free, free_all[k])
+
+	// decay
+	t := clamp(f64(iter) / f64(max(steps, 1)), 0, 1)
+	minus := BRUSH_OPACITY_DECAY * (1 - t)
+	still_free := make([]bool, new_live)
+	defer delete(still_free)
+	for f in r.free do still_free[f] = true
+	for i in 0 ..< new_live do if !still_free[i] {
+		o := clamp(sigmoid64(f64(params[i][R_OPACITY])) - minus, 1e-12, 1 - 1e-12)
+		params[i][R_OPACITY] = f32(math.ln(o / (1 - o)))
+	}
+	st.live = new_live
+	st.free = len(r.free)
+	st.splats = new_live - st.free
+	return
+}
+
+// a free slot: drawn as nothing
+brush_free_record :: proc() -> (p: Record) {
+	p[R_OPACITY] = BRUSH_FREE_LOGIT
+	p[R_ROT + 3] = 1
+	return
+}
+
+// One splat into parent and child (see above); extent is its record's.
+brush_split :: proc(p: Record, extent: f64) -> (parent, child: Record) {
+	q := [4]f64{f64(p[R_ROT]), f64(p[R_ROT + 1]), f64(p[R_ROT + 2]), f64(p[R_ROT + 3])} // x y z w
+	ql := max(math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w), 1e-32)
+	q /= ql
+	x, y, z, w := q.x, q.y, q.z, q.w
+	R := matrix[3, 3]f64{
+		1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+		2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+		2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y),
+	}
+	ls := [3]f64{f64(p[R_LOG_SCALE]), f64(p[R_LOG_SCALE + 1]), f64(p[R_LOG_SCALE + 2])}
+	s := [3]f64{math.exp(ls.x), math.exp(ls.y), math.exp(ls.z)}
+	s2 := s * s
+	mx := max(max(s2.x, s2.y, s2.z), 1e-30)
+	k_max := min(1 / math.SQRT_TWO, BRUSH_SPLIT_SCREEN / max(extent, 1e-6))
+	off: [3]f64
+	new_ls: [3]f64
+	for a in 0 ..< 3 {
+		k := 1 - s2[a] / mx * (1 - k_max)
+		off[a] = math.sqrt(max(1 - k * k, 0)) * s[a]
+		new_ls[a] = ls[a] + math.ln(k)
+	}
+	world := R * off
+	o := sigmoid64(f64(p[R_OPACITY]))
+	no := clamp(1 - math.pow(1 - o, 1 / math.SQRT_TWO), BRUSH_MIN_OPACITY, 1 - BRUSH_MIN_OPACITY)
+	logit := f32(math.ln(no / (1 - no)))
+	parent, child = p, p
+	for a in 0 ..< 3 {
+		parent[R_POS + a] = f32(f64(p[R_POS + a]) - world[a])
+		child[R_POS + a] = f32(f64(p[R_POS + a]) + world[a])
+		parent[R_LOG_SCALE + a] = f32(new_ls[a])
+		child[R_LOG_SCALE + a] = f32(new_ls[a])
+	}
+	parent[R_OPACITY], child[R_OPACITY] = logit, logit
+	for k in 0 ..< 4 do child[R_ROT + k] = f32(q[k])
+	return
+}
+
+// k distinct indices sampled without replacement by weight (Efraimidis and
+// Spirakis' keys u^(1/w), as Brush's rand sample_weighted): the k largest
+// ln(u) / w; weights not finite or not positive are never picked; all of
+// them if there are k or fewer. Ascending.
+brush_sample :: proc(weights: []f64, k: int, gen: rand.Generator) -> []int {
+	Key :: struct {
+		key: f64,
+		i:   i32,
+	}
+	keys := make([dynamic]Key, 0, len(weights))
+	defer delete(keys)
+	for wv, i in weights do if wv > 0 && wv <= math.F64_MAX {
+		u := 1 - rand.float64(gen) // in (0, 1]
+		append(&keys, Key{math.ln(u) / wv, i32(i)})
+	}
+	out := make([dynamic]int, 0, min(k, len(keys)))
+	if k <= 0 do return out[:]
+	if len(keys) > k {
+		// quickselect: the k largest keys first
+		ks := keys[:]
+		lo, hi := 0, len(ks) - 1
+		target := k - 1
+		for hi > lo {
+			pivot := ks[(lo + hi) / 2].key
+			i, j := lo, hi
+			for i <= j {
+				for ks[i].key > pivot do i += 1
+				for ks[j].key < pivot do j -= 1
+				if i <= j {
+					ks[i], ks[j] = ks[j], ks[i]
+					i += 1
+					j -= 1
+				}
+			}
+			if target <= j do hi = j
+			else if target >= i do lo = i
+			else do break
+		}
+		resize(&keys, k)
+	}
+	for kk in keys do append(&out, int(kk.i))
+	slice.sort(out[:])
+	return out[:]
+}
+
+// ---------------------------------------------------------------------------
+// Brush's Adam-mini for the colour and SH (0065; adam_scaled.rs with
+// reduce_moment_2 on sh_coeffs, train.rs). Brush keeps a splat's colour as
+// one tensor row of (degree + 1)² coefficients by 3 channels, the DC first,
+// and its second moment as one number a row: the mean of g² over the row.
+// The DC steps at 2e-3, the bands at 2e-3 / 10, each m / (sqrt(v) + eps)
+// with that shared v. owgpu keeps the DC as the base colour in RGB, base =
+// SH_C0 dc + 0.5, so dL/ddc = SH_C0 dL/dbase and a step of dc moves the base
+// by SH_C0 of it: here the base's m is in RGB, the row's v takes SH_C0² g²
+// for it, and the base moves by SH_C0² lr_dc m / (sqrt(v) + eps). Clamped to
+// [0, 1] after, as owgpu's colour always is. A gradient not finite anywhere
+// in the row skips the splat's step (0057's rule).
+brush_sh_adam_mini :: proc(base: ^[3]f64, m_base: ^[3]f64, gb: [3]f64, rest, m_rest, grest: []f64, v_row: ^f64, lr_dc, lr_rest: f64, a: Adam, t: int) -> bool {
+	sq := f64(SH_C0_64 * SH_C0_64) * (gb.x * gb.x + gb.y * gb.y + gb.z * gb.z)
+	for g in gb do if !(abs(g) <= math.F64_MAX) do return false
+	for g in grest {
+		if !(abs(g) <= math.F64_MAX) do return false
+		sq += g * g
+	}
+	bc1 := 1 - math.pow(a.beta1, f64(t))
+	bc2 := 1 - math.pow(a.beta2, f64(t))
+	v_row^ = a.beta2 * v_row^ + (1 - a.beta2) * sq / f64(3 + len(grest))
+	denom := math.sqrt(v_row^ / bc2) + a.eps
+	for c in 0 ..< 3 {
+		m_base[c] = a.beta1 * m_base[c] + (1 - a.beta1) * gb[c]
+		base[c] = clamp(base[c] - SH_C0_64 * SH_C0_64 * lr_dc * (m_base[c] / bc1) / denom, 0, 1)
+	}
+	for j in 0 ..< len(grest) {
+		m_rest[j] = a.beta1 * m_rest[j] + (1 - a.beta1) * grest[j]
+		rest[j] -= lr_rest * (m_rest[j] / bc1) / denom
+	}
+	return true
 }
