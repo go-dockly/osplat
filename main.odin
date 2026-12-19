@@ -75,6 +75,8 @@ Options :: struct {
 	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/mcmc.odin)
 	max_splats:    int,      // --max-splats: the cap of --from-points (default MAX_SPLATS_DEFAULT)
 	sh_degree:     int,      // --sh-degree: SH trained beside the colour, baked into it at export (0059)
+	recipe:        cpu.Recipe, // --recipe: --from-points' training recipe, mcmc (default) or brush (0060)
+	recipe_set:    bool,
 	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
 	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
 	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
@@ -146,6 +148,8 @@ usage :: proc() {
                  (3DGS-MCMC) up to --max-splats; the whole scene trains, --export writes it all
                  (cut it afterwards: --cut ... --export with the trained file)
   --max-splats N --from-points' cap, default 3000000
+  --recipe NAME  --from-points' recipe: mcmc (gsplat's 3DGS-MCMC, the default) or brush (Brush's, as far
+                 as it is ported: the rates, their schedule, the start and a dense Adam since 0060)
   --sh-degree N  with --colmap --train: SH up to degree N (1 to 3) trained beside the colour (one degree
                  more every 1,000 steps), baked into base colour at --export; scored before and after the bake
   --mcmc-opacity-reg X  --from-points' opacity regulariser, default 0.01 (0: none)
@@ -313,6 +317,14 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.mcmc_noise_lr = strconv.parse_f64(v) or_return
 			if o.mcmc_noise_lr < 0 do return o, false
+		case "--recipe":
+			v := next(args, &i) or_return
+			switch v {
+			case "mcmc": o.recipe = .Mcmc
+			case "brush": o.recipe = .Brush
+			case: return o, false
+			}
+			o.recipe_set = true
 		case "--sh-degree":
 			v := next(args, &i) or_return
 			o.sh_degree = strconv.parse_int(v) or_return
@@ -387,6 +399,9 @@ main :: proc() {
 			os.exit(2)
 		}
 		if opts.max_splats == 0 do opts.max_splats = MAX_SPLATS_DEFAULT
+	} else if opts.recipe_set {
+		fmt.eprintln("photos: --recipe is --from-points' recipe")
+		os.exit(2)
 	} else if opts.max_splats > 0 {
 		fmt.eprintln("photos: --max-splats is --from-points' cap")
 		os.exit(2)
@@ -459,14 +474,25 @@ main :: proc() {
 			fmt.eprintfln("photos: %s has no points in points3D.txt", model.dir)
 			os.exit(1)
 		}
-		cloud = cpu.points_to_splats(model.points, opts.max_splats)
+		if opts.recipe == .Brush {
+			cloud = cpu.brush_points_to_splats(model.points, opts.max_splats)
+		} else {
+			cloud = cpu.points_to_splats(model.points, opts.max_splats)
+		}
 		cloud_alloc = cloud
 		info.center, info.extent = cpu.robust_bounds(cloud, 0.02, 0.98)
 		source_is_ply = false
-		fmt.printfln(
-			"points: %d of COLMAP's %d points as splats (opacity %.2f, %.2f times the rms distance to the 3 nearest); %.1f s",
-			len(cloud), len(model.points), cpu.MCMC_INIT_OPACITY, cpu.MCMC_INIT_SCALE, time.duration_seconds(time.tick_since(t0)),
-		)
+		if opts.recipe == .Brush {
+			fmt.printfln(
+				"points: %d of COLMAP's %d points as splats, Brush's start (opacity %.2f, half the mean distance to the 2 nearest, %.0e m to %.2f of the points' %.0f%% box); %.1f s",
+				len(cloud), len(model.points), cpu.BRUSH_INIT_OPACITY, cpu.BRUSH_INIT_SCALE_MIN, cpu.BRUSH_INIT_SCALE_BOX, 100 * cpu.BRUSH_INIT_PERCENTILE, time.duration_seconds(time.tick_since(t0)),
+			)
+		} else {
+			fmt.printfln(
+				"points: %d of COLMAP's %d points as splats (opacity %.2f, %.2f times the rms distance to the 3 nearest); %.1f s",
+				len(cloud), len(model.points), cpu.MCMC_INIT_OPACITY, cpu.MCMC_INIT_SCALE, time.duration_seconds(time.tick_since(t0)),
+			)
+		}
 		fmt.printfln("bounds: centre %.2f, extent %.2f m (2nd-98th percentile, RUB)", info.center, info.extent)
 		cpu.colmap_free(model)
 	} else if opts.path != "" {
@@ -624,7 +650,7 @@ main :: proc() {
 		}
 		bake := opts.path if opts.photo_bake_sh else ""
 		if opts.train > 0 {
-			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree) else 1)
+			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree, opts.recipe) else 1)
 		}
 		if opts.photo_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")

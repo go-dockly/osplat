@@ -67,23 +67,35 @@ mean_sq_dist_3nn :: proc(pts: [][3]f64, allocator := context.allocator) -> []f64
 		for &o in out do o = 1
 		return out
 	}
+	best := nearest3_sq(pts)
+	defer delete(best)
+	for b3, i in best {
+		k := 0
+		sum: f64
+		for b in b3 do if b < math.F64_MAX {
+			sum += b
+			k += 1
+		}
+		out[i] = max(sum / f64(max(k, 1)), 1e-7)
+	}
+	return out
+}
+
+// Each point's squared distances to its 3 nearest others, ascending, by a
+// k-d tree; F64_MAX where there are fewer than 3 others. (0060: Brush's start
+// takes the 2 nearest, mean_sq_dist_3nn the 3.)
+nearest3_sq :: proc(pts: [][3]f64, allocator := context.allocator) -> [][3]f64 {
+	n := len(pts)
+	out := make([][3]f64, n, allocator)
+	for &o in out do o = {math.F64_MAX, math.F64_MAX, math.F64_MAX}
+	if n < 2 do return out
 	idx := make([]i32, n)
 	defer delete(idx)
 	for i in 0 ..< n do idx[i] = i32(i)
 	axis := make([]u8, n) // the split axis of the node at each slot of idx
 	defer delete(axis)
 	kd_build(pts, idx, axis, 0, n)
-	for i in 0 ..< n {
-		best := [3]f64{math.F64_MAX, math.F64_MAX, math.F64_MAX}
-		kd_query(pts, idx, axis, 0, n, pts[i], i32(i), &best)
-		k := 0
-		sum: f64
-		for b in best do if b < math.F64_MAX {
-			sum += b
-			k += 1
-		}
-		out[i] = max(sum / f64(max(k, 1)), 1e-7)
-	}
+	for i in 0 ..< n do kd_query(pts, idx, axis, 0, n, pts[i], i32(i), &out[i])
 	return out
 }
 
@@ -169,16 +181,8 @@ points_to_splats :: proc(points: []Colmap_Point, max_n: int, seed: u64 = 1, allo
 	for p, i in points do pts[i] = colmap_point_rub(p.xyz)
 	d2 := mean_sq_dist_3nn(pts)
 	defer delete(d2)
-	order := make([]int, n)
+	order := points_subset(n, max_n, seed)
 	defer delete(order)
-	for i in 0 ..< n do order[i] = i
-	if max_n > 0 && n > max_n {
-		r := rand.create(seed)
-		gen := rand.default_random_generator(&r)
-		rand.shuffle(order, gen)
-		order = order[:max_n]
-		slice.sort(order)
-	}
 	out := make([]Packed_Splat, len(order), allocator)
 	a := u32(to_u8(MCMC_INIT_OPACITY))
 	for i, k in order {
@@ -192,6 +196,21 @@ points_to_splats :: proc(points: []Colmap_Point, max_n: int, seed: u64 = 1, allo
 		}
 	}
 	return out
+}
+
+// The points a start keeps: all of them, or over max_n a random max_n
+// (seeded), in their order. (Factored out in 0060 for Brush's start.)
+points_subset :: proc(n, max_n: int, seed: u64) -> []int {
+	order := make([]int, n)
+	for i in 0 ..< n do order[i] = i
+	if max_n > 0 && n > max_n {
+		r := rand.create(seed)
+		gen := rand.default_random_generator(&r)
+		rand.shuffle(order, gen)
+		slice.sort(order[:max_n])
+		return order[:max_n] // the allocation's start: delete frees it all
+	}
+	return order
 }
 
 // ---------------------------------------------------------------------------

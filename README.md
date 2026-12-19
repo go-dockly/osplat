@@ -710,6 +710,30 @@ On the photo fixture (`tools/photo_scene.py`: 572 grey points, 16 photos at 480 
 caffeinate -dims ./splatview --colmap $C --from-points --train 30000 --export ~/odin/owgpu/home_points_30k.ply 2>&1 | tee ~/odin/owgpu/train_points_30k.log
 ```
 
+## Brush's recipe (`--recipe brush`)
+
+0060 onwards: `--from-points --recipe brush` trains with Brush's recipe as ArthurBrussee/brush `main` has it at `28ee6ee` (16 Dec 2026; `crates/brush-train/src/{config,train,splat_init}.rs`), ported a piece per patch. `--recipe mcmc` (gsplat's 3DGS-MCMC, above) stays the default until the port is whole, so each piece can be compared with the last. The constants and the CPU reference are in `cpu/brush.odin`. The brew `brush-splat` that trained home is 0.3.0 (Sep 2025), whose recipe differs again: home's Brush export is not a run of this recipe.
+
+| Piece | Brush | Patch |
+| --- | --- | --- |
+| Rates | position 2e-5 → 2e-7 of the splats' 80% box's median side, exponential, the box again after every refine; log scale 5e-3, rotation 2e-3, opacity 0.012, colour 2e-3 on SH's DC (2e-3 SH_C0 = 5.64e-4 on owgpu's RGB), SH bands 2e-4 from step 1 | 0060 |
+| Start | spheres of half the mean distance to the 2 nearest points, in [1e-3, 0.1 of the points' 75% box], opacity 0.5, identity | 0060 |
+| Adam | every splat every step, the culled with a zero gradient | 0060 |
+| Noise | every step, the view's splats: N(0, I) × (1 − o)^150 × position rate × 50, within ± the box's side | next |
+| Refine record | per splat: the most a step's Σ \|∂L/∂xy\| (in pixels) / the pixel's final alpha reached, steps seen, the largest on-screen extent | next |
+| Refine | every 200 steps to 95% of the run: prune (opacity < 1/255, scale or centre past 100× the box, not finite), replace the pruned by splats sampled by opacity × seen; grow to step 15,000 by 25% of those over 0.0025 of the record, sampled by it; split along the long axis, ± offset, opacity 1 − (1 − o)^(1/√2), moments cleared; force-split splats wider than half the image; opacity − 0.004 (1 − t) | next |
+| Background | black ± 0.1 random per step | next |
+| Mip-Splatting 3D filter | a per-splat scale floor at 0.32 px of the nearest training camera, folded into scale and opacity at render and baked at export | next |
+| Not ported | SH's Adam-mini (one v per splat), the 0.999 alpha cap, LPIPS (off by default) | |
+
+- **Rates** (0060): `cpu.brush_adam` and `cpu.brush_lr_position`. The box is `cpu.brush_bounds` (Brush's `bounds_from_pos`: per axis, the values at indices (1 − p) / 2 n and (1 + p) / 2 n, in f32 as Brush's, by quickselect: 3 M positions take a few ms) and `cpu.brush_median_size` (the middle side), over the live splats at the start and after every refine (still MCMC's, every 100 steps). The log gives the box at the start and at each refine line (`train:   Brush's box`). `--photo-lr` scales every rate.
+- **Start** (0060): `cpu.brush_points_to_splats`, from `cpu.nearest3_sq` (the k-d tree's 3 nearest, factored out of `mean_sq_dist_3nn`).
+- **Adam** (0060): `Train_Fit.mcmc.visible_only` off (Adam's time per step on the Mac is worth a look in the next run's log). MCMC's regularisers and noise stay on until Brush's noise replaces them.
+
+On the photo fixture (`tools/photo_scene.py`, cap 6,000, 1,500 steps), MCMC against this patch's mix: before training 9.63 against 14.78 dB (Brush's larger start covers more), after 26.39 against 23.24 dB, 802 live both (MCMC's refine). The mix is not a recipe: Brush's position rate is 13 times smaller here (2e-5 of an 8 m box against 1.6e-4 of a 13 m radius) and its colour's 4.4 times, and they are tuned for its own refine, which is not in yet. No run on home until the refine is.
+
+Tests (`cpu/brush_test.odin`): the box against a sort (Brush's indices for 100 values at 0.8 worked by hand: 9 and 90), the schedule (2e-5 at step 1, 2e-7 one step past the last, the geometric mean half way, a one-step run held), the rates, the start on a lattice (0.5 between neighbours 1 apart, the far point clamped to 0.1 of the 75% box's side, the frame, colour and opacity). They fail with the scale over 2 instead of 4 (0.70 against 0.5), without the clamp (13.0 against 0.7) and with the decay over steps − 1 (half way off); computing the box's indices in f64 passes at these sizes.
+
 ## Code
 
 | File | Holds | Tests |
@@ -722,6 +746,7 @@ caffeinate -dims ./splatview --colmap $C --from-points --train 30000 --export ~/
 | `colmap_check.odin` | `--check colmap`: COLMAP's points through the photos' cameras | `--check colmap` |
 | `photos.odin` | the photos (load, scale, held out, badly posed) and `--train 0` against them; `--photo-sh`, `--photo-dump` | `--colmap --train 0` |
 | `photos_train.odin` | `--colmap --train N`: training on the photos, the cut's splats only, held-out scores whole and in the cut; `--from-points`: from COLMAP's points, densifying (its refine) | `--check fit` (the mask, the live count, MCMC's Adam) |
+| `cpu/brush.odin` | `--recipe brush`: Brush's rates, their schedule, its box and its start (0060) | `odin test cpu` |
 | `cpu/mcmc.odin` | `--from-points`: the starting splats (k-d tree), 3DGS-MCMC's Adam terms (`mcmc_adam_step`, the GPU's reference) and its refine (relocate, add) | `odin test cpu` |
 | `cpu/sh.odin` | view-dependent colour (SH 1 to 3) read from a `.ply` and evaluated per camera, for judging only | `odin test cpu` |
 | `project.odin` | the project pass, the game camera's reproject kernel, GPU timing, `--check` | `--check` |

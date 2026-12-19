@@ -182,7 +182,7 @@ checkpoint_path :: proc(export: string, s: int) -> string {
 	return fmt.tprintf("%s_%d%s", export[:len(export) - len(ext)], s, ext)
 }
 
-photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1, sh_degree := 0) -> bool {
+photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1, sh_degree := 0, recipe := cpu.Recipe.Mcmc) -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -410,13 +410,28 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		return export_trained(out[:j], export)
 	}
 
-	adam := cpu.adam_default(radius)
+	// 0060, --recipe brush: Brush's rates, the position's on the splats' own
+	// 80% box (again after every refine), exponential over the run
+	brush := mcmc && recipe == .Brush
+	median_size: f64
+	if brush {
+		pos := make([][3]f32, live)
+		defer delete(pos)
+		for p, i in params[:live] do pos[i] = p.pos
+		_, ext := cpu.brush_bounds(pos, cpu.BRUSH_BOUND_PERCENTILE)
+		median_size = cpu.brush_median_size(ext)
+	}
+	adam := cpu.brush_adam(median_size) if brush else cpu.adam_default(radius)
 	adam.lr_log_scale *= lr_scale
 	adam.lr_rotation *= lr_scale
 	adam.lr_opacity *= lr_scale
 	adam.lr_colour *= lr_scale
 	lr0 := (PHOTO_MCMC_LR_POSITION_START if mcmc else PHOTO_LR_POSITION_START) * radius * lr_scale
 	lr1 := PHOTO_LR_POSITION_END * radius * lr_scale
+	if brush {
+		lr0 = cpu.brush_lr_position(1, steps, median_size) * lr_scale
+		lr1 = cpu.brush_lr_position(steps, steps, median_size) * lr_scale // at today's size; it follows the box
+	}
 	adam.lr_position = lr0
 	f := train_fit_init(g, &st, adam, len(m.images) if exposure else 0) or_return
 	defer train_fit_destroy(&f)
@@ -425,6 +440,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		f.mcmc = cpu.mcmc_default(radius, 17)
 		if opacity_reg >= 0 do f.mcmc.opacity_reg = opacity_reg
 		if noise_lr >= 0 do f.mcmc.noise_lr = noise_lr
+		if brush do f.mcmc.visible_only = false // Brush's Adam steps every splat, the culled with a zero gradient
 	}
 	train_fit_freeze(g, &f, frozen)
 	{
@@ -493,6 +509,10 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	refines, refines_logged: int
 	rsum: cpu.Refine_Stats
 	refine_ms: f64
+	if brush do fmt.printfln(
+		"train: Brush's recipe (0060: rates, schedule, start, every splat through Adam; the refine, noise and regularisers still MCMC's): the splats' %.0f%% box's median size %.2f m (cameras' radius %.2f m), position %.2e of it at step 1 to %.2e at the end",
+		100 * cpu.BRUSH_BOUND_PERCENTILE, median_size, radius, cpu.BRUSH_LR_MEAN, cpu.BRUSH_LR_MEAN_END,
+	)
 	if mcmc do fmt.printfln(
 		"train: 3DGS-MCMC: Adam only where a photo sees, opacity and scale regularisers %.2g and %.2g, noise x%.0e, in a world of radius 1 as gsplat's (ours %.1f m); refine every %d steps from %d to %d: the dead (opacity <= %.3f) moved, %.0f%% added up to %d",
 		f.mcmc.opacity_reg, f.mcmc.scale_reg, f.mcmc.noise_lr, radius, cpu.MCMC_REFINE_EVERY, cpu.MCMC_REFINE_START, cpu.mcmc_refine_stop(steps), cpu.MCMC_MIN_OPACITY, 100 * cpu.MCMC_GROW, n,
@@ -538,10 +558,16 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		step_photo[s] = i32(i)
 		t := f64(s) / f64(max(steps - 1, 1))
 		f.adam_cfg.lr_position = math.exp((1 - t) * math.ln(lr0) + t * math.ln(lr1))
+		if brush do f.adam_cfg.lr_position = cpu.brush_lr_position(s + 1, steps, median_size) * lr_scale
 		wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
 		train_project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
 		train_fit_set_step(g, &f, s + 1)
-		if st.sh != nil do train_sh_set_step(g, st.sh, st.tp.live, cpu.sh_train_degree_at(sh_degree, s + 1), f.adam_cfg.lr_colour * cpu.SH_TRAIN_LR_SHARE, f.adam_cfg, s + 1, f.mcmc.visible_only)
+		if st.sh != nil {
+			// Brush: every band from step 1, at its own rate
+			deg := sh_degree if brush else cpu.sh_train_degree_at(sh_degree, s + 1)
+			lr_sh := cpu.brush_lr_sh_rest() * lr_scale if brush else f.adam_cfg.lr_colour * cpu.SH_TRAIN_LR_SHARE
+			train_sh_set_step(g, st.sh, st.tp.live, deg, lr_sh, f.adam_cfg, s + 1, f.mcmc.visible_only)
+		}
 		if exposure {
 			train_fit_set_exposure(g, &f, i + 1)
 			seen[i] = true
@@ -580,7 +606,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		if mcmc && cpu.mcmc_refine_due(s + 1, steps) {
 			tr := time.tick_now()
 			cpu.refine_moves_clear(&sh_moves)
-			rs := photo_refine(g, &st, &f, refine_gen, &sh_moves if st.sh != nil else nil) or_return
+			rs := photo_refine(g, &st, &f, refine_gen, &sh_moves if st.sh != nil else nil, &median_size if brush else nil) or_return
 			if st.sh != nil do train_sh_apply_moves(g, st.sh, &sh_moves, st.tp.live)
 			refine_ms += 1000 * time.duration_seconds(time.tick_since(tr))
 			refines += 1
@@ -591,6 +617,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 					"train: refine at step %d: %d live of %d  |  the last %d refines: %d dead moved (%.0f%% of the live a refine), %d added  |  %.0f ms a refine",
 					s + 1, rs.live, n, nr, rsum.dead, 100 * f64(rsum.dead) / f64(nr) / f64(max(rs.live_before, 1)), rsum.added, refine_ms / f64(nr),
 				)
+				if brush do fmt.printfln("train:   Brush's box: median size %.2f m, position rate %.2e", median_size, f.adam_cfg.lr_position)
 				fmt.printfln(
 					"train:   why: of the dead, %.0f%% never updated since made, %.0f%% at the floor (0.005: made dead)  |  made %d, %.0f%% under opacity 0.01; %d sources picked over %d times (most %d)  |  live opacity 10/50/90%%: %.4f %.4f %.4f",
 					100 * f64(rsum.dead_untouched) / f64(max(rsum.dead, 1)), 100 * f64(rsum.dead_floor) / f64(max(rsum.dead, 1)), rsum.born, 100 * f64(rsum.born_low) / f64(max(rsum.born, 1)),
@@ -660,7 +687,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 // and Adam's moments read back, with room for the 5% it adds, refined and
 // written back; the live count follows.
 @(private = "file")
-photo_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, gen: rand.Generator, moves: ^cpu.Refine_Moves = nil) -> (rs: cpu.Refine_Stats, ok: bool) {
+photo_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, gen: rand.Generator, moves: ^cpu.Refine_Moves = nil, median_size: ^f64 = nil) -> (rs: cpu.Refine_Stats, ok: bool) {
 	live := int(st.tp.live)
 	n := int(st.n)
 	k := min(n, live + live / 20 + 2) // the live and all a refine adds
@@ -680,6 +707,14 @@ photo_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, gen: rand.Gene
 	p, m, v := recs[:k], recs[k:][:k], recs[2 * k:][:k]
 	rs = cpu.mcmc_refine(p, m, v, live, n, gen, moves)
 	assert(rs.live <= k)
+	if median_size != nil {
+		// 0060, Brush: the box again, over the live after the refine
+		pos := make([][3]f32, rs.live)
+		defer delete(pos)
+		for r, i in p[:rs.live] do pos[i] = {r[cpu.R_POS], r[cpu.R_POS + 1], r[cpu.R_POS + 2]}
+		_, ext := cpu.brush_bounds(pos, cpu.BRUSH_BOUND_PERCENTILE)
+		median_size^ = cpu.brush_median_size(ext)
+	}
 	wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(p), uint(rs.live * 64))
 	wgpu.QueueWriteBuffer(g.queue, f.m, 0, raw_data(m), uint(rs.live * 64))
 	wgpu.QueueWriteBuffer(g.queue, f.v, 0, raw_data(v), uint(rs.live * 64))
