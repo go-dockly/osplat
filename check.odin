@@ -20,6 +20,7 @@ Check_Group :: enum {
 	Step,      // a whole training step against cpu.train_step, timed per pass
 	Fit,       // the loss and Adam against the CPU's, and a short fit whose loss must fall
 	Sh,        // the SH trained beside the colour (0059) against cpu/sh_train.odin
+	Floor,     // 0067: the projection and its backward through Brush's 3D filter (a floor per splat)
 	Colmap,    // --colmap's photos: COLMAP's points through our view and projection, against where COLMAP saw them (CPU only)
 }
 Check_Groups :: bit_set[Check_Group]
@@ -32,6 +33,7 @@ CHECK_GROUP_NAMES := [Check_Group]string {
 	.Step      = "step",
 	.Fit       = "fit",
 	.Sh        = "sh",
+	.Floor     = "floor",
 	.Colmap    = "colmap",
 }
 
@@ -39,7 +41,7 @@ CHECK_GROUP_NAMES := [Check_Group]string {
 // Adam, the loss falling), the stages the work is on. The others are named to
 // find which stage a failing step breaks, or after a change to the viewer's
 // shaders.
-CHECK_DEFAULT :: Check_Groups{.Step, .Fit, .Sh}
+CHECK_DEFAULT :: Check_Groups{.Step, .Fit, .Sh, .Floor}
 
 // What "all" runs: every group that needs no more than the capture. colmap
 // needs --colmap, and joins any --check when that is given.

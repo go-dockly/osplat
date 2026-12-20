@@ -342,6 +342,15 @@ fn sigmoid(x: f32) -> f32 {
 fn finite4(v: vec4<f32>) -> vec4<bool> {
 	return (bitcast<vec4<u32>>(v) & vec4<u32>(0x7f800000u)) != vec4<u32>(0x7f800000u);
 }
+// 0067: the opacity the projection draws with under the record's floor
+// (p1.w; cpu.brush_floored): Π s / sqrt(s² + f²) of it, clamped
+fn floored_opacity(p0: vec4<f32>, p1: vec4<f32>) -> f32 {
+	let o = sigmoid(p0.w);
+	if (!(p1.w > 0.0)) { return o; }
+	let sc = exp(p1.xyz);
+	let r = sc / sqrt(sc * sc + vec3<f32>(p1.w * p1.w));
+	return clamp(o * r.x * r.y * r.z, 1e-6, 1.0 - 1e-6);
+}
 fn finite_splat(p: array<vec4<f32>, 4>) -> bool {
 	return all(finite4(p[0])) && all(finite4(p[1])) && all(finite4(p[2])) && all(finite4(p[3]));
 }
@@ -359,7 +368,7 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 	if (((frozen[i >> 5u] >> (i & 31u)) & 1u) != 0u) { return; }
 	var before: array<vec4<f32>, 4>;
 	for (var k = 0u; k < 4u; k++) { before[k] = params[i * 4u + k]; }
-	let o_before = sigmoid(before[0].w); // Brush's noise fades by the forward's opacity
+	let o_before = floored_opacity(before[0], before[1]); // Brush's noise fades by the forward's opacity (0067: under the floor)
 	var gsum: array<vec4<f32>, 4>;
 	if (A.visible_only == 0u || culls[i] == 0u) {
 		// 0057: a gradient not finite leaves the splat as it is (m, v and the
@@ -1448,6 +1457,12 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 		p0 := slice.clone(wgpu.BufferGetConstMappedRangeSlice(prb, 0, uint(n), Train_Splat_32))
 		defer delete(p0)
 		wgpu.BufferUnmap(prb)
+		// 0067: every other splat under a 3D-filter floor of twice its smallest
+		// axis: the fade must take the opacity the forward drew with
+		pf := slice.clone(p0)
+		defer delete(pf)
+		for &p, i in pf do if i % 2 == 0 do p.floor = 2 * math.exp(min(p.log_scale.x, p.log_scale.y, p.log_scale.z))
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(pf), uint(pb))
 		saved_adam, saved_mcmc := f.adam_cfg, f.mcmc
 		f.adam_cfg.lr_position, f.adam_cfg.lr_log_scale, f.adam_cfg.lr_rotation, f.adam_cfg.lr_opacity, f.adam_cfg.lr_colour = 0, 0, 0, 0, 0
 		rate := 3e-4 * f64(extent)
@@ -1475,7 +1490,8 @@ train_fit_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_
 				continue
 			}
 			bn_visible += 1
-			o := 1 / (1 + math.exp(-f64(p0[i].opacity_logit)))
+			ls := pf[i].log_scale
+			o, _ := cpu.brush_floored(f64(pf[i].opacity_logit), {f64(ls.x), f64(ls.y), f64(ls.z)}, f64(pf[i].floor))
 			e := cpu.noise_normal3(u32(i), u32(T), 11)
 			d := cpu.brush_noise(o, factor, factor / 3, u32(i), u32(T), 11)
 			raw := factor * cpu.brush_fade(o)

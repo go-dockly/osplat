@@ -262,7 +262,7 @@ select_nth :: proc(v: []f32, k: int) -> f32 {
 	return v[k]
 }
 
-@(private = "file")
+@(private = "package") // also brush_floor_test
 is_finite_f32 :: #force_inline proc(x: f32) -> bool {
 	return transmute(u32)x & 0x7f80_0000 != 0x7f80_0000 // bits: Metal's fast maths aside, as 0057
 }

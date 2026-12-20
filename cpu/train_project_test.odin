@@ -277,3 +277,103 @@ train_end_to_end_gradients :: proc(t: ^testing.T) {
 		testing.expectf(t, checked > 300 && skipped * 50 <= checked, "%s: %d checked, %d skipped", CAMERA_NAMES[ci], checked, skipped)
 	}
 }
+
+// 0067: the projection's gradients through Brush's 3D filter (a floor per
+// splat, brush_floor.odin) against finite differences: floors from a tenth
+// to three times the splat's smallest axis, and opacities that the floored
+// factor clamps at either end (no gradient through the clamp).
+@(test)
+train_projection_gradients_floor :: proc(t: ^testing.T) {
+	rng := rand.create(67)
+	context.random_generator = rand.default_random_generator(&rng)
+	cams := test_cameras()
+	cams[0] = look_camera({0.5, 1, 3}, {0, 0, 0}, {64, 48})
+	for cam, ci in cams {
+		checked, skipped, clamped := 0, 0, 0
+		worst: f64
+		for k in 0 ..< 60 {
+			s := random_train_splat(1.5, 0.005, 0.5, -3, 3)
+			smallest := math.exp(min(s.log_scale.x, s.log_scale.y, s.log_scale.z))
+			f := smallest * rand.float64_range(0.1, 3)
+			switch k % 10 {
+			case 8: s.opacity_logit = 16; f = smallest * 1e-3 // over 1 - 1e-6: clamped
+			case 9: s.opacity_logit = -14                        // under 1e-6: clamped
+			}
+			if _, c := project_train(s, cam, f); c != .Visible do continue
+			if o, _ := brush_floored(s.opacity_logit, s.log_scale, f); o <= BRUSH_FLOOR_OPACITY_EPS || o >= 1 - BRUSH_FLOOR_OPACITY_EPS do clamped += 1
+			g := Blend_Grad{}
+			for j in 0 ..< BLEND_PARAMS do ([^]f64)(&g)[j] = rand.float64_range(-1, 1)
+			loss :: proc(s: Train_Splat, cam: Project_Camera, g: Blend_Grad, f: f64) -> (l: f64, cull: Cull) {
+				b: Blend_Splat
+				g := g
+				b, cull = project_train(s, cam, f)
+				for j in 0 ..< BLEND_PARAMS do l += ([^]f64)(&b)[j] * ([^]f64)(&g)[j]
+				return
+			}
+			grad := project_train_backward(s, cam, g, f)
+			scale: f64
+			for j in 0 ..< TRAIN_PARAMS do scale = max(scale, abs(([^]f64)(&grad)[j]))
+			for j in 0 ..< TRAIN_PARAMS {
+				p := &([^]f64)(&s)[j]
+				v := p^
+				step := 1e-6 * max(1, abs(v))
+				p^ = v + step
+				lp, cp := loss(s, cam, g, f)
+				p^ = v - step
+				lm, cm := loss(s, cam, g, f)
+				p^ = v
+				if cp != .Visible || cm != .Visible {
+					skipped += 1
+					continue
+				}
+				checked += 1
+				n := (lp - lm) / (2 * step)
+				a := ([^]f64)(&grad)[j]
+				err := fd_error(a, n, scale)
+				worst = max(worst, err)
+				testing.expectf(t, err <= FD_TOLERANCE, "floor %s: %s: backward %.9g, finite difference %.9g", CAMERA_NAMES[ci], TRAIN_NAMES[j], a, n)
+			}
+		}
+		log.infof("projection with a floor, %s: %d parameters checked (%d splats clamped), %d skipped, worst relative error %.2g", CAMERA_NAMES[ci], checked, clamped, skipped, worst)
+		testing.expectf(t, checked > 300 && skipped * 50 <= checked && clamped >= 2, "floor %s: %d checked, %d skipped, %d clamped", CAMERA_NAMES[ci], checked, skipped, clamped)
+	}
+}
+
+// 0067: a splat with its floor folded in (brush_floored) draws as the splat
+// under the floor, on every camera; with no floor nothing changes.
+@(test)
+train_projection_floor_folds :: proc(t: ^testing.T) {
+	rng := rand.create(68)
+	context.random_generator = rand.default_random_generator(&rng)
+	worst: f64
+	compared := 0
+	for cam in test_cameras() {
+		for _ in 0 ..< 400 {
+			s := random_train_splat(1.5, 0.005, 0.5, -3, 3)
+			f := math.exp(min(s.log_scale.x, s.log_scale.y, s.log_scale.z)) * rand.float64_range(0.1, 3)
+			a, ca := project_train(s, cam, f)
+			o, ls := brush_floored(s.opacity_logit, s.log_scale, f)
+			folded := s
+			folded.log_scale = ls
+			folded.opacity_logit = math.ln(o / (1 - o))
+			b, cb := project_train(folded, cam)
+			testing.expect(t, ca == cb)
+			if ca != .Visible do continue
+			compared += 1
+			av, bv := a, b
+			for j in 0 ..< BLEND_PARAMS do worst = max(worst, abs(([^]f64)(&av)[j] - ([^]f64)(&bv)[j]) / max(1, abs(([^]f64)(&av)[j])))
+			// the floor only widens and thins
+			testing.expect(t, b.opacity <= train_sigmoid(s.opacity_logit))
+			n, _ := project_train(s, cam)
+			testing.expect(t, b.radius >= n.radius)
+		}
+	}
+	log.infof("floor folded: %d visible splats compared, worst relative %.1e", compared, worst)
+	testing.expectf(t, compared > 300 && worst < 1e-9, "%d compared, worst %.2g", compared, worst)
+	// f = 0: project_train as before, bit for bit
+	s := random_train_splat(1, 0.01, 0.3, -2, 2)
+	cam := test_cameras()[0]
+	a, _ := project_train(s, cam)
+	b, _ := project_train(s, cam, 0)
+	testing.expect(t, a == b)
+}

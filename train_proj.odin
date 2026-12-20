@@ -30,7 +30,7 @@ struct Train_Splat {
 	pos: vec3<f32>,
 	opacity_logit: f32,
 	log_scale: vec3<f32>,
-	_a: f32,
+	floor: f32,           // 0067: Brush's 3D filter, a scale floor (cpu/brush_floor.odin); 0: none
 	rot: vec4<f32>,       // x, y, z, w; any length but zero
 	colour: vec3<f32>,
 	_b: f32,
@@ -92,6 +92,10 @@ struct Proj {
 	c: vec3<f32>,   // c00, c01, c11
 	det: f32,
 	det_clamped: bool,
+	// 0067: the floor's factor Π s / s', (s / s')², and whether its opacity is unclamped
+	coef: f32,
+	ratio_sq: vec3<f32>,
+	opac_open: bool,
 	out: Splat,
 }
 
@@ -113,6 +117,21 @@ fn project_full(sp: Train_Splat) -> Proj {
 	k.q = sp.rot / k.q_len;
 	k.R = quat_mat(k.q);
 	k.s = exp(sp.log_scale);
+	var opacity = 1.0 / (1.0 + exp(-sp.opacity_logit));
+	k.coef = 1.0;
+	k.ratio_sq = vec3<f32>(1.0);
+	k.opac_open = true;
+	if (sp.floor > 0.0) {
+		// cpu.project_train's floor: s' = sqrt(s² + f²), opacity Π s / s', clamped
+		let sf = sqrt(k.s * k.s + vec3<f32>(sp.floor * sp.floor));
+		let r = k.s / sf;
+		k.s = sf;
+		k.coef = r.x * r.y * r.z;
+		k.ratio_sq = r * r;
+		let o = opacity * k.coef;
+		k.opac_open = o > 1e-6 && o < 1.0 - 1e-6;
+		opacity = clamp(o, 1e-6, 1.0 - 1e-6);
+	}
 	k.M = mat3x3<f32>(k.R[0] * k.s.x, k.R[1] * k.s.y, k.R[2] * k.s.z); // column j times s_j
 	let sigma = k.M * transpose(k.M);
 	k.W = mat3x3<f32>(C.view[0].xyz, C.view[1].xyz, C.view[2].xyz);
@@ -145,7 +164,7 @@ fn project_full(sp: Train_Splat) -> Proj {
 	if (abs(px.x) - k.out.radius > reach.x || abs(px.y) - k.out.radius > reach.y) { k.cull = OFF_SCREEN; return k; }
 
 	k.out.centre = vec2<f32>((ndc.x + 1.0) * half.x, (1.0 - ndc.y) * half.y);
-	k.out.opacity = 1.0 / (1.0 + exp(-sp.opacity_logit));
+	k.out.opacity = opacity;
 	k.out.colour = vec4<f32>(sp.colour, 0.0);
 	k.cull = VISIBLE;
 	return k;
@@ -181,8 +200,10 @@ fn back(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 	let gb = blend_grads[b + 3u];
 	let gc = blend_grads[b + 4u];
 	out.colour = vec3<f32>(blend_grads[b + 5u], blend_grads[b + 6u], blend_grads[b + 7u]);
-	let o = k.out.opacity;
-	out.opacity_logit = blend_grads[b + 8u] * o * (1.0 - o);
+	// 0067: through the floor's factor; nothing through its clamp
+	let g_opacity = select(0.0, blend_grads[b + 8u], k.opac_open);
+	let o_raw = 1.0 / (1.0 + exp(-sp.opacity_logit));
+	out.opacity_logit = g_opacity * k.coef * o_raw * (1.0 - o_raw);
 
 	// conic = (c11, -c01, c00) / det
 	let D = k.det;
@@ -220,6 +241,10 @@ fn back(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 	let gM = 2.0 * gSigma * k.M;
 	let gR = mat3x3<f32>(gM[0] * k.s.x, gM[1] * k.s.y, gM[2] * k.s.z);
 	out.log_scale = vec3<f32>(dot(gM[0], k.R[0]) * k.s.x, dot(gM[1], k.R[1]) * k.s.y, dot(gM[2], k.R[2]) * k.s.z);
+	if (sp.floor > 0.0) {
+		// 0067: through s' = sqrt(s² + f²) and the opacity's Π s / s'
+		out.log_scale = out.log_scale * k.ratio_sq + g_opacity * k.out.opacity * (vec3<f32>(1.0) - k.ratio_sq);
+	}
 
 	// R = quat_mat(q̂); r(i, j) is row i, column j: gR[j][i]
 	let x = k.q.x; let y = k.q.y; let z = k.q.z; let w = k.q.w;
@@ -240,7 +265,7 @@ Train_Splat_32 :: struct {
 	pos:           [3]f32,
 	opacity_logit: f32,
 	log_scale:     [3]f32,
-	_a:            f32,
+	floor:         f32, // 0067: Brush's 3D filter, a scale floor (cpu/brush_floor.odin, cpu.R_FLOOR); 0: none
 	rot:           [4]f32,
 	colour:        [3]f32,
 	_b:            f32,
@@ -396,8 +421,9 @@ TRAIN_REFINE_MAX_SLACK :: 1e-3 // 0062: the record's max of two equal steps over
 // --check: the training projection and its backward on the cloud's splats
 // (as cpu.train_splat_from_packed makes them, with quaternions of length
 // 0.5 to 1.5 and every other one made thin) for each camera, the blend's gradients random but fixed,
-// against the CPU.
-train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string) -> (all_ok: bool) {
+// against the CPU. floors (0067, `check floor`): every splat with a 3D-filter
+// floor of a tenth to three times its smallest axis, every tenth with none.
+train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string, floors := false) -> (all_ok: bool) {
 	if len(cloud) == 0 do return true
 	step := max(1, (len(cloud) + TRAIN_PROJECT_CHECK_MAX - 1) / TRAIN_PROJECT_CHECK_MAX)
 	params := train_check_splats(cloud, step)
@@ -405,6 +431,10 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 	n := len(params)
 	rng := rand.create(41)
 	context.random_generator = rand.default_random_generator(&rng)
+	tag := "floor    " if floors else "trainproj"
+	if floors do for &p, i in params do if i % 10 != 0 {
+		p.floor = math.exp(min(p.log_scale.x, p.log_scale.y, p.log_scale.z)) * rand.float32_range(0.1, 3)
+	}
 	blend := make([]f32, n * GRAD_FLOATS)
 	defer delete(blend)
 	for &v in blend do v = rand.float32_range(-1, 1)
@@ -469,7 +499,7 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 		big: [5]f64
 		for i in 0 ..< n {
 			s := train_splat_64(params[i])
-			b, c := cpu.project_train(s, cam)
+			b, c := cpu.project_train(s, cam, f64(params[i].floor))
 			if u32(c) != gcull[i] {
 				cull_differ += 1
 				continue
@@ -498,7 +528,7 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			bg: cpu.Blend_Grad
 			bv := ([^]f64)(&bg)
 			for j in 0 ..< GRAD_FLOATS do bv[j] = f64(blend[i * GRAD_FLOATS + j])
-			cpu_grads[i] = cpu.project_train_backward(s, cam, bg)
+			cpu_grads[i] = cpu.project_train_backward(s, cam, bg, f64(params[i].floor))
 			v := ([^]f64)(&cpu_grads[i])
 			for gr, gi in GROUPS do for j in gr[0] ..< gr[1] do big[gi] = max(big[gi], abs(v[j]))
 		}
@@ -529,7 +559,7 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 		bad_by: [4]int
 		for i in 0 ..< n {
 			if gcull[i] != 0 do continue
-			if _, c := cpu.project_train(train_splat_64(params[i]), cam); c != .Visible do continue
+			if _, c := cpu.project_train(train_splat_64(params[i]), cam, f64(params[i].floor)); c != .Visible do continue
 			gg := train_splat_64(ggrad[i])
 			got := ([^]f64)(&gg)
 			want := ([^]f64)(&cpu_grads[i])
@@ -564,12 +594,12 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 		back_ok := f64(bad) <= TRAIN_PROJECT_BAD_SHARE * share && l2_worst <= 1e-3
 		all_ok &&= fwd_ok && back_ok
 		check_line(
-			"check trainproj %-7s %d splats (every %d), %d visible, culls differ %d  |  worst centre %.1e px, covariance %.1e, radius %.1e, opacity %.1e; %d over %.0e  |  %s",
-			names[ci], n, step, visible, cull_differ, worst_centre, worst_cov, worst_radius, worst_opacity, fwd_over, TRAIN_PROJECT_TOLERANCE, "ok" if fwd_ok else "MISMATCH",
+			"check %s %-7s %d splats (every %d), %d visible, culls differ %d  |  worst centre %.1e px, covariance %.1e, radius %.1e, opacity %.1e; %d over %.0e  |  %s",
+			tag, names[ci], n, step, visible, cull_differ, worst_centre, worst_cov, worst_radius, worst_opacity, fwd_over, TRAIN_PROJECT_TOLERANCE, "ok" if fwd_ok else "MISMATCH",
 		)
 		check_line(
-			"check trainproj %-7s gradients vs cpu.project_train_backward: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
-			names[ci], bad, 100 * f64(bad) / share, TRAIN_PROJECT_GRAD_TOLERANCE,
+			"check %s %-7s gradients vs cpu.project_train_backward: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
+			tag, names[ci], bad, 100 * f64(bad) / share, TRAIN_PROJECT_GRAD_TOLERANCE,
 			JUDGED_NAMES[0], bad_by[0], JUDGED_NAMES[1], bad_by[1], JUDGED_NAMES[2], bad_by[2], JUDGED_NAMES[3], bad_by[3],
 			GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], GROUP_NAMES[4], l2[4], "ok" if back_ok else "MISMATCH",
 		)

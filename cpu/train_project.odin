@@ -26,6 +26,13 @@ package cpu
 //
 // project_train_backward recomputes the forward's intermediates instead of
 // keeping them, as the GPU kernel will.
+//
+// 0067, Brush's Mip-Splatting 3D filter: a floor f > 0 (cpu/brush.odin's
+// brush_floors, a constant to training) widens every axis to sqrt(s² + f²)
+// and scales the opacity by Π s / sqrt(s² + f²), clamped to [1e-6, 1 - 1e-6]
+// (Brush's apply_scale_floor). The gradient goes through both: d log s' /
+// d log s = s² / s'², and the opacity adds o (1 - s² / s'²) per axis; a
+// clamped opacity passes none. f = 0: no floor, as before.
 
 import "core:math"
 import "core:math/linalg"
@@ -63,7 +70,13 @@ Train_Proj :: struct {
 	c00, c01, c11: f64,
 	det:          f64,
 	det_clamped:  bool,
+	// 0067: the floor (all 1 and open without one)
+	coef:         f64,    // Π s / s'
+	ratio_sq:     [3]f64, // (s / s')²
+	opac_open:    bool,   // the floored opacity not clamped
 }
+
+BRUSH_FLOOR_OPACITY_EPS :: 1e-6 // Brush's FLOOR_OPACITY_EPS
 
 @(private = "file")
 to_m4 :: proc(m: Mat4) -> (r: M4) {
@@ -100,7 +113,7 @@ train_splat_from_packed :: proc(p: Packed_Splat) -> Train_Splat {
 }
 
 @(private = "file")
-project_train_full :: proc(s: Train_Splat, cam: Project_Camera) -> (b: Blend_Splat, cull: Cull, k: Train_Proj) {
+project_train_full :: proc(s: Train_Splat, cam: Project_Camera, floor: f64 = 0) -> (b: Blend_Splat, cull: Cull, k: Train_Proj) {
 	k.V = to_m4(cam.view)
 	k.P = to_m4(cam.proj)
 	k.t = k.V * [4]f64{s.pos.x, s.pos.y, s.pos.z, 1}
@@ -113,6 +126,20 @@ project_train_full :: proc(s: Train_Splat, cam: Project_Camera) -> (b: Blend_Spl
 	k.q = s.rot / k.q_len
 	k.R = quat_mat_64(k.q)
 	for j in 0 ..< 3 do k.s[j] = math.exp(s.log_scale[j])
+	opacity := train_sigmoid(s.opacity_logit)
+	k.coef, k.ratio_sq, k.opac_open = 1, {1, 1, 1}, true
+	if floor > 0 {
+		for j in 0 ..< 3 {
+			sf := math.sqrt(k.s[j] * k.s[j] + floor * floor)
+			r := k.s[j] / sf
+			k.s[j] = sf
+			k.coef *= r
+			k.ratio_sq[j] = r * r
+		}
+		o := opacity * k.coef
+		k.opac_open = o > BRUSH_FLOOR_OPACITY_EPS && o < 1 - BRUSH_FLOOR_OPACITY_EPS
+		opacity = clamp(o, BRUSH_FLOOR_OPACITY_EPS, 1 - BRUSH_FLOOR_OPACITY_EPS)
+	}
 	for i in 0 ..< 3 do for j in 0 ..< 3 do k.M[i, j] = k.R[i, j] * k.s[j]
 	sigma := k.M * linalg.transpose(k.M)
 	for i in 0 ..< 3 do for j in 0 ..< 3 do k.W[i, j] = k.V[i, j]
@@ -147,24 +174,27 @@ project_train_full :: proc(s: Train_Splat, cam: Project_Camera) -> (b: Blend_Spl
 	if abs(px.x) - b.radius > reach.x || abs(px.y) - b.radius > reach.y do return b, .Off_Screen, k
 
 	b.centre = {(ndc.x + 1) * half.x, (1 - ndc.y) * half.y}
-	b.opacity = train_sigmoid(s.opacity_logit)
+	b.opacity = opacity
 	b.colour = s.colour
 	return b, .Visible, k
 }
 
-project_train :: proc(s: Train_Splat, cam: Project_Camera) -> (b: Blend_Splat, cull: Cull) {
-	b, cull, _ = project_train_full(s, cam)
+project_train :: proc(s: Train_Splat, cam: Project_Camera, floor: f64 = 0) -> (b: Blend_Splat, cull: Cull) {
+	b, cull, _ = project_train_full(s, cam, floor)
 	return
 }
 
 // dL/d(parameters) of one splat from its blend gradients (blend_backward's
-// Blend_Grad for it). Zero for a culled splat.
-project_train_backward :: proc(s: Train_Splat, cam: Project_Camera, g: Blend_Grad) -> (out: Train_Grad) {
-	b, cull, k := project_train_full(s, cam)
+// Blend_Grad for it). Zero for a culled splat. floor: project_train's.
+project_train_backward :: proc(s: Train_Splat, cam: Project_Camera, g: Blend_Grad, floor: f64 = 0) -> (out: Train_Grad) {
+	b, cull, k := project_train_full(s, cam, floor)
 	if cull != .Visible do return
 
 	out.colour = g.colour
-	out.opacity_logit = g.opacity * b.opacity * (1 - b.opacity)
+	// 0067: through the floor's factor; nothing through its clamp
+	g_opacity := g.opacity if k.opac_open else 0
+	o_raw := train_sigmoid(s.opacity_logit)
+	out.opacity_logit = g_opacity * k.coef * o_raw * (1 - o_raw)
 
 	// conic = (c11, -c01, c00) / det, det = c00 c11 - c01²
 	D := k.det
@@ -209,7 +239,9 @@ project_train_backward :: proc(s: Train_Splat, cam: Project_Camera, g: Blend_Gra
 	for j in 0 ..< 3 {
 		// M[i, j] = R[i, j] s_j, and ds/d(log s) = s
 		gs := gM[0, j] * k.R[0, j] + gM[1, j] * k.R[1, j] + gM[2, j] * k.R[2, j]
+		// 0067: through s' = sqrt(s² + f²) and the opacity's Π s / s'
 		out.log_scale[j] = gs * k.s[j]
+		if floor > 0 do out.log_scale[j] = out.log_scale[j] * k.ratio_sq[j] + g_opacity * b.opacity * (1 - k.ratio_sq[j])
 	}
 
 	// R = quat_mat(q̂)

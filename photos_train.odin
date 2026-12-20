@@ -182,7 +182,7 @@ checkpoint_path :: proc(export: string, s: int) -> string {
 	return fmt.tprintf("%s_%d%s", export[:len(export) - len(ext)], s, ext)
 }
 
-photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1, sh_degree := 0, recipe := cpu.Recipe.Mcmc) -> bool {
+photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1, sh_degree := 0, recipe := cpu.Recipe.Mcmc, min_scale_factor: f64 = 0, bake_repair := 0, all_photos := false) -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -265,6 +265,12 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		"photos: %d decoded in %.1f s, %.2f GB as 8-bit RGB",
 		len(all), time.duration_seconds(time.tick_since(tl)), f64(len(all) * ps.w * ps.h * 3) / 1e9,
 	)
+	// 0069, --all-photos: the held-out photos train too, as Brush's export of a
+	// mission trained on every photo; they are still scored, as a training score
+	if all_photos {
+		append(&used, ..held[:])
+		fmt.printfln("photos: --all-photos: all %d good photos train; the %d \"held out\" below train too, so their scores are not held out", len(used), len(held))
+	}
 
 	params := make([]Train_Splat_32, n)
 	defer delete(params)
@@ -320,7 +326,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		shs = train_sh_init(g, &st.tp, sh_degree) or_return
 		st.sh = &shs
 	}
-	defer if st.sh != nil do train_sh_destroy(&shs)
+	defer if sh_degree > 0 do train_sh_destroy(&shs) // 0068: st.sh is nil during the bake repair
 	// 0062, --recipe brush: Brush's refine record, logged at the refine lines
 	// (its refine, which acts on it, is 0063)
 	rfr: Train_Refine
@@ -412,6 +418,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		j := 0
 		for p, k in all do if !frozen[k] && p.opacity_logit > cpu.BRUSH_FREE_LOGIT + 1 { // 0063: not a free slot
 			out[j] = p
+			cpu.brush_floor_fold((^cpu.Record)(&out[j])) // 0067: the file holds plain splats that draw the same
 			j += 1
 		}
 		wgpu.BufferUnmap(rb)
@@ -434,6 +441,23 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		for p, i in params[:live] do pos[i] = p.pos
 		box_centre, box_extent = cpu.brush_bounds(pos, cpu.BRUSH_BOUND_PERCENTILE)
 		median_size = cpu.brush_median_size(box_extent)
+	}
+	// 0067, --recipe brush: the Mip-Splatting 3D filter's cameras, every
+	// training photo's centre and its focal at the photos' native size
+	floors: cpu.Floor_Cameras
+	defer cpu.brush_floor_cameras_destroy(&floors)
+	floor_factor := min_scale_factor if brush else 0
+	floor_on := false // whether the splats carry a floor now: from the first refine to 90%
+	if floor_factor > 0 {
+		centres := make([][3]f64, len(used))
+		defer delete(centres)
+		focals := make([]f64, len(used))
+		defer delete(focals)
+		for i, k in used {
+			centres[k] = cpu.colmap_camera_position(m.images[i])
+			for c in m.cameras do if c.id == m.images[i].camera_id do focals[k] = c.fx
+		}
+		floors = cpu.brush_floor_cameras(centres, focals)
 	}
 	adam := cpu.brush_adam(median_size) if brush else cpu.adam_default(radius)
 	// 0065: with SH, Brush's Adam-mini steps the colour with the bands
@@ -546,6 +570,11 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		"train: Brush's recipe (0060: rates, schedule, start, every splat through Adam; 0061: its noise, x%.0f, no regularisers; 0063: its refine every %d steps to %.0f%% of the run, growth to step %d, cap %d; 0064: a background of black + U(-%.2f, %.2f) a step, scored on the viewer's): the splats' %.0f%% box's median size %.2f m (cameras' radius %.2f m), position %.2e of it at step 1 to %.2e at the end",
 		f.mcmc.noise_lr, cpu.BRUSH_REFINE_EVERY, 100 * cpu.BRUSH_REFINE_UNTIL, cpu.brush_growth_stop(steps), n, cpu.BRUSH_BACKGROUND_NOISE, cpu.BRUSH_BACKGROUND_NOISE, 100 * cpu.BRUSH_BOUND_PERCENTILE, median_size, radius, cpu.BRUSH_LR_MEAN, cpu.BRUSH_LR_MEAN_END,
 	)
+	if floor_factor > 0 do fmt.printfln(
+		"train: Brush's Mip-Splatting 3D filter (0067): each splat's axes floored at sqrt(%.2g) = %.2f px of the nearest of %d training cameras (focal %.0f px at the photos' native size), its opacity thinned to match; taken at every refine to %.0f%% of the run, then folded in; folded into the exported files",
+		floor_factor, math.sqrt(floor_factor), len(used), floors.groups[0].focal if len(floors.groups) > 0 else 0, 100 * cpu.BRUSH_FLOOR_UNTIL,
+	)
+	else if brush do fmt.println("train: Brush's Mip-Splatting 3D filter off (--min-scale-factor 0)")
 	if mcmc && !brush do fmt.printfln(
 		"train: 3DGS-MCMC: Adam only where a photo sees, opacity and scale regularisers %.2g and %.2g, noise x%.0e, in a world of radius 1 as gsplat's (ours %.1f m); refine every %d steps from %d to %d: the dead (opacity <= %.3f) moved, %.0f%% added up to %d",
 		f.mcmc.opacity_reg, f.mcmc.scale_reg, f.mcmc.noise_lr, radius, cpu.MCMC_REFINE_EVERY, cpu.MCMC_REFINE_START, cpu.mcmc_refine_stop(steps), cpu.MCMC_MIN_OPACITY, 100 * cpu.MCMC_GROW, n,
@@ -650,7 +679,12 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			tr := time.tick_now()
 			cpu.refine_moves_clear(&sh_moves)
 			if (brefines + 1) % PHOTO_REFINE_LOG_EVERY == 0 do photo_record_line(g, st.refine, int(st.tp.live)) or_return
-			bs := photo_brush_refine(g, &st, &f, &bref, s, steps, box_centre, box_extent, refine_gen, &sh_moves if st.sh != nil else nil) or_return
+			fl: Floor_Stats
+			bs := photo_brush_refine(g, &st, &f, &bref, s, steps, box_centre, box_extent, refine_gen, &sh_moves if st.sh != nil else nil, &floors, floor_factor, &fl) or_return
+			if floor_factor > 0 {
+				if floor_on && !fl.taken do fmt.printfln("train:   3D filter: at step %d the floor is folded in for good (from %.0f%% of the run it is not taken again)", s + 1, 100 * cpu.BRUSH_FLOOR_UNTIL)
+				floor_on = fl.taken
+			}
 			if st.sh != nil do train_sh_apply_moves(g, st.sh, &sh_moves, st.tp.live)
 			box_centre, box_extent, median_size = photo_brush_box(g, &st, &bref) or_return
 			bref_ms += 1000 * time.duration_seconds(time.tick_since(tr))
@@ -667,6 +701,10 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 					"train: refine (Brush) at step %d: %d splats (%d slots, %d free) of the cap %d  |  the last %d refines: pruned %d (%s %d, %s %d, %s %d, %s %d), replaced %d, oversized split %d, grown %d; this one: %d over the threshold  |  box %.2f m, position rate %.2e  |  %.0f ms a refine",
 					s + 1, bs.splats, bs.live, bs.free, n, nr, bsum.pruned, names[0], bsum.pruned_by[0], names[1], bsum.pruned_by[1], names[2], bsum.pruned_by[2], names[3], bsum.pruned_by[3],
 					bsum.replaced, bsum.oversized, bsum.grown, bs.over_threshold, median_size, f.adam_cfg.lr_position, bref_ms / f64(nr),
+				)
+				if fl.taken do fmt.printfln(
+					"train:   3D filter: floor 10/50/90%% %.2f %.2f %.2f mm  |  it widens %.1f%% of the splats' smallest axis by 10%% or more, thins %.1f%% to half their opacity or less  |  %.0f ms",
+					1000 * fl.q10, 1000 * fl.q50, 1000 * fl.q90, 100 * fl.widened, 100 * fl.thinned, fl.ms,
 				)
 				nonfinite_log(g, &f, &ps, step_photo, extent, &nf_last, &nf_reported, false)
 				brefines_logged = brefines
@@ -755,6 +793,55 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		baked := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
 		tbaked := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
 		report("baked ", baked, tbaked, &before, &tbefore, masks != nil)
+		if bake_repair > 0 {
+			// 0068: the bake repaired. sandtable draws base colour only, and
+			// the bake (each splat's SH averaged over cameras) costs about 2 dB
+			// on home; training the base colour and opacity against the photos
+			// with the SH gone wins part of it back. Geometry frozen (position,
+			// scale and rotation at rate 0), no noise, no refine; the step goes
+			// on counting for Adam's bias correction.
+			st.sh = nil
+			f.adam_cfg.lr_position, f.adam_cfg.lr_log_scale, f.adam_cfg.lr_rotation = 0, 0, 0
+			if mini do f.adam_cfg.lr_colour = cpu.BRUSH_LR_COEFFS_DC * cpu.SH_C0_64 * lr_scale // Adam-mini had it
+			f.mcmc.noise_lr = 0
+			fmt.printfln(
+				"train: bake repair (0068): %d steps on the base colour (rate %.2e) and opacity (%.2e), position, scale and rotation frozen, no noise or refine",
+				bake_repair, f.adam_cfg.lr_colour, f.adam_cfg.lr_opacity,
+			)
+			t2 := time.tick_now()
+			for rr in 0 ..< bake_repair {
+				s := steps + rr
+				i := order[s % len(order)]
+				photo_to_target(rgb[i], tgt)
+				wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
+				train_project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
+				if brush do train_blend_set(g, &st.tb, cpu.brush_background(bg_gen), cpu.ALPHA_MAX_TRAIN)
+				train_fit_set_step(g, &f, s + 1)
+				if exposure do train_fit_set_exposure(g, &f, i + 1)
+				re := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+				train_step_encode(&st, re, &f)
+				r := u64(rr % log_every)
+				wgpu.CommandEncoderCopyBufferToBuffer(re, f.loss_out, 0, lrb, r * 4, 4)
+				submit_wait(g, re)
+				if (s + 1) % len(order) == 0 do rand.shuffle(order)
+				if (rr + 1) % log_every == 0 || rr == bake_repair - 1 {
+					nk := int(r) + 1
+					if map_wait(g, lrb, lsize) {
+						ls := wgpu.BufferGetConstMappedRangeSlice(lrb, 0, uint(nk), f32)
+						sum: f64
+						for x in ls do sum += f64(x)
+						wgpu.BufferUnmap(lrb)
+						el := time.duration_seconds(time.tick_since(t2))
+						fmt.printfln("train: repair %5d/%d  loss %.5f (mean of the last %d)  |  %.0f s, %.0f ms a step", rr + 1, bake_repair, sum / f64(nk), nk, el, 1000 * el / f64(rr + 1))
+					}
+				}
+			}
+			if brush do train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+			rep := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
+			trep := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
+			report("repair", rep, trep, &before, &tbefore, masks != nil)
+			fmt.printfln("train:   the bake repair: held out %+.2f dB against the bake, %+.2f against SH drawn", rep.psnr - baked.psnr, rep.psnr - after.psnr)
+		}
 	}
 	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, scoring and the log included)", steps, secs, 1000 * secs / f64(steps))
 	if clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than the capacity %d: their images were clipped", clipped, st.capacity)
@@ -799,7 +886,7 @@ photo_record_line :: proc(g: ^Gpu, r: ^Train_Refine, live: int) -> bool {
 // room for a child per splat (at most the cap), written back; the record
 // cleared. The live count follows.
 @(private = "file")
-photo_brush_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, br: ^cpu.Brush_Refine, iter, steps: int, box_centre, box_extent: [3]f64, gen: rand.Generator, moves: ^cpu.Refine_Moves) -> (bs: cpu.Brush_Refine_Stats, ok: bool) {
+photo_brush_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, br: ^cpu.Brush_Refine, iter, steps: int, box_centre, box_extent: [3]f64, gen: rand.Generator, moves: ^cpu.Refine_Moves, floors: ^cpu.Floor_Cameras, floor_factor: f64, fl: ^Floor_Stats) -> (bs: cpu.Brush_Refine_Stats, ok: bool) {
 	live := int(st.tp.live)
 	n := int(st.n)
 	room := min(n, 2 * live)
@@ -818,13 +905,85 @@ photo_brush_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, br: ^cpu
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	train_refine_reset(st.refine, enc)
 	submit_wait(g, enc)
+	// 0067: Brush refines the splats with the floor folded in, then takes it
+	// again from where they are now (to 90% of the run)
+	for &r in p[:live] do cpu.brush_floor_fold(&r)
 	bs = cpu.brush_refine(br, p, m, v, rec, live, n, iter, steps, box_centre, box_extent, gen, moves)
+	if floor_factor > 0 && cpu.brush_floor_due(iter, steps) do fl^ = photo_floors(floors, p[:bs.live], br.free[:], floor_factor)
 	wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(p), uint(bs.live * 64))
 	wgpu.QueueWriteBuffer(g.queue, f.m, 0, raw_data(m), uint(bs.live * 64))
 	wgpu.QueueWriteBuffer(g.queue, f.v, 0, raw_data(v), uint(bs.live * 64))
 	st.tp.live = u32(bs.live)
 	f.live = u32(bs.live)
 	return bs, true
+}
+
+// 0067: what the refine's new floors came to: their quantiles (metres), the
+// time, and (0068) what they do to the splats they were taken for: the share
+// whose smallest axis they widen by 10% or more (f over 0.46 s), and the
+// share whose opacity they thin by half or more (Π s / s' at most 0.5). Each
+// refine folds the old floor in first, so every axis is at least the old
+// floor: a count of axes under the floor (0067's) reads 0.
+Floor_Stats :: struct {
+	taken:            bool,
+	q10, q50, q90:    f64,
+	widened, thinned: f64,
+	ms:               f64,
+}
+
+// 0067: every splat's 3D-filter floor (cpu.brush_floor) into its record's
+// pad, in threads; the free slots get none
+@(private = "file")
+photo_floors :: proc(fc: ^cpu.Floor_Cameras, p: []cpu.Record, free: []int, factor: f64) -> (fs: Floor_Stats) {
+	t0 := time.tick_now()
+	Work :: struct {
+		fc:     ^cpu.Floor_Cameras,
+		p:      []cpu.Record,
+		factor: f64,
+		next:   int,
+	}
+	w := Work{fc = fc, p = p, factor = factor}
+	worker :: proc(w: ^Work) {
+		CHUNK :: 65536
+		for {
+			lo := sync.atomic_add(&w.next, CHUNK)
+			if lo >= len(w.p) do return
+			for &r in w.p[lo:min(lo + CHUNK, len(w.p))] {
+				r[cpu.R_FLOOR] = f32(cpu.brush_floor(w.fc, {f64(r[cpu.R_POS]), f64(r[cpu.R_POS + 1]), f64(r[cpu.R_POS + 2])}, w.factor))
+			}
+		}
+	}
+	threads := make([]^thread.Thread, clamp(os.get_processor_core_count(), 1, 16))
+	defer delete(threads)
+	for &t in threads do t = thread.create_and_start_with_poly_data(&w, worker)
+	for t in threads {
+		thread.join(t)
+		thread.destroy(t)
+	}
+	for k in free do p[k][cpu.R_FLOOR] = 0
+	is_free := make([]bool, len(p))
+	defer delete(is_free)
+	for k in free do is_free[k] = true
+	fv := make([dynamic]f32, 0, len(p))
+	defer delete(fv)
+	widened, thinned := 0, 0
+	for r, i in p do if !is_free[i] {
+		f := f64(r[cpu.R_FLOOR])
+		append(&fv, r[cpu.R_FLOOR])
+		if !(f > 0) do continue
+		coef := 1.0
+		smallest := math.F64_MAX
+		for j in 0 ..< 3 {
+			sj := math.exp(f64(r[cpu.R_LOG_SCALE + j]))
+			smallest = min(smallest, sj)
+			coef *= sj / math.sqrt(sj * sj + f * f)
+		}
+		if math.sqrt(smallest * smallest + f * f) >= 1.1 * smallest do widened += 1
+		if coef <= 0.5 do thinned += 1
+	}
+	slice.sort(fv[:])
+	q :: proc(v: []f32, x: f64) -> f64 {return f64(v[min(len(v) - 1, int(x * f64(len(v))))]) if len(v) > 0 else 0}
+	return {taken = true, q10 = q(fv[:], 0.1), q50 = q(fv[:], 0.5), q90 = q(fv[:], 0.9), widened = f64(widened) / f64(max(len(fv), 1)), thinned = f64(thinned) / f64(max(len(fv), 1)), ms = 1000 * time.duration_seconds(time.tick_since(t0))}
 }
 
 // the first len(into) rows of a buffer, read back

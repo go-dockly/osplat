@@ -77,6 +77,9 @@ Options :: struct {
 	sh_degree:     int,      // --sh-degree: SH trained beside the colour, baked into it at export (0059)
 	recipe:        cpu.Recipe, // --recipe: --from-points' training recipe, mcmc (default) or brush (0060)
 	recipe_set:    bool,
+	min_scale:     f64,      // --min-scale-factor: Brush's 3D filter (0067); -1: Brush's 0.1
+	bake_repair:   int,      // --bake-repair: steps on the base colour after the SH bake (0068)
+	all_photos:    bool,     // --all-photos: the held-out photos train too (0069)
 	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
 	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
 	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
@@ -111,8 +114,8 @@ usage :: proc() {
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
   --seconds S    quit after S seconds and print the frame-time summary
   --check [G,..] compare GPU stages with their CPU references, print one line each, then quit (keep
-                 running with --seconds); groups: step and fit (the default), trainproj, train, tiles,
-                 view, all; colmap (with --colmap, needs no cloud); a failing check prints its details
+                 running with --seconds); groups: step, fit, sh and floor (the default), trainproj, train,
+                 tiles, view, all; colmap (with --colmap, needs no cloud); a failing check prints its details
                  and the exit code is 1
   --verbose      every check's detail lines, and the set-up lines --check leaves out
   --draw MODE    tiles (default), gaussians, points or none: what is drawn of the splats
@@ -151,6 +154,12 @@ usage :: proc() {
   --recipe NAME  --from-points' recipe: brush (Brush's, the default since 0066: rates, start, noise,
                  refine, background, Adam-mini for the SH; the README's "Brush's recipe") or mcmc
                  (gsplat's 3DGS-MCMC, 0052)
+  --min-scale-factor X  --recipe brush: the Mip-Splatting 3D filter, each splat's axes floored at
+                 sqrt(X) px of the nearest training camera; default 0.1 (Brush's), 0: off
+  --all-photos   with --colmap --train: the held-out photos train too, for a mission's final file
+                 (their scores are then training scores)
+  --bake-repair N  with --sh-degree: after the bake, N more steps on the base colour and opacity
+                 alone against the photos (geometry frozen), to win back what the bake loses
   --sh-degree N  with --colmap --train: SH up to degree N (1 to 3) trained beside the colour (one degree
                  more every 1,000 steps), baked into base colour at --export; scored before and after the bake
   --mcmc-opacity-reg X  --from-points' opacity regulariser, default 0.01 (0: none)
@@ -165,6 +174,7 @@ usage :: proc() {
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1, bin = .Folded, train = -1}
 	o.mcmc_opacity_reg, o.mcmc_noise_lr = -1, -1 // the defaults: cpu.mcmc_default's
+	o.min_scale = -1 // 0067: Brush's 0.1 with --recipe brush
 	// A refusal names the flag and the value it took: the usage alone did
 	// not say which, and an empty shell variable makes a flag take the next
 	// flag as its value (--view $V --sweep 3 with V unset).
@@ -331,6 +341,16 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			case: return o, false
 			}
 			o.recipe_set = true
+		case "--all-photos":
+			o.all_photos = true
+		case "--bake-repair":
+			v := next(args, &i) or_return
+			o.bake_repair = strconv.parse_int(v) or_return
+			if o.bake_repair < 0 do return o, false
+		case "--min-scale-factor":
+			v := next(args, &i) or_return
+			o.min_scale = strconv.parse_f64(v) or_return
+			if o.min_scale < 0 do return o, false
 		case "--sh-degree":
 			v := next(args, &i) or_return
 			o.sh_degree = strconv.parse_int(v) or_return
@@ -395,6 +415,14 @@ main :: proc() {
 	// --colmap --train N: training on the photos keeps every splat (the cut
 	// says which train) and must write what it trained
 	photo_training := opts.colmap != "" && opts.train > 0 && opts.check == {}
+	if opts.all_photos && !photo_training {
+		fmt.eprintln("photos: --all-photos goes with --colmap DIR and --train N")
+		os.exit(2)
+	}
+	if opts.bake_repair > 0 && (!photo_training || opts.sh_degree == 0) {
+		fmt.eprintln("photos: --bake-repair repairs the SH bake: it goes with --colmap DIR, --train N and --sh-degree N")
+		os.exit(2)
+	}
 	if opts.from_points {
 		if !photo_training || opts.path != "" {
 			fmt.eprintln("photos: --from-points trains from COLMAP's points: it goes with --colmap DIR and --train N, and no cloud file")
@@ -406,6 +434,14 @@ main :: proc() {
 		}
 		if !opts.recipe_set do opts.recipe = .Brush // 0066: Brush's recipe is the default
 		if opts.max_splats == 0 do opts.max_splats = cpu.BRUSH_MAX_SPLATS if opts.recipe == .Brush else MAX_SPLATS_DEFAULT
+		if opts.min_scale >= 0 && opts.recipe != .Brush {
+			fmt.eprintln("photos: --min-scale-factor is --recipe brush's 3D filter")
+			os.exit(2)
+		}
+		if opts.min_scale < 0 do opts.min_scale = cpu.BRUSH_MIN_SCALE_FACTOR
+	} else if opts.min_scale >= 0 {
+		fmt.eprintln("photos: --min-scale-factor is --from-points' (--recipe brush)")
+		os.exit(2)
 	} else if opts.recipe_set {
 		fmt.eprintln("photos: --recipe is --from-points' recipe")
 		os.exit(2)
@@ -657,7 +693,7 @@ main :: proc() {
 		}
 		bake := opts.path if opts.photo_bake_sh else ""
 		if opts.train > 0 {
-			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree, opts.recipe) else 1)
+			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree, opts.recipe, max(opts.min_scale, 0), opts.bake_repair, opts.all_photos) else 1)
 		}
 		if opts.photo_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")
@@ -792,6 +828,9 @@ main :: proc() {
 		// training's projection and its backward, splat by splat
 		if .Trainproj in C {
 			check_done("trainproj orbit, inside, ortho, game", train_project_check(&g, cloud, {cams[0], cams[1], cams[2], at}, {names[0], names[1], names[2], "game"}))
+		}
+		if .Floor in C {
+			check_done("floor orbit, inside, game", train_project_check(&g, cloud, {cams[0], cams[1], at}, {names[0], names[1], "game"}, floors = true))
 		}
 		// a whole training step on the GPU against cpu.train_step: the orbit and
 		// inside views at the window's size (inside with the lower clamp, as
