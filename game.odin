@@ -361,7 +361,7 @@ game_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cloud: []cpu.Packed_Splat, at
 		old, _ := cpu.project_splat(cloud[src[i]], at, cull_off_screen = false)
 		if abs(w.ndc.x - old.ndc.x) > 1e-3 || abs(w.ndc.y - old.ndc.y) > 1e-3 do moved += 1
 		e.ndc = max(e.ndc, f64(abs(w.ndc.x - want.ndc.x)), f64(abs(w.ndc.y - want.ndc.y)))
-		rr := f64(abs(w.radius - want.radius) / want.radius)
+		rr := f64(abs(w.radius - want.radius) / max(want.radius, 1)) // 0071: Brush's footprint can be 0
 		e.radius = max(e.radius, rr)
 		cn := max(abs(want.conic[0]), abs(want.conic[2]))
 		cr: f64

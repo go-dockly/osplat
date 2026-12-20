@@ -120,6 +120,9 @@ usage :: proc() {
   --verbose      every check's detail lines, and the set-up lines --check leaves out
   --draw MODE    tiles (default), gaussians, points or none: what is drawn of the splats
   --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)
+  --footprint F  the viewer's splat size: sandtable (default: 3σ, 0.5 to 1024 px, as the game draws) or
+                 brush (where alpha falls to 1/255, no cap: as Brush and training draw); --check view and
+                 tiles check either
   --no-sort      skip the sort: soft splats blend in the wrong order, but the sort's cost shows by difference
   --camera KIND  orbit (default) or game: sandtable's orthographic game camera (V switches)
   --art WxH      the game camera's art target in art pixels, default 448x256
@@ -217,6 +220,13 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.verbose = true
 		case "--crisp":
 			o.crisp = true
+		case "--footprint":
+			v := next(args, &i) or_return
+			switch v {
+			case "sandtable": cpu.footprint = .Sandtable
+			case "brush":     cpu.footprint = .Brush
+			case:             return o, false
+			}
 		case "--no-sort":
 			o.no_sort = true
 		case "--draw":
@@ -693,7 +703,7 @@ main :: proc() {
 		}
 		bake := opts.path if opts.photo_bake_sh else ""
 		if opts.train > 0 {
-			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree, opts.recipe, max(opts.min_scale, 0), opts.bake_repair, opts.all_photos) else 1)
+			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree, opts.recipe, max(opts.min_scale, 0), opts.bake_repair, opts.all_photos, opts.path if source_is_ply else "") else 1)
 		}
 		if opts.photo_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")
@@ -811,7 +821,7 @@ main :: proc() {
 		}
 		// the tiles at the window's size, for the orbit and the inside view;
 		// training's blend on each frame just drawn, inside with a lower
-		// clamp, which the synthetic scene's opacities do not reach at 0.99
+		// clamp, which the synthetic scene's opacities do not reach at 0.999
 		if C & {.Tiles, .Train} != {} && sorter.scatter != nil {
 			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, g.config.width, g.config.height, want_variants, want_stats) do os.exit(1)
 			tiles_choose(&tiles, opts.raster, opts.bin)
@@ -819,7 +829,7 @@ main :: proc() {
 				cc := c
 				cc.screen = {f32(g.config.width), f32(g.config.height)}
 				check_done(fmt.tprintf("tiles %s", names[ci]), tiles_check(&g, &project, &sorter, &tiles, cc))
-				if .Train in C do check_done(fmt.tprintf("train %s", names[ci]), train_check(&g, &project, &sorter, &tiles, names[ci], 0.99 if ci == 0 else 0.9))
+				if .Train in C do check_done(fmt.tprintf("train %s", names[ci]), train_check(&g, &project, &sorter, &tiles, names[ci], f32(cpu.ALPHA_MAX_TRAIN) if ci == 0 else 0.9))
 			}
 		}
 		if .View in C {
@@ -840,7 +850,7 @@ main :: proc() {
 			for &c in step_cams[:2] do c.screen = {f32(g.config.width), f32(g.config.height)}
 			step_names := [3]string{names[0], names[1], "game"}
 			for c, ci in step_cams {
-				check_done(fmt.tprintf("step %s", step_names[ci]), train_step_check(&g, cloud, c, step_names[ci], 0.9 if ci == 1 else 0.99))
+				check_done(fmt.tprintf("step %s", step_names[ci]), train_step_check(&g, cloud, c, step_names[ci], 0.9 if ci == 1 else f32(cpu.ALPHA_MAX_TRAIN)))
 			}
 		}
 		// the loss, Adam and a short fit, at half the window's size

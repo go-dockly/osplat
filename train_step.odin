@@ -501,7 +501,9 @@ train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^T
 	end(pass)
 
 	wgpu.CommandEncoderClearBuffer(enc, st.ranges, 0, u64(st.tiles_x * st.tiles_y) * 8)
+	wgpu.CommandEncoderClearBuffer(enc, st.tb.drawn, 0, max(u64(st.n), 1) * 4)
 	pass = begin(st, enc, .Forward, &writes)
+
 	px, py := dispatch_2d(st.capacity, 256)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, st.bin_sorted_group)
 	wgpu.ComputePassEncoderSetPipeline(pass, st.find_ranges)
@@ -616,6 +618,26 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 	bg8 := BACKGROUND
 	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
 	train_step_set(g, &st, cam, bg, alpha_max)
+	// 0071: with no 1024 px cap the splats by the inside camera want more
+	// pairs than train_step_capacity's share: grow to what a forward wants,
+	// as photos.odin does for a photo
+	{
+		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(params), uint(n * 64))
+		prb := wgpu.DeviceCreateBuffer(g.device, &{label = "step check pairs", usage = {.MapRead, .CopyDst}, size = 16})
+		defer release_buffer(prb)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		train_step_encode(&st, enc, nil, true)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.pair_args, 0, prb, 0, 16)
+		submit_wait(g, enc, true)
+		if !map_wait(g, prb, 16) do return false
+		wanted := wgpu.BufferGetConstMappedRangeSlice(prb, 0, 4, u32)[2]
+		wgpu.BufferUnmap(prb)
+		if wanted > st.capacity {
+			train_step_destroy(&st)
+			st = train_step_init(g, u32(n), u32(w), u32(h), wanted + wanted / 4) or_return
+			train_step_set(g, &st, cam, bg, alpha_max)
+		}
+	}
 	// 0062: Brush's refine record, gathered after each of the two steps
 	rf := train_refine_init(g, &st) or_return
 	defer train_refine_destroy(&rf)
@@ -639,7 +661,8 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 	off_grads := off_img + u64(w * h) * 16
 	off_rstep := off_grads + nn * 64
 	off_rec := off_rstep + nn * 4
-	size := off_rec + nn * 16
+	off_drawn := off_rec + nn * 16
+	size := off_drawn + nn * 4
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "train step readback", usage = {.MapRead, .CopyDst}, size = size})
 	defer release_buffer(rb)
 	// Two steps: the checked one starts from what a step leaves (the
@@ -658,6 +681,7 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.grads, 0, rb, off_grads, nn * 64)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.refine_step, 0, rb, off_rstep, nn * 4)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, rf.record, 0, rb, off_rec, nn * 16)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.drawn, 0, rb, off_drawn, nn * 4)
 	cmd := wgpu.CommandEncoderFinish(enc, nil)
 	wgpu.QueueSubmit(g.queue, {cmd})
 	wgpu.CommandBufferRelease(cmd)
@@ -678,6 +702,7 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 	ggrad := ([^]Train_Splat_32)(&bytes[off_grads])[:n]
 	grstep := ([^]f32)(&bytes[off_rstep])[:n]
 	grec := ([^][4]f32)(&bytes[off_rec])[:n]
+	gdrawn := ([^]u32)(&bytes[off_drawn])[:n]
 
 	// The GPU's key of each splat it sorted; the CPU's own for any other
 	NO_KEY :: max(u32)
@@ -766,8 +791,14 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 		for gr, gi in JUDGED do jbig[gi] = max(jbig[gi], norm(wv[gr[0]:gr[1]]))
 	}
 	diff2, ref2: [5]f64
-	bad := 0
+	bad, huge := 0, 0
 	bad_by: [4]int
+	// 0071: with no 1024 px cap, a splat right by the camera can be tens of
+	// thousands of pixels wide with its centre screens away. Its f32
+	// projection keeps too few bits for its gradient to match f64's (Brush's
+	// f32 has the same), so a splat over HUGE_SCREENS screens wide is
+	// counted and left out of the per-splat judgement (the L2 keeps it)
+	HUGE_SCREENS :: 4
 	for i in ref.order {
 		if gculls[i] != 0 do continue
 		gg := train_splat_64(ggrad[i])
@@ -777,6 +808,10 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 			d := got[j] - want[j]
 			diff2[gi] += d * d
 			ref2[gi] += want[j] * want[j]
+		}
+		if ref.blend[i].radius > HUGE_SCREENS * f64(max(w, h)) {
+			huge += 1
+			continue
 		}
 		ql := q_len(splats64[i])
 		wv, gv := judged(ref.grads[i], ql), judged(gg, ql)
@@ -795,11 +830,19 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 	// positive terms per splat: judged against itself, and 1e-3 of the
 	// largest for the small), and the record after two equal steps: the
 	// weight the step's within TRAIN_REFINE_MAX_SLACK (a max, not a sum),
-	// seen 2 for the visible and 0 for
-	// the culled, the extent the CPU's of the CPU's projection
+	// seen 2 for those the forward drew (the GPU's tb.drawn, itself checked
+	// against cpu.blend_forward's drawn: a splat at the 1/255 edge may go
+	// either way in f32) and 0 for the rest, the extent the CPU's of the
+	// CPU's projection
 	rw_big: f64
 	for i in ref.order do rw_big = max(rw_big, ref.refine[i])
 	rw_bad, rec_bad, ext_bad := 0, 0, 0
+	drawn_differ, drawn_count, drawn_gpu := 0, 0, 0
+	for i in 0 ..< n {
+		if ref.drawn[i] do drawn_count += 1
+		if gdrawn[i] != 0 do drawn_gpu += 1
+		if (gdrawn[i] != 0) != ref.drawn[i] do drawn_differ += 1
+	}
 	rw_worst, ext_worst: f64
 	for i in 0 ..< n {
 		if gculls[i] != 0 {
@@ -814,7 +857,8 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 		// ulps above it (the atomics' order changes the sum's last bits); a
 		// sum would be twice it
 		rx, rs := f64(grec[i].x), f64(grstep[i])
-		if rx < rs || rx > rs * (1 + TRAIN_REFINE_MAX_SLACK) + 1e-30 || grec[i].y != 2 {
+		want_seen := f32(2 if gdrawn[i] != 0 else 0)
+		if rx < rs || rx > rs * (1 + TRAIN_REFINE_MAX_SLACK) + 1e-30 || grec[i].y != want_seen {
 			if rec_bad < 4 do fmt.printfln("check step     %-8s refine record off: splat %d, weight %.9g, step %.9g (x%.6f), seen %v", name, i, rx, rs, rx / max(rs, 1e-300), grec[i].y)
 			rec_bad += 1
 		}
@@ -824,6 +868,7 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 		if ee > TRAIN_REFINE_TOLERANCE do ext_bad += 1
 	}
 	refine_ok := f64(rw_bad) <= TRAIN_PROJECT_BAD_SHARE * f64(max(len(ref.order), 1)) && rec_bad == 0 && f64(ext_bad) <= TRAIN_PROJECT_BAD_SHARE * f64(max(len(ref.order), 1)) && rw_big > 0
+	drawn_ok := f64(drawn_differ) <= TRAIN_PROJECT_BAD_SHARE * f64(max(len(ref.order), 1)) && drawn_count > 0
 	wgpu.BufferUnmap(rb)
 	l2: [5]f64
 	l2_worst: f64
@@ -839,9 +884,14 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 	img_ok := img_over * 1000 <= channels && img_max <= 0.05
 	grads_ok := f64(bad) <= TRAIN_PROJECT_BAD_SHARE * share
 	check_line(
-		"check step     %-8s refine (Brush's record, 0062): the step's weight vs cpu: %d over %.0e (worst %.1e, the largest %.2e)  |  after 2 equal steps: %d records not the step's weight (within %.0e) and seen 2, or 0 if culled  |  extent: %d over (worst %.1e)  |  %s",
+		"check step     %-8s refine (Brush's record, 0062): the step's weight vs cpu: %d over %.0e (worst %.1e, the largest %.2e)  |  after 2 equal steps: %d records not the step's weight (within %.0e) and seen 2 if drawn, else 0  |  extent: %d over (worst %.1e)  |  %s",
 		name, rw_bad, TRAIN_REFINE_TOLERANCE, rw_worst, rw_big, rec_bad, TRAIN_REFINE_MAX_SLACK, ext_bad, ext_worst, "ok" if refine_ok else "MISMATCH",
 	)
+	check_line(
+		"check step     %-8s drawn (Brush's visible): gpu %d, cpu.blend_forward %d of %d visible, %d differ  |  %s",
+		name, drawn_gpu, drawn_count, len(ref.order), drawn_differ, "ok" if drawn_ok else "MISMATCH",
+	)
+
 	check_line(
 		"check step     %-8s %d splats (every %d), visible gpu %d cpu %d, culls differ %d  |  keys vs cpu.train_depth_key: %d differ (%.3f%%, by at most %d)  |  order: sorted %v, stable %v, %s the CPU's sort of the same keys  |  %d pairs (capacity %d)  |  %s",
 		name, n, step, visible, len(ref.order), culls_differ, keys_differ, 100 * f64(keys_differ) / f64(max(len(ref.order), 1)), key_worst, sorted, stable, "equal to" if order_equal else "NOT equal to",
@@ -852,9 +902,9 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 		name, alpha_max, img_max, 100 * f64(img_over) / f64(channels), TRAIN_IMAGE_TOLERANCE, "ok" if img_ok else "MISMATCH",
 	)
 	check_line(
-		"check step     %-8s gradients vs cpu.train_step on the same keys: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error (not judged) %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
+		"check step     %-8s gradients vs cpu.train_step on the same keys: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d), %d over %d screens wide not judged; L2 error (not judged) %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
 		name, bad, 100 * f64(bad) / share, TRAIN_PROJECT_GRAD_TOLERANCE,
-		JUDGED_NAMES[0], bad_by[0], JUDGED_NAMES[1], bad_by[1], JUDGED_NAMES[2], bad_by[2], JUDGED_NAMES[3], bad_by[3],
+		JUDGED_NAMES[0], bad_by[0], JUDGED_NAMES[1], bad_by[1], JUDGED_NAMES[2], bad_by[2], JUDGED_NAMES[3], bad_by[3], huge, HUGE_SCREENS,
 		GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], GROUP_NAMES[4], l2[4], "ok" if grads_ok else "MISMATCH",
 	)
 	_ = pairs_used
@@ -863,7 +913,7 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 	for gi in 0 ..< 5 do if l2[gi] > l2[worst_group] do worst_group = gi
 	check_headline(
 		"check step     %-8s %s  |  %d splats, %d visible, %d pairs  |  keys %.3f%% a step off, order %s  |  image max %.1e  |  grads %.3f%% of splats off, L2 at most %.1e (%s)  |  refine %.1e, extent %.1e",
-		name, "ok" if order_ok && pairs_ok && img_ok && grads_ok && refine_ok else "MISMATCH", n, visible, pairs_wanted,
+		name, "ok" if order_ok && pairs_ok && img_ok && grads_ok && refine_ok && drawn_ok else "MISMATCH", n, visible, pairs_wanted,
 		100 * f64(keys_differ) / share, "equal" if order_equal else "NOT equal", img_max, 100 * f64(bad) / share, l2[worst_group], group_names[worst_group], rw_worst, ext_worst,
 	)
 
@@ -921,5 +971,6 @@ train_step_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Ca
 	} else {
 		check_headline("check step     %-8s no GPU times (%d runs invalid)  |  wall %.2f ms a step  |  cpu.train_step %.0f ms (f64, for scale)", name, invalid, wall / TRAIN_STEP_RUNS, cpu_ms)
 	}
-	return order_ok && pairs_ok && img_ok && grads_ok && refine_ok
+	return order_ok && pairs_ok && img_ok && grads_ok && refine_ok && drawn_ok
+
 }

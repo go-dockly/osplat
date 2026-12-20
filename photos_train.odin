@@ -182,7 +182,7 @@ checkpoint_path :: proc(export: string, s: int) -> string {
 	return fmt.tprintf("%s_%d%s", export[:len(export) - len(ext)], s, ext)
 }
 
-photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1, sh_degree := 0, recipe := cpu.Recipe.Mcmc, min_scale_factor: f64 = 0, bake_repair := 0, all_photos := false) -> bool {
+photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1, sh_degree := 0, recipe := cpu.Recipe.Mcmc, min_scale_factor: f64 = 0, bake_repair := 0, all_photos := false, capture := "") -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -275,6 +275,31 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	params := make([]Train_Splat_32, n)
 	defer delete(params)
 	for s, i in splats do params[i] = train_splat_32(cpu.train_splat_from_packed(s))
+	// 0073: a capture from a .ply trains from its f32 fields and its SH, not
+	// from the viewer's 32-byte packing (8-bit colour and opacity, 16-bit
+	// scale and rotation, no SH)
+	cap_sh: []f32 // SH_TRAIN_FLOATS a splat, training's layout, or nil
+	cap_degree := 0
+	if capture != "" {
+		c, err := cpu.load_ply_train(capture)
+		if err != "" {
+			fmt.eprintfln("photos: %s: %s", capture, err)
+			return false
+		}
+		if len(c.splats) != live {
+			fmt.eprintfln("photos: %s holds %d splats, %d loaded: training from the packed copy", capture, len(c.splats), live)
+			cpu.train_capture_destroy(&c)
+		} else {
+			for s, i in c.splats do params[i] = train_splat_32(s)
+			cap_sh, cap_degree = c.rest, c.degree
+			delete(c.splats)
+			fmt.printfln(
+				"photos: the capture trains from its .ply's f32 fields (0073), not the 8-bit packing%s",
+				fmt.tprintf(", with its SH of degree %d", cap_degree) if cap_degree > 0 && sh_degree > 0 else (fmt.tprintf("; its SH (degree %d) dropped: no --sh-degree", cap_degree) if cap_degree > 0 else ""),
+			)
+		}
+	}
+	defer delete(cap_sh)
 	// the slots past the live: never drawn, until a refine copies a splat there
 	for i in live ..< n do params[i] = {rot = {0, 0, 0, 1}, opacity_logit = PHOTO_FROZEN_LOGIT}
 	if bake_path != "" && !photo_bake_sh(&ps, bake_path, extent, params) do return false
@@ -325,6 +350,12 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	if sh_degree > 0 {
 		shs = train_sh_init(g, &st.tp, sh_degree) or_return
 		st.sh = &shs
+		if cap_sh != nil {
+			// 0073: the capture's SH as the start, up to --sh-degree
+			k := cpu.sh_train_coeffs(min(sh_degree, cap_degree))
+			for i in 0 ..< live do for j in 3 * k ..< cpu.SH_TRAIN_FLOATS do cap_sh[i * cpu.SH_TRAIN_FLOATS + j] = 0
+			wgpu.QueueWriteBuffer(g.queue, shs.sh, 0, raw_data(cap_sh), uint(len(cap_sh) * 4))
+		}
 	}
 	defer if sh_degree > 0 do train_sh_destroy(&shs) // 0068: st.sh is nil during the bake repair
 	// 0062, --recipe brush: Brush's refine record, logged at the refine lines
@@ -635,7 +666,8 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		train_fit_set_step(g, &f, s + 1)
 		if st.sh != nil {
 			// Brush: every band from step 1, at its own rate
-			deg := sh_degree if brush else cpu.sh_train_degree_at(sh_degree, s + 1)
+			// a capture's own SH draws at its degree from step 1 (0073)
+			deg := sh_degree if brush else max(cpu.sh_train_degree_at(sh_degree, s + 1), min(sh_degree, cap_degree if cap_sh != nil else 0))
 			lr_sh := cpu.brush_lr_sh_rest() * lr_scale if brush else f.adam_cfg.lr_colour * cpu.SH_TRAIN_LR_SHARE
 			train_sh_set_step(g, st.sh, st.tp.live, deg, lr_sh, f.adam_cfg, s + 1, f.mcmc.visible_only)
 		}
@@ -765,6 +797,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	after := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
 	tafter := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
 	report("after ", after, tafter, &before, &tbefore, masks != nil)
+	photo_clip_line(g, &st, &ps, held[:], extent) or_return
 	if st.sh != nil {
 		// the bake: what sandtable draws, scored again
 		nl := int(st.tp.live)
@@ -987,7 +1020,6 @@ photo_floors :: proc(fc: ^cpu.Floor_Cameras, p: []cpu.Record, free: []int, facto
 }
 
 // the first len(into) rows of a buffer, read back
-@(private = "file")
 read_rows :: proc(g: ^Gpu, b: wgpu.Buffer, into: $T/[]$E) -> bool {
 	size := u64(len(into) * size_of(E))
 	if size == 0 do return true

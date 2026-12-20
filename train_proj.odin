@@ -153,9 +153,9 @@ fn project_full(sp: Train_Splat) -> Proj {
 		k.det_clamped = true;
 	}
 	k.out.conic = vec4<f32>(k.c.z / k.det, -k.c.y / k.det, k.c.x / k.det, 0.0);
-	let mid = 0.5 * (k.c.x + k.c.z);
-	let disc = max(0.0, mid * mid - k.det);
-	k.out.radius = clamp(3.0 * sqrt(mid + sqrt(disc)), 0.5, 1024.0);
+	// cpu.footprint_brush (0071): where alpha falls to 1/255, no cap
+	k.out.radius = 0.0;
+	if (opacity * 255.0 > 1.0) { k.out.radius = sqrt(2.0 * log(255.0 * opacity) * max(k.c.x, k.c.z)); }
 
 	let ndc = k.clip.xy / k.clip.w;
 	let half = C.screen * 0.5;
@@ -165,7 +165,7 @@ fn project_full(sp: Train_Splat) -> Proj {
 
 	k.out.centre = vec2<f32>((ndc.x + 1.0) * half.x, (1.0 - ndc.y) * half.y);
 	k.out.opacity = opacity;
-	k.out.colour = vec4<f32>(sp.colour, 0.0);
+	k.out.colour = vec4<f32>(max(sp.colour, vec3<f32>(0.0)), 0.0); // 0072: Brush's draw clamp at 0
 	k.cull = VISIBLE;
 	return k;
 }
@@ -199,7 +199,7 @@ fn back(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 	let ga = blend_grads[b + 2u];
 	let gb = blend_grads[b + 3u];
 	let gc = blend_grads[b + 4u];
-	out.colour = vec3<f32>(blend_grads[b + 5u], blend_grads[b + 6u], blend_grads[b + 7u]);
+	out.colour = select(vec3<f32>(0.0), vec3<f32>(blend_grads[b + 5u], blend_grads[b + 6u], blend_grads[b + 7u]), sp.colour >= vec3<f32>(0.0)); // 0072: through the clamp at 0
 	// 0067: through the floor's factor; nothing through its clamp
 	let g_opacity = select(0.0, blend_grads[b + 8u], k.opac_open);
 	let o_raw = 1.0 / (1.0 + exp(-sp.opacity_logit));
@@ -395,6 +395,9 @@ train_check_splats :: proc(cloud: []cpu.Packed_Splat, step: int, allocator := co
 		s := cpu.train_splat_from_packed(cloud[i * step])
 		s.rot *= 0.5 + 0.5 * f64(i % 3)
 		if i % 2 == 0 do s.log_scale[i % 3] -= 4
+		// 0072: Brush's colour is free; a channel under 0 draws 0 and passes
+		// no gradient
+		if i % 7 == 3 do s.colour[i % 3] = -0.1
 		params[i] = train_splat_32(s)
 	}
 	return params
@@ -508,6 +511,11 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			visible += 1
 			gb := gs[i]
 			dc := max(abs(f64(gb.centre.x) - b.centre.x), abs(f64(gb.centre.y) - b.centre.y))
+			// 0071: with no 1024 px cap a splat by the camera can be visible
+			// with its centre many screens away, where f32's NDC keeps fewer
+			// bits: the centre is judged per half screen it lies away
+			sw, sh := f64(cam.screen.x), f64(cam.screen.y)
+			dc /= max(1, 2 * abs(b.centre.x - sw / 2) / sw, 2 * abs(b.centre.y - sh / 2) / sh)
 			cov :: proc(c: [3]f64) -> [3]f64 {
 				det := c[0] * c[2] - c[1] * c[1]
 				return {c[2] / det, -c[1] / det, c[0] / det}
@@ -517,7 +525,7 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			scale := max(cc[0], cc[2])
 			dv: f64
 			for k in 0 ..< 3 do dv = max(dv, abs(cg[k] - cc[k]) / scale)
-			dr := abs(f64(gb.radius) - b.radius) / b.radius
+			dr := abs(f64(gb.radius) - b.radius) / max(b.radius, 1) // 0071: 0 for a splat under 1/255; relative above a pixel
 			do_ := abs(f64(gb.opacity) - b.opacity)
 			worst_centre = max(worst_centre, dc)
 			worst_cov = max(worst_cov, dv)

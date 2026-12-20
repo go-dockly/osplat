@@ -1,4 +1,4 @@
-# Test fixture for photos.odin (owgpu needs no Python): python3 tools/photo_scene.py OUT
+# Test fixture for photos.odin (owgpu needs no Python): python3 tools/photo_scene.py OUT [sh [up]] [brush]
 #   ./splatview --colmap OUT/undistorted --train 0 OUT/scene.ply          about 46 dB
 #   ./splatview --colmap OUT/undistorted --train 0 OUT/scene_flipped.ply  about 20 dB
 # With a second argument sh: the splats carry view-dependent colour (SH degree
@@ -19,6 +19,13 @@ from PIL import Image
 out = sys.argv[1]
 with_sh = len(sys.argv) > 2 and sys.argv[2] == "sh"
 sh_up = with_sh and len(sys.argv) > 3 and sys.argv[3] == "up"
+# "brush" anywhere after OUT: the photos drawn by Brush's rules (0074), not
+# 3DGS's: each splat out to where its alpha falls to 1/255 (no 3 sigma
+# edge) and alpha capped at 0.999 (not 0.99). The default's hard 3 sigma
+# edge and 0.99 cap are what owgpu trained with before 0070 and 0071, so a
+# trainer with those rules fits the default fixture by construction.
+brush_rules = "brush" in sys.argv[2:]
+ALPHA_CAP = 0.999 if brush_rules else 0.99
 rng = np.random.default_rng(3)
 C0 = 0.28209479177387814
 W, H, F, CX, CY = 480, 270, 400.0, 241.0, 133.0
@@ -94,12 +101,13 @@ def render(R, t):
         det = cov[0,0]*cov[1,1] - cov[0,1]**2
         con = np.array([[cov[1,1], -cov[0,1]], [-cov[0,1], cov[0,0]]]) / det
         mid = 0.5*(cov[0,0]+cov[1,1]); r = 3*math.sqrt(mid + math.sqrt(max(0.1, mid*mid-det)))
+        if brush_rules: r = math.sqrt(2*math.log(255*opac[k])*max(cov[0,0], cov[1,1]))
         x0, x1 = max(0, int(math.ceil(u-r-0.5))), min(W-1, int(math.floor(u+r-0.5)))
         y0, y1 = max(0, int(math.ceil(v-r-0.5))), min(H-1, int(math.floor(v+r-0.5)))
         if x0 > x1 or y0 > y1: continue
         xs, ys = np.meshgrid(np.arange(x0, x1+1)+0.5-u, np.arange(y0, y1+1)+0.5-v)
         pw = -0.5*(con[0,0]*xs*xs + con[1,1]*ys*ys) - con[0,1]*xs*ys
-        a = np.minimum(0.99, opac[k]*np.exp(pw)); a[(pw > 0) | (a < 1/255)] = 0
+        a = np.minimum(ALPHA_CAP, opac[k]*np.exp(pw)); a[(pw > 0) | (a < 1/255)] = 0
         Tw = T[y0:y1+1, x0:x1+1]
         img[y0:y1+1, x0:x1+1] += (Tw*a)[..., None] * col[k]
         T[y0:y1+1, x0:x1+1] = Tw*(1-a)

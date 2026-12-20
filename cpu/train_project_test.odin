@@ -75,6 +75,8 @@ train_projection_is_project_splat :: proc(t: ^testing.T) {
 			want, wc := project_splat(p, cam)
 			got, gc := project_train(train_splat_from_packed(p), cam)
 			if wc != gc {
+				// 0071: the off-screen cull goes by each one's own footprint
+				if wc == .Off_Screen || gc == .Off_Screen do continue
 				cull_differ += 1
 				continue
 			}
@@ -86,7 +88,11 @@ train_projection_is_project_splat :: proc(t: ^testing.T) {
 			cg, cw := conic_to_cov(got.conic), conic_to_cov(w.conic)
 			big := max(cw[0], cw[2])
 			for k in 0 ..< 3 do worst_conic = max(worst_conic, abs(cg[k] - cw[k]) / big)
-			worst_radius = max(worst_radius, abs(got.radius - w.radius) / w.radius)
+			// 0071: training's radius is Brush's footprint of its covariance (as
+			// good as the viewer's, above) and opacity, not the viewer's 3σ
+			// (sandtable's, the default)
+			want_r := footprint_brush(cg[0], cg[2], got.opacity)
+			worst_radius = max(worst_radius, abs(got.radius - want_r) / max(want_r, 1))
 			testing.expect(t, abs(got.opacity - w.opacity) < 1e-6 && abs(got.colour.r - w.colour.r) + abs(got.colour.g - w.colour.g) + abs(got.colour.b - w.colour.b) < 1e-6, "opacity and colour as packed")
 		}
 		log.infof("%s: %d compared, culls differ %d; worst centre %.2g px, covariance %.2g, radius %.2g (relative)", CAMERA_NAMES[ci], compared, cull_differ, worst_centre, worst_conic, worst_radius)
@@ -362,10 +368,13 @@ train_projection_floor_folds :: proc(t: ^testing.T) {
 			compared += 1
 			av, bv := a, b
 			for j in 0 ..< BLEND_PARAMS do worst = max(worst, abs(([^]f64)(&av)[j] - ([^]f64)(&bv)[j]) / max(1, abs(([^]f64)(&av)[j])))
-			// the floor only widens and thins
+			// the floor only widens and thins (0071: the footprint can shrink
+			// with the opacity, the covariance cannot)
 			testing.expect(t, b.opacity <= train_sigmoid(s.opacity_logit))
 			n, _ := project_train(s, cam)
-			testing.expect(t, b.radius >= n.radius)
+			cb_, cn_ := conic_to_cov(b.conic), conic_to_cov(n.conic)
+			testing.expect(t, cb_[0] >= cn_[0] * (1 - 1e-9) && cb_[2] >= cn_[2] * (1 - 1e-9))
+			testing.expect(t, b.radius == footprint_brush(cb_[0], cb_[2], b.opacity) || abs(b.radius - footprint_brush(cb_[0], cb_[2], b.opacity)) < 1e-9 * max(b.radius, 1))
 		}
 	}
 	log.infof("floor folded: %d visible splats compared, worst relative %.1e", compared, worst)
@@ -376,4 +385,42 @@ train_projection_floor_folds :: proc(t: ^testing.T) {
 	a, _ := project_train(s, cam)
 	b, _ := project_train(s, cam, 0)
 	testing.expect(t, a == b)
+}
+
+// 0071, Brush's footprint: alpha falls to exactly 1/255 at its edge, about
+// 3.33 σ at opacity 1 (past the old 3σ, where alpha is still 1.1%), less for
+// the faint, nothing under 1/255, and no cap at 1024 px.
+@(test)
+footprint_brush_edge :: proc(t: ^testing.T) {
+	cov := 4.0 // σ 2 px
+	r := footprint_brush(cov, cov, 1)
+	testing.expectf(t, abs(r / 2 - math.sqrt(2 * math.ln(255.0))) < 1e-12 && r > 3 * 2, "opacity 1: %.4f σ", r / 2)
+	for o in ([]f64{1, 0.5, 0.05, 0.01}) {
+		e := footprint_brush(cov, cov, o)
+		alpha := o * math.exp(-0.5 * e * e / cov)
+		testing.expectf(t, abs(alpha * 255 - 1) < 1e-9, "opacity %v: alpha at the edge %.6f of 1/255", o, alpha * 255)
+	}
+	testing.expect(t, footprint_brush(cov, cov, 0.5 / 255) == 0 && footprint_brush(cov, cov, 1.0 / 255) == 0)
+	// the longer axis bounds the box; a huge splat is not cut at 1024 px
+	testing.expect(t, footprint_brush(1, 9, 1) == footprint_brush(9, 1, 1))
+	testing.expect(t, footprint_brush(1e6, 1e6, 1) > 3000)
+	// an opaque splat's tail past 3σ is drawn: a fragment at 3.2σ is kept
+	s := Blend_Splat{centre = {50, 50}, conic = {1 / cov, 0, 1 / cov}, opacity = 1, radius = footprint_brush(cov, cov, 1)}
+	_, kept := blend_fragment(s, {50 + 3.2 * 2, 50}, ALPHA_MAX_TRAIN)
+	testing.expect(t, kept)
+}
+
+// 0072: Brush's colour is free in training and drawn clamped at 0: a
+// channel under 0 draws 0 and passes no gradient, one at 0 or over passes it.
+@(test)
+train_projection_colour_clamp :: proc(t: ^testing.T) {
+	cam := test_cameras()[0]
+	s := random_train_splat(1, 0.05, 0.2, -1, 1)
+	s.pos = {0, 0, 0}
+	s.colour = {-0.2, 0, 1.4}
+	b, c := project_train(s, cam)
+	testing.expect(t, c == .Visible)
+	testing.expectf(t, b.colour == {0, 0, 1.4}, "drawn %v", b.colour)
+	g := project_train_backward(s, cam, {colour = {1, 2, 3}})
+	testing.expectf(t, g.colour == {0, 2, 3}, "gradient %v", g.colour)
 }

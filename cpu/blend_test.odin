@@ -42,6 +42,8 @@ blend_forward_is_the_viewer :: proc(t: ^testing.T) {
 		conic, radius := random_shape(0.7, 6)
 		c := [2]f32{rand.float32_range(-4, screen.x + 4), rand.float32_range(-4, screen.y + 4)}
 		opacity := u32(rand.int_max(256)) if i % 4 != 0 else 255
+		// the opaque on a pixel centre, where alpha passes the training clamp
+		if i % 4 == 0 do c = {f32(int(c.x)) + 0.5, f32(int(c.y)) + 0.5}
 		p = {
 			ndc    = {c.x / screen.x * 2 - 1, 1 - c.y / screen.y * 2},
 			conic  = {f32(conic[0]), f32(conic[1]), f32(conic[2])},
@@ -220,11 +222,12 @@ blend_gradients_background :: proc(t: ^testing.T) {
 	run_scenes(t, "background", 8, 5, 0.8, 4, 0.2, 0.7, {0.3, 0.6, 0.9})
 }
 
-// Near-opaque splats: alpha reaches the 0.99 clamp, which passes gradient to
-// colour only.
+// Near-opaque splats: alpha reaches the 0.999 clamp, which passes gradient to
+// colour only. Wide (σ 10 to 20 px), so that alpha passes 0.999 at a few
+// pixel centres round each splat's.
 @(test)
 blend_gradients_clamp :: proc(t: ^testing.T) {
-	clamped, _, _ := run_scenes(t, "clamp", 8, 5, 1, 4, 0.993, 1.0, {0.2, 0.2, 0.2})
+	clamped, _, _ := run_scenes(t, "clamp", 8, 5, 10, 20, 0.9995, 1.0, {0.2, 0.2, 0.2})
 	testing.expectf(t, clamped > 0, "clamp: no fragment was clamped (%d)", clamped)
 }
 
@@ -272,4 +275,32 @@ blend_lists_hold_every_kept_fragment :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, kept > 10000 && missing == 0 && outside == 0, "%d kept fragments, %d outside their splat's box, %d not in their pixel's list", kept, outside, missing)
+}
+
+// drawn, Brush's visible: a splat counts only where a fragment of it was
+// blended. Behind an opaque wall (every pixel's walk stops in it) and too
+// faint to reach 1/255 anywhere, it is not drawn, though no projection
+// culls it.
+@(test)
+blend_forward_drawn :: proc(t: ^testing.T) {
+	round := [3]f64{0.25, 0, 0.25} // σ 2 px
+	s := []Blend_Splat{
+		{centre = {8, 8}, conic = round, colour = {1, 0, 0}, opacity = 0.6, radius = 6},       // 0: far, behind the wall
+		{centre = {8, 8}, conic = {1e-5, 0, 1e-5}, colour = {0, 1, 0}, opacity = 1, radius = 30}, // 1 to 3: the wall, alpha at the cap everywhere
+		{centre = {8, 8}, conic = {1e-5, 0, 1e-5}, colour = {0, 0, 1}, opacity = 1, radius = 30},
+		{centre = {8, 8}, conic = {1e-5, 0, 1e-5}, colour = {0, 1, 1}, opacity = 1, radius = 30},
+		{centre = {4, 4}, conic = round, colour = {1, 1, 1}, opacity = 0.003, radius = 6},     // 4: too faint
+	}
+	order := []u32{0, 4, 1, 2, 3} // far to near
+	drawn := make([]bool, len(s), context.temp_allocator)
+	_, _ = blend_forward(s, order, 16, 16, {0, 0, 0}, ALPHA_MAX_TRAIN, context.temp_allocator, drawn)
+	// the wall's front layer draws everywhere; the walk stops inside the wall
+	// (where depends on the clamp), before the hidden splat
+	testing.expectf(t, !drawn[0] && drawn[3] && !drawn[4], "drawn %v: the hidden and the faint are not", drawn)
+	// in front of the wall the same splat draws
+	order2 := []u32{4, 1, 2, 3, 0}
+	drawn2 := make([]bool, len(s), context.temp_allocator)
+	_, _ = blend_forward(s, order2, 16, 16, {0, 0, 0}, ALPHA_MAX_TRAIN, context.temp_allocator, drawn2)
+	testing.expectf(t, drawn2[0] && !drawn2[4], "drawn %v: in front, it draws", drawn2)
+
 }

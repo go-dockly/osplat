@@ -10,7 +10,9 @@ package main
 //                   batches of 256: the viewer's fragment rule with alpha
 //                   clamped to alpha_max, the same stop at T < 1e-4; per
 //                   pixel the image, the final T and the pair index of the
-//                   last kept fragment
+//                   last kept fragment; per splat whether any of its
+//                   fragments was blended (drawn: Brush's visible, what its
+//                   noise and refine record go by)
 //   backward        the same tiles, each list back to front from the
 //                   farthest pixel's last fragment; a pixel joins at its own,
 //                   recovers T by dividing by 1 - alpha, keeps the colour
@@ -75,6 +77,7 @@ struct Train_Params {
 @group(0) @binding(7) var<storage, read> dl_dc: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read_write> grads: array<atomic<f32>>; // 9 per slot
 @group(0) @binding(9) var<storage, read_write> refine_step: array<atomic<f32>>; // 0062: per slot, this step's
+@group(0) @binding(10) var<storage, read_write> drawn: array<u32>; // per slot: 1 if the forward blended a fragment of it (cleared before)
 
 @compute @workgroup_size(256)
 fn from_projected(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -175,6 +178,7 @@ fn forward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocati
 				c += T * f.alpha * s.colour.rgb;
 				T *= 1.0 - f.alpha;
 				last = hi - 1u - k;
+				drawn[b_slot[k]] = 1u; // Brush's visible (rasterize.rs): it drew
 				if (T < 1e-4) {
 					done = true;
 					atomicAdd(&done_count, 1u);
@@ -293,6 +297,7 @@ Train_Blend :: struct {
 	dl_dc:     wgpu.Buffer,
 	grads:     wgpu.Buffer,
 	refine_step: wgpu.Buffer, // 0062: per slot, Brush's refine weight of the step (when refine_on)
+	drawn:     wgpu.Buffer, // per slot, u32: 1 if the forward blended a fragment of it (Brush's visible)
 	refine_on: bool,
 	module:    wgpu.ShaderModule,
 	from_projected, forward, backward: wgpu.ComputePipeline,
@@ -344,14 +349,15 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 	tb.image = wgpu.DeviceCreateBuffer(g.device, &{label = "train image", usage = {.Storage, .CopySrc}, size = px * 16})
 	tb.dl_dc = wgpu.DeviceCreateBuffer(g.device, &{label = "train dL/dC", usage = {.Storage, .CopyDst, .CopySrc}, size = px * 16})
 	tb.refine_step = wgpu.DeviceCreateBuffer(g.device, &{label = "train refine weight", usage = {.Storage, .CopyDst, .CopySrc}, size = max(n, 1) * 4})
+	tb.drawn = wgpu.DeviceCreateBuffer(g.device, &{label = "train drawn", usage = {.Storage, .CopyDst, .CopySrc}, size = max(n, 1) * 4})
 
 	tb.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_WGSL}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
 	}
-	entries := [10]wgpu.BindGroupLayoutEntry{
+	entries := [11]wgpu.BindGroupLayoutEntry{
 		buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .Storage), buf(3, .ReadOnlyStorage), buf(4, .ReadOnlyStorage),
-		buf(5, .Storage), buf(6, .Storage), buf(7, .ReadOnlyStorage), buf(8, .Storage), buf(9, .Storage),
+		buf(5, .Storage), buf(6, .Storage), buf(7, .ReadOnlyStorage), buf(8, .Storage), buf(9, .Storage), buf(10, .Storage),
 	}
 	tb.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "train", entryCount = len(entries), entries = &entries[0]})
 	tb.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "train", bindGroupLayoutCount = 1, bindGroupLayouts = &tb.bgl})
@@ -365,7 +371,7 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 		fmt.eprintln("train: no pipeline (the error is printed above)")
 		return tb, false
 	}
-	e := [10]wgpu.BindGroupEntry{
+	e := [11]wgpu.BindGroupEntry{
 		{binding = 0, buffer = tb.params, size = size_of(Train_Params)},
 		{binding = 1, buffer = on.projected, size = n * size_of(cpu.Projected)},
 		{binding = 2, buffer = on.splats, size = n * TRAIN_SPLAT_BYTES},
@@ -376,6 +382,7 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 		{binding = 7, buffer = tb.dl_dc, size = px * 16},
 		{binding = 8, buffer = on.grads, size = n * GRAD_FLOATS * 4},
 		{binding = 9, buffer = tb.refine_step, size = max(n, 1) * 4},
+		{binding = 10, buffer = tb.drawn, size = max(n, 1) * 4},
 	}
 	tb.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "train", layout = tb.bgl, entryCount = len(e), entries = &e[0]})
 	return tb, true
@@ -394,6 +401,7 @@ train_blend_set :: proc(g: ^Gpu, tb: ^Train_Blend, background: [3]f32, alpha_max
 // the backward, in one compute pass. dL/dC must be in tb.dl_dc.
 train_blend_encode :: proc(tb: ^Train_Blend, enc: wgpu.CommandEncoder) {
 	wgpu.CommandEncoderClearBuffer(enc, tb.grads, 0, u64(tb.n) * GRAD_FLOATS * 4)
+	wgpu.CommandEncoderClearBuffer(enc, tb.drawn, 0, max(u64(tb.n), 1) * 4)
 	pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "train blend"})
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, tb.group)
 	wgpu.ComputePassEncoderSetPipeline(pass, tb.from_projected)
@@ -413,7 +421,7 @@ train_blend_destroy :: proc(tb: ^Train_Blend) {
 	if tb.pl != nil do wgpu.PipelineLayoutRelease(tb.pl)
 	if tb.bgl != nil do wgpu.BindGroupLayoutRelease(tb.bgl)
 	if tb.module != nil do wgpu.ShaderModuleRelease(tb.module)
-	for b in ([]wgpu.Buffer{tb.params, tb.pixels, tb.image, tb.dl_dc, tb.refine_step}) do release_buffer(b)
+	for b in ([]wgpu.Buffer{tb.params, tb.pixels, tb.image, tb.dl_dc, tb.refine_step, tb.drawn}) do release_buffer(b)
 	if tb.owns do for b in ([]wgpu.Buffer{tb.splats, tb.grads}) do release_buffer(b)
 	tb^ = {}
 }
@@ -438,7 +446,7 @@ TRAIN_BAD_SHARE :: 2e-3          // splats allowed over it
 //           difference relative to the larger of the CPU's value and a
 //           thousandth of the group's largest; the share of splats over
 //           1e-2 and each group's relative L2 error over all splats
-// alpha_max: training's 0.99 by default; the synthetic scene's splats stay
+// alpha_max: training's 0.999 by default; the synthetic scene's splats stay
 // under it, so one view uses less to reach the clamp.
 train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, alpha_max := f32(cpu.ALPHA_MAX_TRAIN)) -> bool {
 	tb, ok := train_blend_init(g, p, tl)

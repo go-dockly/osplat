@@ -122,6 +122,7 @@ TRAIN_SH_STEP_WGSL :: `
 @group(0) @binding(5) var<storage, read_write> grads: array<Train_Splat>;
 @group(0) @binding(6) var<storage, read> sh: array<f32>;
 @group(0) @binding(7) var<storage, read_write> sh_grads: array<f32>;
+@group(0) @binding(9) var<storage, read> blend_grads: array<f32>; // 0072: the blend's 9 per splat; dL/dcolour drawn at 5..7
 
 // camera to splat; the eye is -Rᵀ t (cpu.camera_eye)
 fn dir(p: vec3<f32>) -> vec3<f32> {
@@ -161,7 +162,10 @@ fn sh_back(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 	}
 	let b = basis(dir(params[i].pos), U.degree);
 	let c = pre_clamp(i, b, k);
-	let g = grads[i].colour * select(vec3<f32>(0.0), vec3<f32>(1.0), c > vec3<f32>(0.0));
+	// 0072: from the blend's, not grads: the projection's back masks the
+	// colour by the base alone (its draw clamp at 0), the SH's by base + bands
+	let gc = vec3<f32>(blend_grads[i * 9u + 5u], blend_grads[i * 9u + 6u], blend_grads[i * 9u + 7u]);
+	let g = gc * select(vec3<f32>(0.0), vec3<f32>(1.0), c > vec3<f32>(0.0));
 	grads[i].colour = g;
 	for (var j = 0u; j < 15u; j++) {
 		let w = select(0.0, b[j], j < k);
@@ -225,7 +229,7 @@ fn sh_adam_mini(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
 	let mb = U.beta1 * vec3<f32>(sh_v[a + 1u], sh_v[a + 2u], sh_v[a + 3u]) + U.one_minus_beta1 * gb;
 	sh_v[a + 1u] = mb.x; sh_v[a + 2u] = mb.y; sh_v[a + 3u] = mb.z;
 	var p = params[i];
-	p.colour = clamp(p.colour - U.lr_base * (mb / U.bc1) / denom, vec3<f32>(0.0), vec3<f32>(1.0));
+	p.colour = p.colour - U.lr_base * (mb / U.bc1) / denom; // 0072: unclamped, as Brush's DC (the forward clamps the colour drawn at 0)
 	params[i] = p;
 	for (var j = 0u; j < r; j++) {
 		let g = sh_grads[a + j];
@@ -305,7 +309,7 @@ train_sh_init :: proc(g: ^Gpu, tp: ^Train_Project, degree: int) -> (s: Train_Sh,
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
 	}
-	se := [8]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .Uniform), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .ReadOnlyStorage), buf(5, .Storage), buf(6, .ReadOnlyStorage), buf(7, .Storage)}
+	se := [9]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .Uniform), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .ReadOnlyStorage), buf(5, .Storage), buf(6, .ReadOnlyStorage), buf(7, .Storage), buf(9, .ReadOnlyStorage)}
 	s.step_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "sh step", entryCount = len(se), entries = &se[0]})
 	s.step_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "sh step", bindGroupLayoutCount = 1, bindGroupLayouts = &s.step_bgl})
 	ae := [9]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .Storage), buf(3, .ReadOnlyStorage), buf(4, .Storage), buf(5, .Storage), buf(6, .ReadOnlyStorage), buf(7, .Storage), buf(8, .ReadOnlyStorage)}
@@ -321,7 +325,7 @@ train_sh_init :: proc(g: ^Gpu, tp: ^Train_Project, degree: int) -> (s: Train_Sh,
 		return s, false
 	}
 	nn := u64(s.n)
-	sg := [8]wgpu.BindGroupEntry{
+	sg := [9]wgpu.BindGroupEntry{
 		{binding = 0, buffer = s.uniform, size = size_of(Sh_Params)},
 		{binding = 1, buffer = tp.camera, size = size_of(Train_Camera)},
 		{binding = 2, buffer = tp.params, size = nn * 64},
@@ -330,6 +334,7 @@ train_sh_init :: proc(g: ^Gpu, tp: ^Train_Project, degree: int) -> (s: Train_Sh,
 		{binding = 5, buffer = tp.grads, size = nn * 64},
 		{binding = 6, buffer = s.sh, size = size},
 		{binding = 7, buffer = s.grads, size = size},
+		{binding = 9, buffer = tp.blend_grads, size = nn * GRAD_FLOATS * 4},
 	}
 	s.step_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "sh step", layout = s.step_bgl, entryCount = len(sg), entries = &sg[0]})
 	train_sh_adam_group(g, &s)
@@ -542,6 +547,10 @@ train_sh_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Came
 	params := make([]Train_Splat_32, n)
 	defer delete(params)
 	for i in 0 ..< n do params[i] = train_splat_32(cpu.train_splat_from_packed(cloud[i]))
+	// 0072: Brush's colour is free: every fifth base colour a little under
+	// 0, where the projection's draw clamp stops its gradient but base + SH
+	// can still be over 0 and pass it
+	for i := 0; i < n; i += 5 do params[i].colour = {-0.05, -0.05, -0.05}
 	wgpu.QueueWriteBuffer(g.queue, tp.params, 0, raw_data(params), uint(n * 64))
 	train_project_set_camera(g, &tp, cam)
 	s, oks := train_sh_init(g, &tp, 3)

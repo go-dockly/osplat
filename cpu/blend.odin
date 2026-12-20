@@ -13,10 +13,13 @@ package cpu
 //   fragment is blended, unlike 3DGS, which drops it);
 //   the background is added at the end: C + T · background.
 // With alpha_max = 1 this is the viewer's draw (blend_forward_is_the_viewer).
-// Training uses ALPHA_MAX_TRAIN = 0.99, as 3DGS does: the backward recovers
-// each fragment's T by dividing by 1 - alpha, which alpha = 1 (opacity 255
-// at a splat's centre) would make a division by zero. A clamped alpha is a
-// constant: no gradient flows through it to opacity, conic or centre.
+// Training uses ALPHA_MAX_TRAIN = 0.999, Brush's cap (kernels/rasterize.rs,
+// 0070; 3DGS's is 0.99): the backward recovers each fragment's T by dividing
+// by 1 - alpha, which alpha = 1 (opacity 255 at a splat's centre) would make
+// a division by zero. A clamped alpha is a constant: no gradient flows
+// through it to opacity, conic or centre. At 0.99 an opaque layer still lets
+// 1% of what is behind through, at 0.999 a tenth of that: a surface needs
+// fewer layers to hide the background and the splats behind it.
 //
 // The backward walks each pixel back to front from its last kept fragment.
 // With T_i the transmittance in front of fragment i and acc_i the colour
@@ -38,7 +41,7 @@ package cpu
 
 import "core:math"
 
-ALPHA_MAX_TRAIN :: 0.99
+ALPHA_MAX_TRAIN :: 0.999
 BLEND_ALPHA_MIN :: 1.0 / 255.0 // tiles.odin's fragment cut
 BLEND_T_STOP :: 1e-4 // tiles.odin's opaque test
 
@@ -168,8 +171,10 @@ blend_list_at :: proc(l: Blend_Lists, x, y: int) -> []u32 {
 
 // `order`: indices into `splats`, far to near, as for raster_reference.
 // Returns the image (row-major, y down, with the background) and what the
-// backward needs per pixel.
-blend_forward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background: [3]f64, alpha_max: f64, allocator := context.allocator) -> (image: [][3]f64, pixels: []Blend_Pixel) {
+// backward needs per pixel. drawn (optional, per slot, set not cleared):
+// true where a fragment of the splat was blended, Brush's visible
+// (rasterize.rs), which its noise and refine record go by.
+blend_forward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background: [3]f64, alpha_max: f64, allocator := context.allocator, drawn: []bool = nil) -> (image: [][3]f64, pixels: []Blend_Pixel) {
 	image = make([][3]f64, w * h, allocator)
 	pixels = make([]Blend_Pixel, w * h, allocator)
 	lists := blend_lists(splats, order, w, h, context.temp_allocator)
@@ -185,6 +190,8 @@ blend_forward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background
 			c += T * f.alpha * s.colour
 			T *= 1 - f.alpha
 			last = k + 1
+			if drawn != nil do drawn[slot] = true
+
 			if T < BLEND_T_STOP do break
 		}
 		image[y * w + x] = c + T * background

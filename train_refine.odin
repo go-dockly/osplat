@@ -7,7 +7,8 @@ package main
 // before the backward); after the projection's backward, `gather` folds the
 // step into the record, per splat a vec4:
 //   x  the most one step gave (Brush's refine_weight_norm: a max, not a sum)
-//   y  the steps whose view did not cull it (vis_weight)
+//   y  the steps whose forward drew it: blended a fragment of it
+//      (tb.drawn; Brush's vis_weight, from its rasteriser's visible)
 //   z  the most of its on-screen extent over the image's (max_screen_size)
 // for the live splats the view sees. A refine reads it and clears it
 // (train_refine_reset).
@@ -41,6 +42,7 @@ struct Splat {
 @group(0) @binding(2) var<storage, read> splats: array<Splat>;
 @group(0) @binding(3) var<storage, read> refine_step: array<f32>;
 @group(0) @binding(4) var<storage, read_write> record: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> drawn: array<u32>;
 
 @compute @workgroup_size(256)
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -52,7 +54,7 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
 	var w = refine_step[i];
 	if ((bitcast<u32>(w) & 0x7f800000u) == 0x7f800000u || !(w >= 0.0)) { w = 0.0; }
 	r.x = max(r.x, min(w, 1e32));
-	r.y += 1.0;
+	if (drawn[i] != 0u) { r.y += 1.0; }
 	// cpu.brush_screen_extent
 	let s = splats[i];
 	let a = s.conic.x;
@@ -86,7 +88,7 @@ train_refine_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu) -> (r: Train_Refine, ok:
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
 	}
-	entries := [5]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .ReadOnlyStorage), buf(3, .ReadOnlyStorage), buf(4, .Storage)}
+	entries := [6]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .ReadOnlyStorage), buf(3, .ReadOnlyStorage), buf(4, .Storage), buf(5, .ReadOnlyStorage)}
 	r.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "refine", entryCount = len(entries), entries = &entries[0]})
 	r.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "refine", bindGroupLayoutCount = 1, bindGroupLayouts = &r.bgl})
 	r.gather = wgpu.DeviceCreateComputePipeline(g.device, &{label = "refine gather", layout = r.pl, compute = {module = r.module, entryPoint = "gather"}})
@@ -94,12 +96,14 @@ train_refine_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu) -> (r: Train_Refine, ok:
 		fmt.eprintln("refine: no pipeline (the error is printed above)")
 		return r, false
 	}
-	e := [5]wgpu.BindGroupEntry{
+	e := [6]wgpu.BindGroupEntry{
 		{binding = 0, buffer = st.tp.camera, size = size_of(Train_Camera)},
 		{binding = 1, buffer = st.tp.culls, size = nn * 4},
 		{binding = 2, buffer = st.tp.splats, size = nn * TRAIN_SPLAT_BYTES},
 		{binding = 3, buffer = st.tb.refine_step, size = max(nn, 1) * 4},
 		{binding = 4, buffer = r.record, size = max(nn, 1) * 16},
+		{binding = 5, buffer = st.tb.drawn, size = max(nn, 1) * 4},
+
 	}
 	r.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "refine", layout = r.bgl, entryCount = len(e), entries = &e[0]})
 	st.tb.refine_on = true

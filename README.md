@@ -32,7 +32,7 @@ On Linux (the development sandbox): build Odin at the same commit (it needs `llv
 
 ```
 odin build . -out:splatview -o:speed                 # after every change; -define:WGPU_DEBUG=true reports validation errors in full
-odin test cpu && odin test spz                       # 113 + 3 tests, no GPU
+odin test cpu && odin test spz                       # 118 + 3 tests, no GPU
 ./splatview cloud.ply                                # view a .ply or .spz
 ./splatview --help                                   # every flag
 ```
@@ -58,7 +58,7 @@ A frame is five compute passes over storage buffers, nothing read back between t
 
 | Pass | Does | Time |
 |---|---|---|
-| Project (`project.odin`) | sandtable's vertex-shader maths per splat (+0.3 px², 3σ), its culls, survivors appended | 2.9 ms |
+| Project (`project.odin`) | sandtable's vertex-shader maths per splat (+0.3 px², 3σ; `--footprint brush`: to alpha 1/255, no cap, as training), its culls, survivors appended | 2.9 ms |
 | Depth sort (`sort.odin`) | 16-bit log-depth keys, stable LSD radix sort, 4-bit digits (wgpu offers no subgroups on the M4 Pro) | 4.9 ms |
 | Bin (`tiles.odin`) | one (tile, splat) pair for each 16 x 16 tile a splat's box of kept pixels touches | 7.5 ms |
 | Tile sort | the same radix sort on the tile number | 7.1 ms |
@@ -82,7 +82,7 @@ The training chain runs on the GPU in f32, and each stage has a CPU reference in
 | Stage | Files | Does |
 |---|---|---|
 | Projection | `train_proj.odin`, `cpu/train_project.odin` | parameters (position, log scale, quaternion, opacity logit, colour) to 2D splats and back, the gradient through every term but the culls |
-| Blend | `train.odin`, `cpu/blend.odin` | forward and backward on the tile lists, alpha clamped to 0.99, an f32 `atomicAdd` per fragment |
+| Blend | `train.odin`, `cpu/blend.odin` | forward and backward on the tile lists, alpha clamped to 0.999 (Brush's, 0070), an f32 `atomicAdd` per fragment; per splat whether it drew (0069) |
 | Step | `train_step.odin`, `cpu/train_step.odin` | project, compact by a scan (so the order is the CPU's), depth sort, bin, tile sort, forward, backward, project back: eight timed passes |
 | Loss and Adam | `train_fit.odin`, `cpu/loss.odin` | 0.8 L1 + 0.2 (1 − SSIM) as 3DGS; torch's Adam, a per-splat frozen mask, a live count |
 | SH | `train_sh.odin`, `cpu/sh_train.odin` | `--sh-degree N`: view-dependent colour trained beside the base colour, baked into it at export (sandtable draws base colour only) |
@@ -110,7 +110,13 @@ A step at 2.03 M splats takes 36 ms in the orbit view: forward 9.7, backward 18.
 | Default | Brush's recipe for `--from-points` | 0066 |
 | 3D filter | Mip-Splatting's scale floor, see below | 0067 |
 | Bake repair | owgpu's own: after the SH bake, `--bake-repair N` steps on base colour and opacity, see below | 0068 |
-| Not ported | the 0.999 alpha cap, LPIPS (off by default in Brush) | |
+| Visible | the splats the forward drew a fragment of (its rasteriser's), not the unculled: what the noise moves and the refine record counts as seen | 0069 |
+| Alpha cap | 0.999 a fragment (3DGS's 0.99 before) | 0070 |
+| Footprint | where alpha falls to 1/255, about 3.33σ at opacity 1, no 1024 px cap (3σ capped before); the viewer keeps sandtable's unless `--footprint brush` | 0071 |
+| Colour | Adam-mini over the three channels at SH degree 0 too; the colour free, drawn clamped at 0, clamped to [0, 1] at export (to [0, 1] after every step before) | 0072 |
+| From a capture | a `.ply` capture trains from its f32 fields and, with `--sh-degree`, its SH (the 8-bit packing, no SH before) | 0073 |
+| Clip planes | not ported: training culls past the far plane, Brush does not. The log's `clip planes` line counts what it culls of the trained splats | 0074 |
+| Not ported | LPIPS (off by default in Brush); Brush drops the fragment that would take a pixel below T 1e-4, owgpu blends it | |
 
 **The 3D filter** (0067, `--min-scale-factor`, default 0.1). Each splat gets a floor in world units: √0.1 = 0.32 of a pixel at the nearest training camera, its distance over the focal at the photos' native size. The floor widens each axis to √(s² + f²) and thins the opacity by Π s / √(s² + f²) to keep the splat's energy, so a needle smaller than a pixel from every camera becomes a faint pixel-sized splat that does not alias. It is a constant to training and lives in the parameters' spare float after the log scale. There is none before the first refine. Each refine folds the floor into the scale and opacity, refines, and takes it again from the new positions, up to 90% of the run. From then on the last floor stays folded in. Folding and taking it again compounds the floor, as in Brush. The exported files and checkpoints have it folded in: plain splats that draw the same. The refine log prints the floor's quantiles and how many splats it widens by 10% or more, or thins to half their opacity.
 
@@ -150,7 +156,7 @@ The tile pair capacity is 6 a splat of the cap. Home's photos want about 3, but 
 | `colmap` | with `--colmap`: COLMAP's points through our cameras against where COLMAP saw them |
 | `all` | all but `colmap` |
 
-Test data that may be shared: `samples/hornedlizard.spz` and `samples/racoonfamily.spz` from [nianticlabs/spz](https://github.com/nianticlabs/spz) (MIT), `odin run tools/synth -- OUT.ply N` for a synthetic scene of any size, and `python3 tools/photo_scene.py OUT [sh [up]]` for a COLMAP model with photos. The home capture and its photos stay off every repo.
+Test data that may be shared: `samples/hornedlizard.spz` and `samples/racoonfamily.spz` from [nianticlabs/spz](https://github.com/nianticlabs/spz) (MIT), `odin run tools/synth -- OUT.ply N` for a synthetic scene of any size, and `python3 tools/photo_scene.py OUT [sh [up]] [brush]` for a COLMAP model with photos (`brush`: drawn by Brush's footprint and alpha cap instead of 3DGS's 3σ and 0.99, which favour owgpu's rules before 0070 and 0071). The home capture and its photos stay off every repo.
 
 ## Code
 

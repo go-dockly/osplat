@@ -1,5 +1,6 @@
 package cpu
 
+import "core:fmt"
 import "core:math"
 import "core:math/rand"
 import "core:os"
@@ -69,4 +70,79 @@ train_views_frame_the_centre :: proc(t: ^testing.T) {
 		ndc := c.xyz / c.w
 		testing.expectf(t, abs(ndc.x) < 0.2 && abs(ndc.y) < 0.2 && ndc.z > 0 && ndc.z < 1, "view %d (%s): centre at %v", i, names[i], ndc)
 	}
+}
+
+// 0073: a coefficient of the file's frame (RDF) times SH_RDF_TO_RUB is the
+// same colour in training's (RUB): sh_colour on the file's against
+// sh_train_colour on the converted, at random directions, every degree.
+@(test)
+train_capture_sh_frame :: proc(t: ^testing.T) {
+	rng := rand.create(73)
+	context.random_generator = rand.default_random_generator(&rng)
+	worst: f64
+	for degree in 1 ..= 3 {
+		coeffs := sh_train_coeffs(degree)
+		for _ in 0 ..< 200 {
+			file := make([]f32, 3 * coeffs, context.temp_allocator)
+			for &v in file do v = rand.float32_range(-0.3, 0.3)
+			dc := [3]f32{2, 2, 2} // well above 0: no clamp
+			d := [3]f32{rand.float32_range(-1, 1), rand.float32_range(-1, 1), rand.float32_range(-1, 1)}
+			d /= math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+			want := sh_colour(degree, coeffs, dc, file, d)
+			rub := make([]f32, SH_TRAIN_FLOATS, context.temp_allocator)
+			sh_rest_rdf_to_rub(file, coeffs, rub)
+			r64 := make([]f64, SH_TRAIN_FLOATS, context.temp_allocator)
+			for v, i in rub do r64[i] = f64(v)
+			base: [3]f64
+			for c in 0 ..< 3 do base[c] = 0.5 + SH_C0_64 * f64(dc[c])
+			got, _ := sh_train_colour(base, r64, {f64(d.x), -f64(d.y), -f64(d.z)}, degree)
+			for c in 0 ..< 3 do worst = max(worst, abs(got[c] - f64(want[c])))
+		}
+	}
+	testing.expectf(t, worst < 1e-5, "RDF to RUB: worst colour %.2g off", worst)
+}
+
+// 0073: load_ply_train keeps what load_ply keeps, in its order, with the
+// file's f32 values (not 8-bit colour and opacity, f16 scale and rotation,
+// or the packing's scale clamp), and the SH in training's layout.
+@(test)
+train_capture_load :: proc(t: ^testing.T) {
+	props := make([dynamic]string, context.temp_allocator)
+	append(&props, "float x", "float y", "float z", "float f_dc_0", "float f_dc_1", "float f_dc_2")
+	for k in 0 ..< 45 do append(&props, fmt.tprintf("float f_rest_%d", k))
+	append(&props, "float opacity", "float scale_0", "float scale_1", "float scale_2", "float rot_0", "float rot_1", "float rot_2", "float rot_3")
+	rec :: proc(pos: [3]f64, dc: f64, rest0: f64, opacity: f64, scale: f64) -> []f64 {
+		r := make([dynamic]f64, context.temp_allocator)
+		append(&r, pos[0], pos[1], pos[2], dc, dc + 0.001, dc + 0.002)
+		for k in 0 ..< 45 do append(&r, rest0 + f64(k) * 0.01)
+		append(&r, opacity, scale, scale, scale, 0.9, 0.1, 0.2, 0.3)
+		return r[:]
+	}
+	records := [][]f64{
+		rec({1, 2, 3}, 0.123456, 0.05, 1.234567, -2.5),
+		rec({0, 0, 0}, 0, 0, -9, -2), // under 1/255: dropped
+		rec({-4, 5, -6}, -0.7, -0.2, 3, -13.5), // past pack_splat's scale clamp
+	}
+	data := make_ply(props[:], records)
+	path := fmt.tprintf("%s/owgpu_test_capture.ply", os.temp_directory(context.temp_allocator) or_else "/tmp")
+	testing.expect(t, os.write_entire_file(path, data) == nil)
+	packed, _, perr, _ := load_ply(path, context.temp_allocator)
+	c, err := load_ply_train(path, context.temp_allocator)
+	testing.expect(t, perr == .None && err == "", err)
+	testing.expectf(t, len(c.splats) == len(packed) && len(c.splats) == 2 && c.degree == 3 && len(c.rest) == 2 * SH_TRAIN_FLOATS, "%d splats (%d packed), degree %d", len(c.splats), len(packed), c.degree)
+	s := c.splats[0]
+	testing.expectf(t, abs(s.colour[0] - (0.5 + SH_C0_64 * f64(f32(0.123456)))) < 1e-12, "colour %v: the f32, not 8 bits", s.colour)
+	testing.expect(t, abs(s.opacity_logit - f64(f32(1.234567))) < 1e-12)
+	testing.expect(t, s.pos == {1, -2, -3})
+	testing.expect(t, s.rot == {f64(f32(0.1)), -f64(f32(0.2)), -f64(f32(0.3)), f64(f32(0.9))})
+	testing.expect(t, c.splats[1].log_scale[0] == -13.5) // pack_splat would hold it at -12
+	// f_rest_k of channel c is file[c * 15 + k]: here 0.05 + 0.01 (c 15 + k);
+	// training's rest[3 k + c] in RUB carries its sign
+	for k in 0 ..< 15 do for ch in 0 ..< 3 {
+		want := SH_RDF_TO_RUB[k] * f32(0.05 + 0.01 * f64(ch * 15 + k))
+		testing.expectf(t, abs(c.rest[3 * k + ch] - want) < 1e-6, "rest k %d c %d: %v, want %v", k, ch, c.rest[3 * k + ch], want)
+	}
+	// the round trip back through the packing agrees with load_ply's
+	p, _ := pack_splat(raw_from_train(s))
+	testing.expect(t, p.rgba == packed[0].rgba)
 }

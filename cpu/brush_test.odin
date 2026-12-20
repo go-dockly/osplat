@@ -198,6 +198,14 @@ brush_record_steps :: proc(t: ^testing.T) {
 	testing.expectf(t, r.weight[3] == 0 && r.weight[4] == 1e32, "not finite and huge: %v", r.weight)
 	testing.expectf(t, r.seen[0] == 2 && r.seen[2] == 0 && r.weight[2] == 0 && r.extent[2] == 0, "culled: %v %v %v", r.seen, r.weight, r.extent)
 	testing.expectf(t, r.extent[0] == 0.3 && r.extent[1] == 0.5, "extent %v: a max", r.extent)
+	// not culled but never drawn (hidden, or too faint): its extent counts,
+	// it is not seen (Brush's vis_weight is the rasteriser's visible)
+	q := brush_record_make(2, context.temp_allocator)
+	drawn := []bool{true, false}
+	brush_record_gather(&q, {1, 0}, {0.2, 0.4}, {true, true}, drawn)
+	brush_record_gather(&q, {1, 0}, {0.2, 0.4}, {true, true}, drawn)
+	testing.expectf(t, q.seen[0] == 2 && q.seen[1] == 0 && q.extent[1] == 0.4, "drawn: seen %v, extent %v", q.seen, q.extent)
+
 }
 
 @(private = "file")

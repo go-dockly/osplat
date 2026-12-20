@@ -13,6 +13,7 @@ package cpu
 //        fx = proj[0][0] · width / 2, fy = proj[1][1] · height / 2
 //   cov = J Σv Jᵀ + 0.3 px² on the diagonal (the low-pass filter)
 //   conic = cov⁻¹; radius = 3 · sqrt(largest eigenvalue), clamped to 0.5..1024 px
+//   (or with --footprint brush, footprint_brush: see Footprint)
 // It is culled behind the camera (z ≥ -1e-4 or clip w ≤ 0). The GPU's fixed
 // function then clips every quad whose depth is outside near..far (one depth
 // per quad) and the rest of a quad that is off screen; the project pass does
@@ -96,9 +97,15 @@ project_splat :: proc(p: Packed_Splat, cam: Project_Camera, cull_off_screen := t
 	inv := 1 / det
 	out.conic = {c11 * inv, -c01 * inv, c00 * inv}
 
-	mid := 0.5 * (c00 + c11)
-	disc := max(0, mid * mid - det)
-	radius := clamp(3 * math.sqrt(mid + math.sqrt(disc)), 0.5, 1024)
+	radius: f32
+	switch footprint {
+	case .Sandtable:
+		mid := 0.5 * (c00 + c11)
+		disc := max(0, mid * mid - det)
+		radius = clamp(3 * math.sqrt(mid + math.sqrt(disc)), 0.5, 1024)
+	case .Brush:
+		radius = f32(footprint_brush(f64(c00), f64(c11), f64(p.rgba >> 24) / 255))
+	}
 
 	out.ndc = {clip.x / clip.w, clip.y / clip.w}
 	// Off screen: the quad's pixel square misses the target (and its
@@ -112,6 +119,29 @@ project_splat :: proc(p: Packed_Splat, cam: Project_Camera, cull_off_screen := t
 	out.rgba = p.rgba
 	out.depth = depth
 	return out, .Visible
+}
+
+// Which footprint the viewer's project pass gives a splat (--footprint,
+// 0071), set once at start-up; training always uses Brush's.
+//   Sandtable  sandtable's vertex shader: 3 sqrt(the largest eigenvalue),
+//              clamped to 0.5..1024 px. The game draws this
+//   Brush      footprint_brush, from the splat's 8-bit opacity: how Brush
+//              (and training, since 0071) draws it
+Footprint :: enum u32 {
+	Sandtable,
+	Brush,
+}
+footprint: Footprint
+
+// Brush's footprint (kernels/helpers.rs, compute_bbox_extent and
+// project_forward's cull): the half extents of the box where a splat's alpha,
+// opacity exp(-½ dᵀ cov⁻¹ d), stays at or above 1/255 are sqrt(2 ln(255
+// opacity) cov_xx) and sqrt(2 ln(255 opacity) cov_yy); the larger, so the
+// quad's square holds the ellipse. About 3.33 σ at opacity 1, less for the
+// faint; no cap. 0 if the splat reaches 1/255 nowhere.
+footprint_brush :: proc(cov_xx, cov_yy, opacity: f64) -> f64 {
+	if !(opacity * 255 > 1) do return 0
+	return math.sqrt(2 * math.ln(255 * opacity) * max(cov_xx, cov_yy))
 }
 
 @(private = "file")

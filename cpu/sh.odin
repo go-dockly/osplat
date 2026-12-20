@@ -32,7 +32,7 @@ Sh_Set :: struct {
 // Each f_rest_k's offset in a record, k = 0 .. count-1, from the header
 // text. Brush lists them in text order (f_rest_0, f_rest_1, f_rest_10, ...):
 // a value belongs to the k in its name, wherever it sits.
-@(private = "file")
+@(private = "package")
 find_f_rest :: proc(head: []u8, data_offset: int) -> (offsets: []int, err: string) {
 	text := string(head[:data_offset])
 	in_vertex := false

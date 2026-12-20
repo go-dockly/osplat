@@ -51,6 +51,7 @@ struct Params {
 	cut_heights: u32, // 1: y must lie in cut_y (bottom, top)
 	cut_y: vec2<f32>,
 	cut_contain: u32, // 1: the splat's visible extent must fit, not just its centre
+	footprint: u32,   // cpu.Footprint: 0 sandtable's 3σ, 1 Brush's (0071)
 }
 
 struct Projected {
@@ -186,9 +187,17 @@ fn project_one(s: Splat, cull_screen: bool) -> Result {
 	if (det < 1e-6) { det = 1e-6; }
 	let inv = 1.0 / det;
 
-	let mid = 0.5 * (c00 + c11);
-	let disc = max(0.0, mid*mid - det);
-	let radius = clamp(3.0 * sqrt(mid + sqrt(disc)), 0.5, 1024.0);
+	var radius: f32;
+	if (P.footprint == 0u) {
+		let mid = 0.5 * (c00 + c11);
+		let disc = max(0.0, mid*mid - det);
+		radius = clamp(3.0 * sqrt(mid + sqrt(disc)), 0.5, 1024.0);
+	} else {
+		// cpu.footprint_brush (--footprint brush, 0071)
+		let o = f32(s.rgba >> 24u) / 255.0;
+		radius = 0.0;
+		if (o * 255.0 > 1.0) { radius = sqrt(2.0 * log(255.0 * o) * max(c00, c11)); }
+	}
 
 	let ndc = clip.xy / clip.w;
 	let half = P.screen * 0.5;
@@ -292,7 +301,8 @@ Project_Params :: struct {
 	cut_heights:   u32,
 	cut_y:         [2]f32,
 	cut_contain:   u32,
-	_pad:          [3]u32,
+	footprint:     u32, // cpu.footprint
+	_pad:          [2]u32,
 }
 #assert(size_of(Project_Params) == 224)
 
@@ -405,6 +415,7 @@ project_set_camera :: proc(g: ^Gpu, p: ^Project, cam: cpu.Project_Camera, write_
 		cut_heights = u32(cam.cut.heights),
 		cut_y     = {cam.cut.bottom, cam.cut.top},
 		cut_contain = u32(cam.cut.contain),
+		footprint = u32(cpu.footprint),
 	}
 	params.cut_u, params.cut_v = cpu.cut_axes(cam.cut.angle)
 	wgpu.QueueWriteBuffer(g.queue, p.params, 0, &params, size_of(params))
@@ -701,7 +712,7 @@ project_check :: proc(g: ^Gpu, p: ^Project, cloud: []cpu.Packed_Splat, cams: []c
 			w := got[i]
 			e.ndc = max(e.ndc, f64(abs(w.ndc.x - want.ndc.x)), f64(abs(w.ndc.y - want.ndc.y)))
 			e.depth = max(e.depth, f64(abs(w.depth - want.depth)))
-			rr := f64(abs(w.radius - want.radius) / want.radius)
+			rr := f64(abs(w.radius - want.radius) / max(want.radius, 1)) // 0071: Brush's footprint can be 0
 			e.radius = max(e.radius, rr)
 			cn := max(abs(want.conic[0]), abs(want.conic[2]))
 			cr: f64

@@ -4,17 +4,123 @@ package cpu
 // and the trained splats written back as a 3DGS .ply (SH degree 0), which
 // load_ply and ospz read like any capture.
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:strings"
 
+// 0073: a capture's splats as training starts from them, from the .ply's f32
+// fields and not the viewer's packing (8-bit colour and opacity, 16-bit scale
+// and rotation, no SH). One per record load_ply keeps (pack_splat's rule), in
+// its order. Its view-dependent colour, if it has f_rest, comes in rest:
+// SH_TRAIN_FLOATS a splat in training's layout (coefficient by coefficient,
+// rest[3 k + c]) and frame (sh_train's basis in RUB: sh_rest_rdf_to_rub).
+Train_Capture :: struct {
+	splats: []Train_Splat,
+	degree: int,   // of the file's SH: 0 (none) to 3
+	rest:   []f32, // SH_TRAIN_FLOATS a splat; nil if degree 0
+}
+
+// The sign each of the 15 basis functions (sh_basis64's order) takes under
+// RDF -> RUB, (x, y, z) -> (x, -y, -z): -1 where its polynomial is odd in
+// y and z together. A coefficient of the file's frame times it is the same
+// colour in training's.
+SH_RDF_TO_RUB := [15]f32{-1, -1, 1, -1, 1, 1, -1, 1, -1, 1, -1, -1, 1, -1, 1}
+
+// One splat's f_rest, channel by channel in the file's frame (rest_file[c
+// coeffs + k], 3DGS's layout), to training's rest[3 k + c] in RUB.
+sh_rest_rdf_to_rub :: proc(file: []f32, coeffs: int, out: []f32) {
+	for &o in out do o = 0
+	for k in 0 ..< coeffs do for c in 0 ..< 3 do out[3 * k + c] = SH_RDF_TO_RUB[k] * file[c * coeffs + k]
+}
+
+// The training parameters of one record (the file's frame, RDF, logit
+// opacity, log scales, w x y z rotation): pack_splat's conversions without
+// its quantisation or its scale clamp. An infinite logit (a .spz's alpha
+// of 255 through ospz) is held at +-20; a rotation of no length is the
+// identity, as pack_splat makes it.
+train_splat_from_raw :: proc(r: Raw_Splat) -> (s: Train_Splat) {
+	s.pos = {f64(r.pos.x), -f64(r.pos.y), -f64(r.pos.z)}
+	for k in 0 ..< 3 do s.log_scale[k] = f64(r.scale[k])
+	w, x, y, z := f64(r.rot[0]), f64(r.rot[1]), -f64(r.rot[2]), -f64(r.rot[3]) // RDF -> RUB
+	n := math.sqrt(w * w + x * x + y * y + z * z)
+	s.rot = {x, y, z, w} if n > 1e-8 && n <= math.F64_MAX else {0, 0, 0, 1}
+	s.opacity_logit = clamp(f64(r.opacity), -20, 20)
+	for c in 0 ..< 3 do s.colour[c] = 0.5 + SH_C0_64 * f64(r.dc[c])
+	return
+}
+
+load_ply_train :: proc(path: string, allocator := context.allocator) -> (c: Train_Capture, err: string) {
+	f, oerr := os.open(path)
+	if oerr != nil do return c, fmt.tprintf("%s: %v", path, oerr)
+	defer os.close(f)
+	size, _ := os.file_size(f)
+	head := make([]u8, min(MAX_HEADER, int(size)), context.temp_allocator)
+	if !read_full(f, head, 0) do return c, "cannot read the header"
+	h, perr, detail := ply_parse_header(head)
+	if perr != .None do return c, fmt.tprintf("%v %s", perr, detail)
+	offs, ferr := find_f_rest(head, h.data_offset)
+	if ferr != "" do return c, ferr
+	count := len(offs)
+	switch count {
+	case 0:  c.degree = 0
+	case 9:  c.degree = 1
+	case 24: c.degree = 2
+	case 45: c.degree = 3
+	case:    return c, fmt.tprintf("%d f_rest properties: want 0, 9, 24 or 45", count)
+	}
+	coeffs := count / 3
+	splats := make([dynamic]Train_Splat, 0, h.count, allocator)
+	rest: [dynamic]f32
+	if count > 0 do rest = make([dynamic]f32, 0, h.count * SH_TRAIN_FLOATS, allocator)
+	file := make([]f32, max(count, 1), context.temp_allocator)
+	buf := make([]u8, CHUNK_RECORDS * h.stride)
+	defer delete(buf)
+	for first := 0; first < h.count; first += CHUNK_RECORDS {
+		n := min(CHUNK_RECORDS, h.count - first)
+		chunk := buf[:n * h.stride]
+		if !read_full(f, chunk, i64(h.data_offset) + i64(first) * i64(h.stride)) {
+			delete(splats)
+			delete(rest)
+			return {}, "truncated"
+		}
+		for i in 0 ..< n {
+			rec := chunk[i * h.stride:]
+			raw := ply_read_record(rec, &h)
+			if _, drop := pack_splat(raw); drop != .Kept do continue
+			append(&splats, train_splat_from_raw(raw))
+			if count == 0 do continue
+			for k in 0 ..< count {
+				v := f32(intrinsics.unaligned_load((^f32le)(&rec[offs[k]])))
+				file[k] = v if is_finite(v) else 0
+			}
+			at := len(rest)
+			resize(&rest, at + SH_TRAIN_FLOATS)
+			sh_rest_rdf_to_rub(file, coeffs, rest[at:])
+		}
+	}
+	c.splats = splats[:]
+	c.rest = rest[:] if count > 0 else nil
+	return c, ""
+}
+
+train_capture_destroy :: proc(c: ^Train_Capture, allocator := context.allocator) {
+	delete(c.splats, allocator)
+	delete(c.rest, allocator)
+	c^ = {}
+}
+
 // A record of the file's frame (RDF) from training's parameters (RUB): the
 // inverse of pack_splat's conversion, before its clamps and quantisation.
+// The colour is clamped to [0, 1] (0072): Brush's recipe leaves it free in
+// training, and the file is drawn with base colour only, which the viewer
+// and sandtable hold in 8 bits.
 raw_from_train :: proc(s: Train_Splat) -> Raw_Splat {
+	c := [3]f64{clamp(s.colour[0], 0, 1), clamp(s.colour[1], 0, 1), clamp(s.colour[2], 0, 1)}
 	return {
 		pos     = {f32(s.pos.x), -f32(s.pos.y), -f32(s.pos.z)},
-		dc      = {f32((s.colour[0] - 0.5) / f64(SH_C0)), f32((s.colour[1] - 0.5) / f64(SH_C0)), f32((s.colour[2] - 0.5) / f64(SH_C0))},
+		dc      = {f32((c[0] - 0.5) / f64(SH_C0)), f32((c[1] - 0.5) / f64(SH_C0)), f32((c[2] - 0.5) / f64(SH_C0))},
 		opacity = f32(s.opacity_logit),
 		scale   = {f32(s.log_scale[0]), f32(s.log_scale[1]), f32(s.log_scale[2])},
 		rot     = {f32(s.rot[3]), f32(s.rot[0]), -f32(s.rot[1]), -f32(s.rot[2])}, // x, y, z, w RUB -> w, x, y, z RDF

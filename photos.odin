@@ -214,19 +214,46 @@ render_rgb8 :: proc(g: ^Gpu, st: ^Train_Step_Gpu) -> (rgb: []u8, ok: bool) {
 // Splats in view of the camera that the far plane (or the near) culls.
 @(private = "file")
 count_clipped :: proc(splats: []cpu.Packed_Splat, cam: cpu.Project_Camera) -> (beyond_far, before_near: int, deepest: f32) {
-	v, p := cam.view, cam.proj
-	for s in splats {
-		t := v * [4]f32{s.pos.x, s.pos.y, s.pos.z, 1}
-		if t.z >= 0 do continue
-		d := -t.z
-		x := (p[0, 0] * t.x + p[0, 2] * t.z) / d
-		y := (p[1, 1] * t.y + p[1, 2] * t.z) / d
-		if abs(x) > 1 || abs(y) > 1 do continue
-		deepest = max(deepest, d)
-		if d > cam.far do beyond_far += 1
-		else if d < cam.near do before_near += 1
-	}
+	for s in splats do clipped_one(s.pos, cam, &beyond_far, &before_near, &deepest)
 	return
+}
+
+// One splat's centre against the camera's planes, if it is in view.
+clipped_one :: #force_inline proc(pos: [3]f32, cam: cpu.Project_Camera, beyond_far, before_near: ^int, deepest: ^f32) {
+	v, p := cam.view, cam.proj
+	t := v * [4]f32{pos.x, pos.y, pos.z, 1}
+	if t.z >= 0 do return
+	d := -t.z
+	x := (p[0, 0] * t.x + p[0, 2] * t.z) / d
+	y := (p[1, 1] * t.y + p[1, 2] * t.z) / d
+	if abs(x) > 1 || abs(y) > 1 do return
+	deepest^ = max(deepest^, d)
+	if d > cam.far do beyond_far^ += 1
+	else if d < cam.near do before_near^ += 1
+}
+
+// 0074: training culls a splat past the far plane, Brush none (its
+// project_forward culls only z < 0.01 m), and before the near plane, which
+// is Brush's 0.01 m only for an extent up to 2 m. How many of the trained
+// splats the planes cull in view of the held-out photos, a photo, and the
+// deepest in view: a far count over 0 on a mission says to drop the far cull.
+photo_clip_line :: proc(g: ^Gpu, st: ^Train_Step_Gpu, ps: ^Photo_Set, idx: []int, extent: f32) -> bool {
+	live := int(st.tp.live)
+	params := make([]Train_Splat_32, live)
+	defer delete(params)
+	read_rows(g, st.tp.params, params) or_return
+	far_total, near_total: int
+	deepest: f32
+	for i in idx {
+		cam := photo_camera(ps, i, extent)
+		for p in params do if p.opacity_logit > PHOTO_FROZEN_LOGIT do clipped_one(p.pos, cam, &far_total, &near_total, &deepest)
+	}
+	near, far := cpu.clip_planes(extent, false, 0)
+	fmt.printfln(
+		"train:   clip planes %.2f .. %.0f m (Brush's: 0.01 m .. none): of the trained splats, %.1f a held-out photo in view beyond far, %.1f before near; the deepest in view %.0f m",
+		near, far, f64(far_total) / f64(max(len(idx), 1)), f64(near_total) / f64(max(len(idx), 1)), deepest,
+	)
+	return true
 }
 
 // The splats against every held-out photo; true if every photo was judged.

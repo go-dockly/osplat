@@ -9,7 +9,13 @@ package cpu
 //   t = V (pos, 1), clip = P t, centre = ((x/w + 1) / 2 · width, (1 - y/w) / 2 · height)
 //   J = [[fx/tz, 0, -fx tx/tz²], [0, fy/tz, -fy ty/tz²]], or [[fx, 0, 0], [0, fy, 0]] orthographic
 //   cov = J Σv Jᵀ + 0.3 px², conic = cov⁻¹ (det clamped at 1e-6)
-//   radius = 3 sqrt(largest eigenvalue), clamped to 0.5..1024
+//   radius = Brush's footprint (0071, footprint_brush): the half size of the
+//            box where alpha = opacity exp(power) stays at or above 1/255,
+//            sqrt(2 ln(255 opacity) max(cov_xx, cov_yy)), with the opacity
+//            the blend draws with (after the floor); no cap; 0 where it
+//            reaches 1/255 nowhere (it then draws nothing). Was 3 sqrt(the
+//            largest eigenvalue), clamped to 0.5..1024: an opaque splat's
+//            tail past 3σ (alpha up to 1.1%) was cut, a huge splat cut short
 //   opacity = sigmoid(opacity_logit), colour as it is
 // with the same culls (behind, near/far, off screen with the margin). The cut
 // is not applied: training does not cut.
@@ -163,9 +169,7 @@ project_train_full :: proc(s: Train_Splat, cam: Project_Camera, floor: f64 = 0) 
 	}
 	b.conic = {k.c11 / k.det, -k.c01 / k.det, k.c00 / k.det}
 
-	mid := 0.5 * (k.c00 + k.c11)
-	disc := max(0, mid * mid - k.det)
-	b.radius = clamp(3 * math.sqrt(mid + math.sqrt(disc)), 0.5, 1024)
+	b.radius = footprint_brush(k.c00, k.c11, opacity)
 
 	ndc := [2]f64{k.clip.x / k.clip.w, k.clip.y / k.clip.w}
 	half := screen * 0.5
@@ -175,7 +179,9 @@ project_train_full :: proc(s: Train_Splat, cam: Project_Camera, floor: f64 = 0) 
 
 	b.centre = {(ndc.x + 1) * half.x, (1 - ndc.y) * half.y}
 	b.opacity = opacity
-	b.colour = s.colour
+	// 0072: the colour drawn is clamped at 0, as Brush's rasteriser does
+	// (max(colour, 0)); the parameter itself may leave [0, 1]
+	for c in 0 ..< 3 do b.colour[c] = max(s.colour[c], 0)
 	return b, .Visible, k
 }
 
@@ -190,7 +196,9 @@ project_train_backward :: proc(s: Train_Splat, cam: Project_Camera, g: Blend_Gra
 	b, cull, k := project_train_full(s, cam, floor)
 	if cull != .Visible do return
 
-	out.colour = g.colour
+	// 0072: through the draw's clamp at 0 (a colour at 0 still passes, so
+	// one held there by a clamp of the parameter can come back)
+	for c in 0 ..< 3 do out.colour[c] = g.colour[c] if s.colour[c] >= 0 else 0
 	// 0067: through the floor's factor; nothing through its clamp
 	g_opacity := g.opacity if k.opac_open else 0
 	o_raw := train_sigmoid(s.opacity_logit)

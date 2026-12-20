@@ -313,7 +313,10 @@ mcmc_noise :: proc(p: []f64, factor: f64, i, t, seed: u32) -> [3]f64 {
 //   added (opacity_reg/live times dσ/dlogit, mcmc_scale_reg times e^s),
 //   then Adam as adam_step;
 // - then the noise on its position, from the parameters Adam left.
-// visible and frozen are per splat (nil: all visible, none frozen).
+// visible and frozen are per splat (nil: all visible, none frozen). With
+// Brush's noise (mc.brush_noise), visible is the splats the forward drew
+// (blend_forward's drawn), as the GPU's noise gate takes tb.drawn.
+
 mcmc_adam_step :: proc(a: Adam, mc: Mcmc, t: int, live: int, params, grads, m, v: []f64, visible, frozen: []bool) {
 	P :: TRAIN_PARAMS
 	lr := adam_rates(a)
@@ -330,12 +333,14 @@ mcmc_adam_step :: proc(a: Adam, mc: Mcmc, t: int, live: int, params, grads, m, v
 			g[10] += mc.opacity_reg / f64(live) * o * (1 - o)
 			for k in 3 ..< 6 do g[k] += mcmc_scale_reg(mc, live) * math.exp(p[k])
 			for j in 0 ..< P {
+				if a.brush_colour && j >= 11 do break // 0072: as adam_step, below
 				k := i * P + j
 				m[k] = a.beta1 * m[k] + (1 - a.beta1) * g[j]
 				v[k] = a.beta2 * v[k] + (1 - a.beta2) * g[j] * g[j]
 				p[j] -= lr[j] * (m[k] / bc1) / (math.sqrt(v[k] / bc2) + a.eps)
 				if j >= 11 do p[j] = clamp(p[j], 0, 1) // as adam_step
 			}
+			if a.brush_colour do adam_colour_mini(a, t, p[11:14], g[11:14], m[i * P + 11:][:3], v[i * P + 11:][:3])
 		}
 		if mc.noise_lr > 0 && mc.brush_noise {
 			if visible == nil || visible[i] {

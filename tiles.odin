@@ -572,7 +572,11 @@ tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, v
 	tl.tiles_x = (w + cpu.TILE - 1) / cpu.TILE
 	tl.tiles_y = (h + cpu.TILE - 1) / cpu.TILE
 	tl.n_max = p.count
-	tl.capacity = u32(min(u64(p.count) * PAIRS_PER_SPLAT, g.limits.maxStorageBufferBindingSize / 4, u64(max(u32))))
+	// 0071: Brush's footprint has no 1024 px cap, so a splat by the camera
+	// can cover the whole screen: four times the pairs (the inside check
+	// view wants 2.2 times; the game camera is orthographic and wants none)
+	per := u64(PAIRS_PER_SPLAT) * (4 if cpu.footprint == .Brush else 1)
+	tl.capacity = u32(min(u64(p.count) * per, g.limits.maxStorageBufferBindingSize / 4, u64(max(u32))))
 	n := u64(tl.n_max)
 	cap_ := u64(tl.capacity)
 

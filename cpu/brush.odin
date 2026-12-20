@@ -22,8 +22,8 @@ package cpu
 // the median size of the points' 75% box]; opacity 0.5, rotation identity,
 // the point's colour.
 //
-// Noise (train.rs, step; 0061): after Adam, every splat the view does not cull
-// moves by N(0, I) (1 - o)^150 times the position's rate times 50, each axis
+// Noise (train.rs, step; 0061): after Adam, every splat the view drew (a
+// fragment of it blended: Brush's visible, from its rasteriser) moves by N(0, I) (1 - o)^150 times the position's rate times 50, each axis
 // within +- the box's median size; o is the opacity the forward drew with
 // (before the update). Isotropic, not shaped by the splat as MCMC's: a faint
 // small splat moves as far as a faint large one. Brush has no opacity or
@@ -35,7 +35,11 @@ package cpu
 //           |dL/dcentre (pixels) * (w, h)| / the pixel's final alpha (at
 //           least 1e-5), Brush's v_refine_weight; Brush leaves out fragments
 //           at its alpha cap, owgpu those its alpha_max clamps
-//   seen    the steps whose view did not cull it
+//   seen    the steps whose forward drew it (blended a fragment of it), not
+//           merely did not cull it: Brush's vis_weight sums its rasteriser's
+//           visible. A splat hidden behind a surface, or too faint to reach
+//           1/255 anywhere, is not seen, so the refine cannot pick it to
+//           replace into or grow
 //   extent  the most of its on-screen half size over the image's, max(ex / w,
 //           ey / h), ex and ey where its alpha falls to 1/255: sqrt(2 ln(255
 //           o) cov_xx) and sqrt(2 ln(255 o) cov_yy) of the 2D covariance
@@ -128,6 +132,7 @@ brush_adam :: proc(median_size: f64) -> Adam {
 		lr_log_scale = BRUSH_LR_SCALE, lr_rotation = BRUSH_LR_ROTATION, lr_opacity = BRUSH_LR_OPACITY,
 		lr_colour = BRUSH_LR_COEFFS_DC * SH_C0_64,
 		beta1 = 0.9, beta2 = 0.999, eps = 1e-15,
+		brush_colour = true, // 0072: Adam-mini at degree 0 too, the colour unclamped
 	}
 }
 
@@ -193,14 +198,17 @@ brush_record_destroy :: proc(r: ^Brush_Record, allocator := context.allocator) {
 
 // one step into the record; a weight not finite counts as 0, a large one is
 // held at 1e32 (Brush's project_backwards, in f32 there: its sum of an f32
-// overflow is inf, so 0)
-brush_record_gather :: proc(r: ^Brush_Record, weight, extent: []f64, visible: []bool) {
+// overflow is inf, so 0). visible: not culled by the projection; drawn: a
+// fragment of it blended (blend_forward's drawn; nil: as visible), what
+// counts it seen.
+brush_record_gather :: proc(r: ^Brush_Record, weight, extent: []f64, visible: []bool, drawn: []bool = nil) {
 	for i in 0 ..< len(r.weight) {
 		if !visible[i] do continue
 		wv := weight[i]
 		wv = min(wv, 1e32) if wv >= 0 && wv <= math.F64_MAX else 0 // NaN, inf and negatives to 0
 		r.weight[i] = max(r.weight[i], wv)
-		r.seen[i] += 1
+		if drawn == nil || drawn[i] do r.seen[i] += 1
+
 		r.extent[i] = max(r.extent[i], extent[i])
 	}
 }
@@ -576,9 +584,10 @@ brush_sample :: proc(weights: []f64, k: int, gen: rand.Generator) -> []int {
 // with that shared v. owgpu keeps the DC as the base colour in RGB, base =
 // SH_C0 dc + 0.5, so dL/ddc = SH_C0 dL/dbase and a step of dc moves the base
 // by SH_C0 of it: here the base's m is in RGB, the row's v takes SH_C0² g²
-// for it, and the base moves by SH_C0² lr_dc m / (sqrt(v) + eps). Clamped to
-// [0, 1] after, as owgpu's colour always is. A gradient not finite anywhere
-// in the row skips the splat's step (0057's rule).
+// for it, and the base moves by SH_C0² lr_dc m / (sqrt(v) + eps). Not
+// clamped (0072): Brush clamps only the colour it draws, at 0, as the SH
+// forward does here; the export clamps to [0, 1]. A gradient not finite
+// anywhere in the row skips the splat's step (0057's rule).
 brush_sh_adam_mini :: proc(base: ^[3]f64, m_base: ^[3]f64, gb: [3]f64, rest, m_rest, grest: []f64, v_row: ^f64, lr_dc, lr_rest: f64, a: Adam, t: int) -> bool {
 	sq := f64(SH_C0_64 * SH_C0_64) * (gb.x * gb.x + gb.y * gb.y + gb.z * gb.z)
 	for g in gb do if !(abs(g) <= math.F64_MAX) do return false
@@ -592,7 +601,7 @@ brush_sh_adam_mini :: proc(base: ^[3]f64, m_base: ^[3]f64, gb: [3]f64, rest, m_r
 	denom := math.sqrt(v_row^ / bc2) + a.eps
 	for c in 0 ..< 3 {
 		m_base[c] = a.beta1 * m_base[c] + (1 - a.beta1) * gb[c]
-		base[c] = clamp(base[c] - SH_C0_64 * SH_C0_64 * lr_dc * (m_base[c] / bc1) / denom, 0, 1)
+		base[c] -= SH_C0_64 * SH_C0_64 * lr_dc * (m_base[c] / bc1) / denom
 	}
 	for j in 0 ..< len(grest) {
 		m_rest[j] = a.beta1 * m_rest[j] + (1 - a.beta1) * grest[j]
