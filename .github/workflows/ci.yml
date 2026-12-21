@@ -1,0 +1,65 @@
+name: ci
+
+# Every push and pull request, headless on Linux: lavapipe (Mesa's CPU
+# Vulkan) under Xvfb is ok for checks, useless for timing. Three jobs side
+# by side:
+#   build     build, vet over every package, the 128 CPU tests
+#   check     --check all on assets/lizard.spz (about 7 minutes on lavapipe)
+#   fixtures  testdata/run.sh: COLMAP's cameras, training on photos, from
+#             COLMAP's points, a run resumed, --check all on a synthetic scene
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Build
+        run: odin build . -out:osplat -o:speed
+      - name: Vet
+        # ospz and ozstd fail -vet themselves: vet ours only
+        run: odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train
+      - name: Vet testdata/synth
+        run: odin check testdata/synth -vet
+      - name: CPU tests
+        run: |
+          odin test cpu
+          odin test spz
+
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Build
+        run: odin build . -out:osplat -o:speed
+      - name: --check all on the lizard
+        run: xvfb-run -a -s "-screen 0 1280x1024x24" ./osplat --check all assets/lizard.spz
+
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Build
+        run: odin build . -out:osplat -o:speed
+      - name: testdata/run.sh
+        run: xvfb-run -a -s "-screen 0 1280x1024x24" testdata/run.sh ./osplat "$RUNNER_TEMP/fixtures"
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixture-logs
+          path: ${{ runner.temp }}/fixtures/*.log

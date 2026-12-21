@@ -31,6 +31,7 @@ On Linux (the dev sandbox): build Odin at same commit (needs `llvm-18-dev`), use
 odin build . -out:osplat -o:speed                                   # -define:WGPU_DEBUG=true reports validation errors
 odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train  # vet
 odin test cpu && odin test spz                                      # 128 tests, no GPU
+testdata/run.sh ./osplat                                            # the photo paths on generated fixtures (needs numpy, Pillow)
 ./osplat cloud.ply                                                  # view .ply or .spz
 ./osplat --help                                                     # every flag
 ```
@@ -45,6 +46,7 @@ odin test cpu && odin test spz                                      # 128 tests,
 | Render the held-out photos as Brush's eval does | `./osplat --colmap DIR --train 0 --photo-sh --photo-renders R FILE` |
 | Train a capture further on photos | `./osplat --colmap DIR --cut "…" --photo-lr 0.1 --photo-bake-sh --train 5000 --export OUT.ply FILE` |
 | Train a scene from COLMAP points | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --bake-repair 3000 --export OUT.ply` |
+| Go on with a run that broke off (flat battery, crash) | the same command plus `--resume` |
 | Train, then cut it to the scene count by Brush's score & repair | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --lod-splats 3000000 --bake-repair 3000 --export OUT.ply` |
 | Check GPU against CPU | `./osplat --check FILE` |
 
@@ -65,6 +67,12 @@ Each folder is one Odin package; a package imports only the ones below it in thi
 | `check/` | `--check`'s output: detail lines, headlines, the summary |
 | `spz/` | `.spz` load and export through ospz |
 | `cpu/` | the f64 references every GPU stage is checked against, and everything that needs no GPU (loading, cameras, cuts, recipes); its tests |
+
+Beside the packages: `testdata/` makes what CI tests the photo paths on (`photo_scene.py`: a ground & box scene, its photos & COLMAP model; `synth/`: a ground, house & tree `.ply` of any size; `run.sh`: runs and judges them), and `.github/` holds CI.
+
+## CI
+
+Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows/ci.yml`; the toolchain as in Setup, in `.github/actions/setup`): build, vet & the CPU tests; `--check all` on `assets/lizard.spz` (about 7 minutes); and `testdata/run.sh`: `--check colmap` on a clean model & one with a photo posed 3° off, judging on held-out photos (with SH, & the bake), training a capture with a cut & exposure, both recipes from COLMAP's points (SH, refine, 3D filter, LOD cut, bake repair), a run killed at a save & resumed against an unbroken one, the default cap on a small device, and `--check all` on a 200 K synthetic scene.
 
 ## The viewer
 
@@ -105,7 +113,9 @@ The training chain runs on GPU in f32 & each stage has a CPU reference in f64 th
 
 ### From COLMAP points: Brush's recipe
 
-`--colmap DIR --from-points --train N --export OUT` trains a scene with no capture to start from. It uses Brush's recipe as [ArthurBrussee/brush](https://github.com/ArthurBrussee/brush) `main` has it at `28ee6ee` (16 Dec 2026), ported a piece per patch into `cpu/brush.odin` & `cpu/brush_floor.odin`. `--recipe mcmc` keeps gsplat's 3DGS-MCMC instead (0052, `cpu/mcmc.odin`, 3 M cap). The cap is `--max-splats`, by default Brush's 10 M.
+`--colmap DIR --from-points --train N --export OUT` trains a scene with no capture to start from. It uses Brush's recipe as [ArthurBrussee/brush](https://github.com/ArthurBrussee/brush) `main` has it at `28ee6ee` (16 Dec 2026), ported a piece per patch into `cpu/brush.odin` & `cpu/brush_floor.odin`. `--recipe mcmc` keeps gsplat's 3DGS-MCMC instead (0052, `cpu/mcmc.odin`, 3 M cap). The cap is `--max-splats`, by default Brush's 10 M, lowered to what the device binds in one buffer (64 bytes a splat, 180 with `--sh-degree`; lavapipe's 128 MiB holds 2.1 M) with a line saying so. A `--max-splats` given is kept & refused if it does not fit.
+
+**Resume** (`train/resume.odin`). Every `--save-every N` steps (default 5000, with the scores & `OUT_5000.ply`) training on photos writes `OUT.resume`: parameters, Adam's moments, SH, Brush's refine record & free slots, exposures, the generators & photo order, the box the rates follow. Rerun the same command with `--resume` & it goes on from that step; flags that shape training must match (it says which differ), the `--lod-*` & `--bake-repair` stages after it may change. Written through a temp file & renamed, so a run that dies while saving keeps the last whole one; removed when the run's export is written. A resumed run lands where an unbroken one does to the 1e-4 two unbroken runs differ by (the blend's f32 `atomicAdd` sums in GPU order).
 
 ## Checks
 

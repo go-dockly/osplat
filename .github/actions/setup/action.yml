@@ -1,0 +1,81 @@
+name: osplat toolchain
+description: >
+  Odin at the pinned commit (built with LLVM 18, cached), wgpu-native from its
+  release zips, stb, ospz and ozstd beside the repo, GLFW, and Mesa's lavapipe
+  with Xvfb for a GPU without one. As README.md's "On Linux".
+
+inputs:
+  odin-commit:
+    description: "Odin's commit, README's dev-2026-11:9a699168"
+    default: 9a6991685ddf663956d9836602eb421e141fc443
+  wgpu-version:
+    description: "wgpu-native's release; any other panics with 'wgpu-native version mismatch'"
+    default: v29.0.1.1
+  ospz-commit:
+    description: algo-boyz/ospz, for spz/
+    default: 83e9e3a700bd3cab527320b07c9598a061a0521a
+  ozstd-commit:
+    description: algo-boyz/ozstd, for ospz
+    default: ba8d062ecf58c5704ffeeac59a8ee9729e6a0f32
+
+runs:
+  using: composite
+  steps:
+    - name: System packages
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+          clang-18 llvm-18-dev libglfw3-dev mesa-vulkan-drivers libvulkan1 vulkan-tools xvfb \
+          python3-numpy python3-pil > /dev/null
+
+    - name: Cache Odin
+      id: odin-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/odin
+        key: odin-${{ runner.os }}-${{ inputs.odin-commit }}-wgpu-${{ inputs.wgpu-version }}-v1
+
+    - name: Build Odin, stb and wgpu-native
+      if: steps.odin-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        ODIN_DIR: ${{ runner.temp }}/odin
+      run: |
+        git clone -q https://github.com/odin-lang/Odin "$ODIN_DIR"
+        git -C "$ODIN_DIR" checkout -q ${{ inputs.odin-commit }}
+        cd "$ODIN_DIR"
+        LLVM_CONFIG=llvm-config-18 CXX=clang++-18 CC=clang-18 ./build_odin.sh release
+        (cd vendor/stb/src && bash build_stb.sh)
+        # the release zips have no top folder; Odin looks under lib/<release name>/
+        cd vendor/wgpu/lib
+        for v in release debug; do
+          z=wgpu-linux-x86_64-$v
+          curl -fsSLO https://github.com/gfx-rs/wgpu-native/releases/download/${{ inputs.wgpu-version }}/$z.zip
+          unzip -oq $z.zip -d $z && rm $z.zip
+        done
+
+    - name: Odin on PATH
+      shell: bash
+      run: |
+        echo "${{ runner.temp }}/odin" >> "$GITHUB_PATH"
+        "${{ runner.temp }}/odin/odin" version
+
+    - name: ospz and ozstd beside the repo
+      shell: bash
+      run: |
+        # spz/ imports "../../ospz", and ospz "../ozstd"
+        cd "$GITHUB_WORKSPACE/.."
+        for r in ospz:${{ inputs.ospz-commit }} ozstd:${{ inputs.ozstd-commit }}; do
+          name=${r%%:*}; sha=${r#*:}
+          rm -rf "$name"
+          git clone -q https://github.com/algo-boyz/$name
+          git -C "$name" checkout -q "$sha"
+        done
+
+    - name: lavapipe as the only Vulkan device
+      shell: bash
+      run: |
+        icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+        echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+        VK_ICD_FILENAMES=$icd vulkaninfo --summary 2>/dev/null | grep -E "deviceName|driverName" || true
