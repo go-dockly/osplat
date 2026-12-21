@@ -37,6 +37,7 @@ Input :: struct {
 	grid:     bool, // G toggles it
 	cycle:    bool, // P: next draw mode
 	crisp:    bool, // C toggles it
+	tour:     bool, // T: the tour on or off
 }
 input := Input{grid = true}
 
@@ -69,6 +70,8 @@ install_input :: proc(window: glfw.WindowHandle) {
 			input.crisp = !input.crisp
 		case glfw.KEY_V:
 			input.switch_camera = true
+		case glfw.KEY_T:
+			input.tour = true
 		case glfw.KEY_B:
 			input.select = true
 		case glfw.KEY_O:

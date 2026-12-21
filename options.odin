@@ -41,6 +41,8 @@ Options :: struct {
 	ss:            i32,    // and its supersampling
 	view:          Maybe(render.Stored_View), // a sandtable level's "view"
 	turn:          f32,    // game camera: degrees a second it turns by itself
+	tour:          bool,   // --tour: the orbit camera flies round the cut by itself (cpu/tour.odin)
+	tour_lap:      f32,    // --tour-lap: seconds a lap
 	cut:           cpu.Cut,  // --cut: a rectangle or ellipse on the ground to keep (B draws one)
 	export:        string,   // --export: write the cut's records of the source to this .ply and quit
 	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
@@ -99,6 +101,11 @@ usage :: proc() {
   --ss N         and its supersampling, default 2: the splats are drawn at 896x512
   --view X,Y,Z,AZ,H  the game camera's start: a sandtable level's "view" (target, azimuth, viewHeight)
   --turn DEG     the game camera turns DEG degrees a second by itself (sandtable's bench turns 6)
+  --tour         a screen saver: the orbit camera flies round the scene by itself, on an oval round
+                 the --cut (or the scene's bounds), its speed, distance, height and aim drifting
+                 slowly so no lap is the same; a drag or the wheel takes over, and it goes on after
+                 12 s untouched; T stops and starts it. Turns on --vsync
+  --tour-lap S   seconds a lap, default 96
   --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
   --export OUT     with --cut, --crop or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
@@ -270,6 +277,12 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 		case "--turn":
 			v := next(args, &i) or_return
 			o.turn = strconv.parse_f32(v) or_return
+		case "--tour":
+			o.tour = true
+		case "--tour-lap":
+			v := next(args, &i) or_return
+			o.tour_lap = strconv.parse_f32(v) or_return
+			if o.tour_lap < 5 do return o, false
 		case "--raster":
 			v := next(args, &i) or_return
 			o.raster = render.raster_variant_by_name(v) or_return
@@ -422,6 +435,17 @@ is_photo_training :: proc(o: Options) -> bool {
 // the defaults that depend on other flags; false if the flags cannot run.
 resolve_options :: proc(o: ^Options) -> bool {
 	photo_training := is_photo_training(o^)
+	if o.tour_lap > 0 && !o.tour {
+		fmt.eprintln("tour: --tour-lap goes with --tour")
+		return false
+	}
+	if o.tour {
+		if o.camera == .Game {
+			fmt.eprintln("tour: --tour flies the orbit camera, not --camera game")
+			return false
+		}
+		o.vsync = true // a screen saver: no tearing, no fan at full tilt
+	}
 	if o.all_photos && !photo_training {
 		fmt.eprintln("photos: --all-photos goes with --colmap DIR and --train N")
 		return false

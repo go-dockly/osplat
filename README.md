@@ -38,6 +38,7 @@ testdata/run.sh ./osplat                                            # the photo 
 
 | Task | Command |
 |---|---|
+| Screen saver round a cut | `./osplat --tour --cut "…" FILE` (`--tour-lap S`, default 96 s) |
 | Time the game cam | `./osplat --camera game --view X,Y,Z,AZ,H --seconds 15 FILE` |
 | Prune to share that shows most | `./osplat --keep 0.5 --export out.spz FILE` |
 | Prune, then repair by training | `./osplat --keep 0.35 --train 3000 --view $V --export repaired.spz FILE` |
@@ -52,7 +53,7 @@ testdata/run.sh ./osplat                                            # the photo 
 
 `DIR` collector's `recon/undistorted`: text COLMAP model, aligned & undistorted to pinhole cam with its photos.
 
-**Keys** `V` orbit or game cam, `P` draw mode (tiles, Gaussians, points, none), `C` crisp, `G` grid, `R` reset, `Esc` quit. Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°. `B` draws a cut on the ground (`O` rectangle or ellipse, `Up`/`Down` its top, with `Shift` its bottom, `I` whole splats only, `Enter` applies & prints its `--cut`, `X` exports it).
+**Keys** `V` orbit or game cam, `P` draw mode (tiles, Gaussians, points, none), `C` crisp, `G` grid, `R` reset, `T` tour on/off, `Esc` quit. Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°. `B` draws a cut on the ground (`O` rectangle or ellipse, `Up`/`Down` its top, with `Shift` its bottom, `I` whole splats only, `Enter` applies & prints its `--cut`, `X` exports it).
 
 ## Layout
 
@@ -90,6 +91,7 @@ The raster costs about 2.3 ns / tile pair in every view, so fewer splats is the 
 
 - **Load** A binary little-endian 3DGS `.ply` is streamed in 64 Ki chunks & packed to 32 bytes a splat frame (RUB). A `.spz` goes through ospz into same packing. A NaN field drops the record & opacity under 1/255 drops the splat.
 - **Game cam** (`--camera game`). It is orthographic view into a 448 x 256 art target at supersampling 2, with its cull margin & re-sort rule (every 2.30° of azimuth, 2% of zoom or half the margin of pan). Between re-sorts a `reproject` kernel moves the sorted splats in place.
+- **Tour** (`--tour`, `T`, `cpu/tour.odin`). The orbit cam flies round the `--cut` (or the scene) by itself: an oval half following the cut's shape, half a circle framing all of it; speed, distance, height (18° to 32° up) & aim drift on sines of unrelated periods, so no lap repeats. A drag or the wheel takes over; after 12 s untouched it glides back onto the rail from where you left it. Turns on `--vsync`.
 - **Prune** (`--crop`, `--keep F`). `--keep` keeps the share F with the highest opacity × footprint.
 - **Cut** (`--cut`, `B`). A box or cylinder on the ground keeps the splats inside, by centre or (`contain`, `I`) by their whole visible extent.
 - **Export** From a `.ply` the kept records are copied byte for byte, so every property & the SH survive. ospz writes `.spz`.

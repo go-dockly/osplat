@@ -24,6 +24,12 @@ run_viewer :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, src: 
 	center, extent := cpu.Vec3{}, f32(10)
 	if vw.splats.count > 0 do center, extent = src.info.center, src.info.extent
 	cam := cpu.orbit_frame(center, extent)
+	// --tour, T: round the cut (or the bounds), from where the camera is
+	tour := cpu.Tour_State{tour = cpu.tour_init(opts.cut, center, extent, src.ground_y, src.default_heights[1] - 1, opts.tour_lap)}
+	if opts.tour {
+		cpu.tour_start(&tour, cam)
+		tour_line(tour.tour, opts.cut.kind != .None)
+	}
 	// The game camera's start: framed as sandtable's iso_frame, or a level's view.
 	game_start :: proc(center: cpu.Vec3, extent: f32, view: Maybe(render.Stored_View)) -> cpu.Game {
 		c := cpu.game_frame(center, extent)
@@ -69,8 +75,19 @@ run_viewer :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, src: 
 		left := glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
 		switch camera {
 		case .Orbit:
+			user_moved := (left && (dx != 0 || dy != 0)) || input.scroll_y != 0
 			if left do cpu.orbit_drag(&cam, dx, dy)
 			if input.scroll_y != 0 do cpu.orbit_zoom(&cam, input.scroll_y)
+			if input.tour {
+				if tour.on {
+					tour.on = false
+					fmt.println("tour: stopped (T goes on)")
+				} else {
+					cpu.tour_start(&tour, cam)
+					tour_line(tour.tour, opts.cut.kind != .None)
+				}
+			}
+			cam = cpu.tour_update(&tour, cam, dt, user_moved)
 		case .Game:
 			// sandtable's iso_update: shift + left, right or middle drag pans,
 			// left drag turns (or, selecting, draws the cut); cursor moves are
@@ -91,6 +108,8 @@ run_viewer :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, src: 
 			if cut_editor_keys(&ed, opts, src) do sorted_view = {} // the sorted splats were chosen with the other cut
 			if opts.turn != 0 do cpu.game_turn(&game, opts.turn * dt)
 		}
+		if input.tour && camera != .Orbit do fmt.println("tour: T flies the orbit camera (V)")
+		input.tour = false
 		if (input.select || input.apply) && camera != .Game do fmt.println("cut: B and Enter work in the game camera (V)")
 		was_left = left
 		input.scroll_x, input.scroll_y, input.turn_steps = 0, 0, 0
@@ -111,6 +130,7 @@ run_viewer :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, src: 
 			input.reset = false
 			cam = cpu.orbit_frame(center, extent)
 			game = game_start(center, extent, opts.view)
+			if tour.on do cpu.tour_start(&tour, cam) // glide from the framing onto the rail
 		}
 
 		// ---- readout ------------------------------------------------------
@@ -173,4 +193,12 @@ run_viewer :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, src: 
 
 	print_summary(g, vw, &fs, &sw, mode, camera, game, art_px, opts)
 	wgpu.DevicePoll(g.device, true) // let in-flight work finish before releasing
+}
+
+// What the tour flies round, said once when it starts.
+tour_line :: proc(t: cpu.Tour, round_cut: bool) {
+	fmt.printfln(
+		"tour: round the %s on an oval of %.1f x %.1f m, a lap every %.0f s; a drag or the wheel takes over, it goes on after %.0f s untouched; T stops it",
+		"cut" if round_cut else "scene", 2 * t.rail.x, 2 * t.rail.y, t.lap, cpu.TOUR_IDLE,
+	)
 }
