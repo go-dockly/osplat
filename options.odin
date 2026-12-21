@@ -1,0 +1,478 @@
+package main
+
+// The command line: the flags, what they default to, and which go together.
+
+import "core:fmt"
+import "core:strconv"
+import "core:strings"
+
+import "cpu"
+import "render"
+import "train"
+
+// What the render pass draws of the splats. Comparing frame times between
+// the modes measures the draw when the GPU's own render-pass timestamps
+// cannot be trusted (see render/project.odin, on_timer_mapped).
+Draw_Mode :: enum {
+	Tiles,     // the compute tile rasteriser (render/tiles.odin), soft only
+	Gaussians, // the hardware draw: one quad per visible splat
+	Points,    // one point per splat, all of them (the step 2 stand-in)
+	None,      // project only
+}
+
+Camera_Kind :: enum {
+	Orbit, // sandtable's free camera, perspective, at the window's size
+	Game,  // sandtable's game camera, orthographic, at the art target's size
+}
+
+Options :: struct {
+	width, height: i32,
+	vsync:         bool,
+	hidpi:         bool,
+	seconds:       f64, // > 0: quit after this long and print the summary
+	path:          string, // the .ply; none: the grid alone
+	check:         Check_Groups, // compare these GPU stages with their CPU references at start (checks.odin)
+	verbose:       bool,   // every check's detail lines, and the set-up lines
+	draw:          Draw_Mode,
+	crisp:         bool,
+	no_sort:       bool,   // draw in the project pass's order, to measure the sort
+	camera:        Camera_Kind,
+	art:           [2]i32, // the game camera's art target, art pixels
+	ss:            i32,    // and its supersampling
+	view:          Maybe(render.Stored_View), // a sandtable level's "view"
+	turn:          f32,    // game camera: degrees a second it turns by itself
+	cut:           cpu.Cut,  // --cut: a rectangle or ellipse on the ground to keep (B draws one)
+	export:        string,   // --export: write the cut's records of the source to this .ply and quit
+	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
+	keep:          f32,      // share of the most important splats kept, 0 < keep <= 1
+	colmap:        string,   // --colmap: a COLMAP text model of the photos (cpu/colmap.odin)
+	photo_size:    int,      // --photo-size: the photos' long side for training (train/photos.odin)
+	photo_lr:      f64,      // --photo-lr: every Adam rate of training on photos times this (default 1)
+	photo_exposure: bool,    // --photo-exposure: per-photo gain and offset in training on photos
+	photo_bake_sh: bool,     // --photo-bake-sh: the SH averaged over the training cameras, as base colour
+	photo_sh:      bool,     // --photo-sh: judge with the .ply's view-dependent colour too
+	photo_dump:    string,   // --photo-dump: write the worst, median and best photo here
+	photo_renders: string,   // --photo-renders: write every held-out photo's render here, as Brush's eval draws
+	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/brush.odin, cpu/mcmc.odin)
+	max_splats:    int,      // --max-splats: the cap of --from-points (default cpu.BRUSH_MAX_SPLATS, or MCMC_MAX_SPLATS)
+	sh_degree:     int,      // --sh-degree: SH trained beside the colour, baked into it at export (0059)
+	recipe:        cpu.Recipe, // --recipe: --from-points' training recipe, brush (default since 0066) or mcmc
+	recipe_set:    bool,
+	min_scale:     f64,      // --min-scale-factor: Brush's 3D filter (0067); -1: Brush's 0.1
+	bake_repair:   int,      // --bake-repair: steps on the base colour after the SH bake (0068)
+	all_photos:    bool,     // --all-photos: the held-out photos train too (0069)
+	lod:           train.Lod_Options, // --lod-*: Brush's splat-count reduction after training (0075)
+	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
+	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
+	train:         int,      // --train: steps of repair against the capture before --keep (train.repair.odin); -1: none
+	raster:        render.Raster_Variant, // the tile raster's batch and sub-tiles
+	bin:           render.Bin_Variant,    // where binning gets each splat's tiles
+	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
+	stats:         bool,           // count what the raster did in the last frame (tiles_count)
+	help:          bool,           // -h, --help: the usage, and exit 0
+}
+
+MCMC_MAX_SPLATS :: 3_000_000 // --recipe mcmc's cap (Brush's is cpu.BRUSH_MAX_SPLATS)
+
+usage :: proc() {
+	fmt.eprintln(`usage: osplat [flags] [cloud.ply | cloud.spz]
+  --size WxH     window size in points, default 1280x720
+  --vsync        cap at the display's refresh (default: uncapped, to measure)
+  --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
+  --seconds S    quit after S seconds and print the frame-time summary
+  --check [G,..] compare GPU stages with their CPU references, print one line each, then quit (keep
+                 running with --seconds); groups: step, fit, sh and floor (the default), trainproj, train, lod,
+                 tiles, view, all; colmap (with --colmap, needs no cloud); a failing check prints its details
+                 and the exit code is 1
+  --verbose      every check's detail lines, and the set-up lines --check leaves out
+  --draw MODE    tiles (default), gaussians, points or none: what is drawn of the splats
+  --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)
+  --footprint F  the viewer's splat size: sandtable (default: 3σ, 0.5 to 1024 px, as the game draws) or
+                 brush (where alpha falls to 1/255, no cap: as Brush and training draw); --check view and
+                 tiles check either
+  --no-sort      skip the sort: soft splats blend in the wrong order, but the sort's cost shows by difference
+  --camera KIND  orbit (default) or game: sandtable's orthographic game camera (V switches)
+  --art WxH      the game camera's art target in art pixels, default 448x256
+  --ss N         and its supersampling, default 2: the splats are drawn at 896x512
+  --view X,Y,Z,AZ,H  the game camera's start: a sandtable level's "view" (target, azimuth, viewHeight)
+  --turn DEG     the game camera turns DEG degrees a second by itself (sandtable's bench turns 6)
+  --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
+  --export OUT     with --cut, --crop or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
+  --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
+  --keep F       then keep the share F (0..1] that shows most: opacity times footprint
+  --train N      repair what --keep left: N steps against renders of the capture before --keep
+                 from 96 views (every 8th held out to judge it), then open the viewer on the
+                 trained splats; with --export, write them (a 3DGS .ply, or .spz) and quit;
+                 with --colmap, train on the photos instead (needs --export; see --colmap)
+  --colmap DIR   the photos' COLMAP model (text, pinhole: the collector's recon/undistorted, or its
+                 sparse/0); with --check, check that our cameras see its points where COLMAP did;
+                 with --train 0, judge the cloud against the held-out photos (every 8th by name);
+                 with --train N, train N steps on the rest: every splat draws, those inside --cut
+                 train (the rest frozen), and --export writes the cut's (train/photos_train.odin)
+  --photo-size N the photos' long side for training, default 1920 (Brush's --max-resolution)
+  --photo-lr X   training on photos: every Adam rate (the position's whole schedule too) times X, default 1
+  --photo-bake-sh  with --colmap: each splat's base colour becomes its SH colour (the .ply's) averaged
+                 over the training photos' cameras that see it, before judging or training
+  --photo-exposure  training on photos: each photo's gain and offset per channel, fitted every step;
+                 the scores use none (sandtable draws without one)
+  --photo-sh     with --train 0: also judge with the .ply's view-dependent colour (SH 1 to 3)
+  --photo-dump DIR  with --train 0: write the worst, median and best photo, render beside photo
+  --photo-renders DIR  with --train 0: write every held-out photo's render (and with --photo-sh its SH
+                 render, NAME_sh.png) from the .ply's f32 fields on black, as Brush's eval draws,
+                 to set beside Brush's eval renders
+  --from-points  with --colmap and --train N, no cloud: start from COLMAP's points3D.txt and densify
+                 (--recipe) up to --max-splats; the whole scene trains, --export writes it all
+                 (cut it afterwards: --cut ... --export with the trained file)
+  --max-splats N --from-points' cap, default 10000000 (Brush's; 3000000 with --recipe mcmc)
+  --recipe NAME  --from-points' recipe: brush (Brush's, the default since 0066: rates, start, noise,
+                 refine, background, Adam-mini for the SH; the README's "Brush's recipe") or mcmc
+                 (gsplat's 3DGS-MCMC, 0052)
+  --min-scale-factor X  --recipe brush: the Mip-Splatting 3D filter, each splat's axes floored at
+                 sqrt(X) px of the nearest training camera; default 0.1 (Brush's), 0: off
+  --all-photos   with --colmap --train: the held-out photos train too, for a mission's final file
+                 (their scores are then training scores)
+  --bake-repair N  with --sh-degree: after the bake, N more steps on the base colour and opacity
+                 alone against the photos (geometry frozen), to win back what the bake loses
+  --lod-levels N   with --from-points --recipe brush: after training, N times cut the splats by Brush's
+                 sensitivity score (lod.rs: log det of Σ J Jᵀ over the training photos, J the L1 loss's
+                 gradient of position and log scale) and repair, as Brush's --lod-levels (0075); each level
+                 before its cut is written to OUT_lodK.ply (not baked); OUT is the last
+  --lod-keep F     the share kept a level, default 0.5 (Brush's --lod-decimation-keep 50)
+  --lod-splats N   instead: one cut straight to N splats (the game's count), held at N through the repair
+  --lod-refine-steps N  repair steps a level, default 5000 (Brush's); growth off, refine on, as Brush
+  --lod-score S    sensitivity (default, Brush's) or footprint (--keep's opacity x footprint): the cut's score
+  --sh-degree N  with --colmap --train: SH up to degree N (1 to 3) trained beside the colour (one degree
+                 more every 1,000 steps), baked into base colour at --export; scored before and after the bake
+  --mcmc-opacity-reg X  --from-points' opacity regulariser, default 0.01 (0: none)
+  --mcmc-noise-lr X     --from-points' position noise, default 5e5 (0: none)
+  --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
+  --bin MODE     folded (default: the project pass stored each splat's tiles) or count (binning works them out)
+  --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit
+  --stats        tiles mode: at the end, count the entries the raster loaded and walked and the fragments it blended
+                 in the last frame, and divide the run's raster time by them (with --sweep: for every variant)`)
+}
+
+parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
+	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1, bin = .Folded, train = -1}
+	o.mcmc_opacity_reg, o.mcmc_noise_lr = -1, -1 // the defaults: cpu.mcmc_default's
+	o.min_scale = -1 // 0067: Brush's 0.1 with --recipe brush
+	// A refusal names the flag and the value it took: the usage alone did
+	// not say which, and an empty shell variable makes a flag take the next
+	// flag as its value (--view $V --sweep 3 with V unset).
+	i, flag := 0, -1 // flag: where the flag being read starts; -1: said already, or help
+	defer if !ok && flag >= 0 {
+		if i == flag {
+			fmt.eprintfln("osplat: %s needs a value", args[flag])
+		} else {
+			fmt.eprintfln("osplat: %s cannot take %q%s", args[flag], args[i], " (an empty shell variable before it?)" if strings.has_prefix(args[i], "--") else "")
+		}
+	}
+	for ; i < len(args); i += 1 {
+		flag = i
+		a := args[i]
+		next :: proc(args: []string, i: ^int) -> (string, bool) {
+			if i^ + 1 >= len(args) do return "", false
+			i^ += 1
+			return args[i^], true
+		}
+		switch a {
+		case "--vsync":
+			o.vsync = true
+		case "--hidpi":
+			o.hidpi = true
+		case "--check":
+			// an optional list of groups; without one, CHECK_DEFAULT
+			o.check = CHECK_DEFAULT
+			if i + 1 < len(args) {
+				v := args[i + 1]
+				if gs, gok := parse_check_groups(v); gok {
+					o.check = gs
+					i += 1
+				} else if !strings.has_prefix(v, "-") && !strings.contains_any(v, "/.") {
+					fmt.eprintfln("osplat: --check: %q is not a group (step, fit, sh, floor, lod, trainproj, train, tiles, view, colmap, all; comma-separated)", v)
+					flag = -1
+					return o, false
+				}
+			}
+		case "--verbose":
+			o.verbose = true
+		case "--crisp":
+			o.crisp = true
+		case "--footprint":
+			v := next(args, &i) or_return
+			switch v {
+			case "sandtable": cpu.footprint = .Sandtable
+			case "brush":     cpu.footprint = .Brush
+			case:             return o, false
+			}
+		case "--no-sort":
+			o.no_sort = true
+		case "--draw":
+			v := next(args, &i) or_return
+			switch v {
+			case "tiles":     o.draw = .Tiles
+			case "gaussians": o.draw = .Gaussians
+			case "points":    o.draw = .Points
+			case "none":      o.draw = .None
+			case:             return o, false
+			}
+		case "--size":
+			v := next(args, &i) or_return
+			parts := strings.split(v, "x", context.temp_allocator)
+			if len(parts) != 2 do return o, false
+			w, wok := strconv.parse_int(parts[0])
+			h, hok := strconv.parse_int(parts[1])
+			if !wok || !hok || w <= 0 || h <= 0 do return o, false
+			o.width, o.height = i32(w), i32(h)
+		case "--seconds":
+			v := next(args, &i) or_return
+			o.seconds = strconv.parse_f64(v) or_return
+		case "--camera":
+			v := next(args, &i) or_return
+			switch v {
+			case "orbit": o.camera = .Orbit
+			case "game":  o.camera = .Game
+			case:         return o, false
+			}
+		case "--art":
+			v := next(args, &i) or_return
+			parts := strings.split(v, "x", context.temp_allocator)
+			if len(parts) != 2 do return o, false
+			w, wok := strconv.parse_int(parts[0])
+			h, hok := strconv.parse_int(parts[1])
+			if !wok || !hok || w <= 0 || h <= 0 || w > 4096 || h > 4096 do return o, false
+			o.art = {i32(w), i32(h)}
+		case "--ss":
+			v := next(args, &i) or_return
+			n, nok := strconv.parse_int(v)
+			if !nok || n < 1 || n > 4 do return o, false
+			o.ss = i32(n)
+		case "--view":
+			v := next(args, &i) or_return
+			parts := strings.split(v, ",", context.temp_allocator)
+			if len(parts) != 5 do return o, false
+			f: [5]f32
+			for part, k in parts {
+				x, xok := strconv.parse_f32(strings.trim_space(part))
+				if !xok do return o, false
+				f[k] = x
+			}
+			if f[4] <= 0 do return o, false
+			o.view = render.Stored_View{target = {f[0], f[1], f[2]}, azimuth = f[3], view_height = f[4]}
+		case "--turn":
+			v := next(args, &i) or_return
+			o.turn = strconv.parse_f32(v) or_return
+		case "--raster":
+			v := next(args, &i) or_return
+			o.raster = render.raster_variant_by_name(v) or_return
+		case "--bin":
+			v := next(args, &i) or_return
+			switch v {
+			case "count":  o.bin = .Count
+			case "folded": o.bin = .Folded
+			case:          return o, false
+			}
+		case "--stats":
+			o.stats = true
+		case "--sweep":
+			v := next(args, &i) or_return
+			o.sweep = strconv.parse_f64(v) or_return
+			if o.sweep <= SWEEP_SETTLE do return o, false
+		case "--cut":
+			v := next(args, &i) or_return
+			o.cut = cpu.parse_cut(v) or_return
+		case "--export":
+			o.export = next(args, &i) or_return
+			lower := strings.to_lower(o.export, context.temp_allocator)
+			if !strings.has_suffix(lower, ".ply") && !strings.has_suffix(lower, ".spz") do return o, false
+		case "--crop":
+			v := next(args, &i) or_return
+			o.crop = cpu.parse_footprint(v) or_return
+		case "--keep":
+			v := next(args, &i) or_return
+			o.keep = strconv.parse_f32(v) or_return
+			if !(o.keep > 0 && o.keep <= 1) do return o, false
+		case "--colmap":
+			o.colmap = next(args, &i) or_return
+			if strings.has_prefix(o.colmap, "--") {
+				// an empty $C: the next flag would be read as the folder (0065)
+				fmt.eprintfln("--colmap wants a folder, not the flag %s (an empty shell variable?)", o.colmap)
+				return o, false
+			}
+		case "--photo-sh":
+			o.photo_sh = true
+		case "--photo-dump":
+			o.photo_dump = next(args, &i) or_return
+		case "--photo-renders":
+			o.photo_renders = next(args, &i) or_return
+		case "--photo-size":
+			v := next(args, &i) or_return
+			o.photo_size = strconv.parse_int(v) or_return
+			if o.photo_size < 16 do return o, false
+		case "--photo-bake-sh":
+			o.photo_bake_sh = true
+		case "--photo-exposure":
+			o.photo_exposure = true
+		case "--from-points":
+			o.from_points = true
+		case "--mcmc-opacity-reg":
+			v := next(args, &i) or_return
+			o.mcmc_opacity_reg = strconv.parse_f64(v) or_return
+			if o.mcmc_opacity_reg < 0 do return o, false
+		case "--mcmc-noise-lr":
+			v := next(args, &i) or_return
+			o.mcmc_noise_lr = strconv.parse_f64(v) or_return
+			if o.mcmc_noise_lr < 0 do return o, false
+		case "--recipe":
+			v := next(args, &i) or_return
+			switch v {
+			case "mcmc": o.recipe = .Mcmc
+			case "brush": o.recipe = .Brush
+			case: return o, false
+			}
+			o.recipe_set = true
+		case "--all-photos":
+			o.all_photos = true
+		case "--bake-repair":
+			v := next(args, &i) or_return
+			o.bake_repair = strconv.parse_int(v) or_return
+			if o.bake_repair < 0 do return o, false
+		case "--lod-levels":
+			v := next(args, &i) or_return
+			o.lod.levels = strconv.parse_int(v) or_return
+			if o.lod.levels < 0 do return o, false
+		case "--lod-keep":
+			v := next(args, &i) or_return
+			o.lod.keep = strconv.parse_f64(v) or_return
+			if !(o.lod.keep > 0 && o.lod.keep < 1) do return o, false
+		case "--lod-splats":
+			v := next(args, &i) or_return
+			o.lod.splats = strconv.parse_int(v) or_return
+			if o.lod.splats < 1 do return o, false
+		case "--lod-refine-steps":
+			v := next(args, &i) or_return
+			o.lod.refine_steps = strconv.parse_int(v) or_return
+			o.lod.refine_set = true
+			if o.lod.refine_steps < 0 do return o, false
+		case "--lod-score":
+			v := next(args, &i) or_return
+			switch v {
+			case "sensitivity": o.lod.score = .Sensitivity
+			case "footprint":   o.lod.score = .Footprint
+			case:               return o, false
+			}
+		case "--min-scale-factor":
+			v := next(args, &i) or_return
+			o.min_scale = strconv.parse_f64(v) or_return
+			if o.min_scale < 0 do return o, false
+		case "--sh-degree":
+			v := next(args, &i) or_return
+			o.sh_degree = strconv.parse_int(v) or_return
+			if o.sh_degree < 0 || o.sh_degree > 3 do return o, false
+		case "--max-splats":
+			v := next(args, &i) or_return
+			o.max_splats = strconv.parse_int(v) or_return
+			if o.max_splats < 1 do return o, false
+		case "--photo-lr":
+			v := next(args, &i) or_return
+			o.photo_lr = strconv.parse_f64(v) or_return
+			if !(o.photo_lr > 0) do return o, false
+		case "--train":
+			v := next(args, &i) or_return
+			o.train = strconv.parse_int(v) or_return
+			if o.train < 0 do return o, false
+		case "-h", "--help":
+			o.help = true
+			flag = -1
+			return o, false
+		case:
+			if len(a) > 0 && a[0] == '-' || o.path != "" {
+				fmt.eprintfln("unknown flag or second file %q", a)
+				flag = -1
+				return o, false
+			}
+			o.path = a
+		}
+	}
+	return o, true
+}
+
+// --colmap --train N: training on the photos keeps every splat (the cut
+// says which train) and must write what it trained
+is_photo_training :: proc(o: Options) -> bool {
+	return o.colmap != "" && o.train > 0 && o.check == {}
+}
+
+// The flags that only go with others, refused with a line saying which, and
+// the defaults that depend on other flags; false if the flags cannot run.
+resolve_options :: proc(o: ^Options) -> bool {
+	photo_training := is_photo_training(o^)
+	if o.all_photos && !photo_training {
+		fmt.eprintln("photos: --all-photos goes with --colmap DIR and --train N")
+		return false
+	}
+	if o.lod.splats > 0 && o.lod.levels == 0 do o.lod.levels = 1
+	if o.lod.levels > 0 {
+		if !photo_training || !o.from_points || (o.recipe_set && o.recipe != .Brush) { // brush is the default (0066, below)
+			fmt.eprintln("photos: --lod-levels and --lod-splats cut what Brush's recipe trained: they go with --colmap DIR --from-points --recipe brush --train N")
+			return false
+		}
+		if o.lod.splats > 0 && o.lod.levels != 1 {
+			fmt.eprintln("photos: --lod-splats makes one cut: give it without --lod-levels, or --lod-levels 1")
+			return false
+		}
+		if o.lod.keep == 0 do o.lod.keep = 0.5
+		if o.lod.refine_steps == 0 && !o.lod.refine_set do o.lod.refine_steps = 5000
+	}
+	if o.bake_repair > 0 && (!photo_training || o.sh_degree == 0) {
+		fmt.eprintln("photos: --bake-repair repairs the SH bake: it goes with --colmap DIR, --train N and --sh-degree N")
+		return false
+	}
+	if o.from_points {
+		if !photo_training || o.path != "" {
+			fmt.eprintln("photos: --from-points trains from COLMAP's points: it goes with --colmap DIR and --train N, and no cloud file")
+			return false
+		}
+		if o.cut.kind != .None || o.photo_bake_sh || o.photo_exposure {
+			fmt.eprintln("photos: --from-points trains the whole scene: no --cut (cut the trained file afterwards), --photo-bake-sh or --photo-exposure")
+			return false
+		}
+		if !o.recipe_set do o.recipe = .Brush // 0066: Brush's recipe is the default
+		if o.max_splats == 0 do o.max_splats = cpu.BRUSH_MAX_SPLATS if o.recipe == .Brush else MCMC_MAX_SPLATS
+		if o.min_scale >= 0 && o.recipe != .Brush {
+			fmt.eprintln("photos: --min-scale-factor is --recipe brush's 3D filter")
+			return false
+		}
+		if o.min_scale < 0 do o.min_scale = cpu.BRUSH_MIN_SCALE_FACTOR
+	} else if o.min_scale >= 0 {
+		fmt.eprintln("photos: --min-scale-factor is --from-points' (--recipe brush)")
+		return false
+	} else if o.recipe_set {
+		fmt.eprintln("photos: --recipe is --from-points' recipe")
+		return false
+	} else if o.max_splats > 0 {
+		fmt.eprintln("photos: --max-splats is --from-points' cap")
+		return false
+	}
+	if photo_training {
+		if o.keep < 1 || o.crop != nil {
+			fmt.eprintln("photos: --keep and --crop do not go with training on photos: --cut says which splats train, and every splat draws")
+			return false
+		}
+		if o.export == "" {
+			fmt.eprintln("photos: training on photos needs --export OUT.ply (or .spz): the cut's trained splats are written there")
+			return false
+		}
+		if o.photo_sh || o.photo_dump != "" || o.photo_renders != "" {
+			fmt.eprintln("photos: --photo-sh, --photo-dump and --photo-renders go with --train 0")
+			return false
+		}
+	} else if o.photo_bake_sh && o.colmap == "" {
+		fmt.eprintln("photos: --photo-bake-sh goes with --colmap")
+		return false
+	} else if o.photo_exposure || o.photo_lr > 0 {
+		fmt.eprintln("photos: --photo-exposure and --photo-lr go with --colmap and --train N")
+		return false
+	}
+	return true
+}

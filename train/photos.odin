@@ -346,12 +346,23 @@ photo_bake_sh :: proc(ps: ^Photo_Set, path: string, extent: f32, params: []Splat
 	return true
 }
 
-photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, sh_path := "", dump_dir := "", bake_path := "", renders_dir := "", ply_path := "") -> bool {
+// photo_judge's flags, as the command line gives them (see the usage).
+Photo_Judge_Options :: struct {
+	colmap_dir:  string, // the COLMAP text model
+	long_side:   int,    // the photos' long side, px
+	sh_path:     string, // the .ply whose SH to judge with too (--photo-sh)
+	dump_dir:    string, // --photo-dump
+	bake_path:   string, // the .ply whose SH become the base colour (--photo-bake-sh); "": none
+	renders_dir: string, // --photo-renders
+	ply_path:    string, // the source .ply, if it is one
+}
+
+photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: Photo_Judge_Options) -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
 	}
-	ps, ok := photo_set_init(colmap_dir, long_side)
+	ps, ok := photo_set_init(o.colmap_dir, o.long_side)
 	if !ok do return false
 	defer photo_set_destroy(&ps)
 	m := &ps.model
@@ -371,12 +382,12 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 	// --photo-renders: the .ply's own f32 fields (0073's loader), not the
 	// viewer's packing (8-bit colour clamped to [0, 1], 16-bit scale and
 	// rotation), so the renders are the file's and can be set beside Brush's
-	if renders_dir != "" && ply_path != "" {
-		c, err := cpu.load_ply_train(ply_path)
+	if o.renders_dir != "" && o.ply_path != "" {
+		c, err := cpu.load_ply_train(o.ply_path)
 		if err != "" {
-			fmt.eprintfln("photos: --photo-renders: %s: %s; judging the packed copy", ply_path, err)
+			fmt.eprintfln("photos: --photo-renders: %s: %s; judging the packed copy", o.ply_path, err)
 		} else if len(c.splats) != n {
-			fmt.eprintfln("photos: --photo-renders: %s holds %d splats, %d loaded; judging the packed copy", ply_path, len(c.splats), n)
+			fmt.eprintfln("photos: --photo-renders: %s holds %d splats, %d loaded; judging the packed copy", o.ply_path, len(c.splats), n)
 			cpu.train_capture_destroy(&c)
 		} else {
 			for s, i in c.splats do params[i] = splat_32(s)
@@ -384,17 +395,17 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 			fmt.println("photos: --photo-renders: judging the .ply's f32 fields, on black as Brush's eval")
 		}
 	}
-	if bake_path != "" && !photo_bake_sh(&ps, bake_path, extent, params) do return false
+	if o.bake_path != "" && !photo_bake_sh(&ps, o.bake_path, extent, params) do return false
 
 	sh: cpu.Sh_Set
 	sh_params: []Splat_32
 	sh_rgb: [][3]f32
-	if sh_path != "" {
+	if o.sh_path != "" {
 		tl := time.tick_now()
 		err: string
-		sh, err = cpu.load_ply_sh(sh_path)
+		sh, err = cpu.load_ply_sh(o.sh_path)
 		if err != "" {
-			fmt.eprintfln("photos: --photo-sh: %s: %s", sh_path, err)
+			fmt.eprintfln("photos: --photo-sh: %s: %s", o.sh_path, err)
 			return false
 		}
 		if len(sh.pos) != n {
@@ -407,7 +418,7 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 		copy(sh_params, params)
 		fmt.printfln("photos: SH degree %d for %d splats read in %.1f s", sh.degree, n, time.duration_seconds(time.tick_since(tl)))
 	}
-	defer if sh_path != "" {
+	defer if o.sh_path != "" {
 		cpu.sh_destroy(sh)
 		delete(sh_params)
 		delete(sh_rgb)
@@ -435,8 +446,8 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 		blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 		return st, true
 	}
-	black = renders_dir != ""
-	if renders_dir != "" do os.make_directory_all(renders_dir)
+	black = o.renders_dir != ""
+	if o.renders_dir != "" do os.make_directory_all(o.renders_dir)
 	st := photo_step_init(g, &ps, params, 0) or_return
 	defer step_destroy(&st)
 	grown := 0
@@ -474,12 +485,12 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 			e = eval(g, &st, target, {cam}, {0}, true)
 		}
 		j := Judged{i = i, psnr = e.psnr, ssim = e.ssim}
-		if renders_dir != "" do write_render(g, &st, &ps, renders_dir, m.images[i].name, "")
-		if sh_path != "" {
+		if o.renders_dir != "" do write_render(g, &st, &ps, o.renders_dir, m.images[i].name, "")
+		if o.sh_path != "" {
 			sh_upload(g, &st, &ps, i, sh, sh_params, sh_rgb)
 			es := eval(g, &st, target, {cam}, {0}, true)
 			j.sh_psnr, j.sh_ssim = es.psnr, es.ssim
-			if renders_dir != "" do write_render(g, &st, &ps, renders_dir, m.images[i].name, "_sh")
+			if o.renders_dir != "" do write_render(g, &st, &ps, o.renders_dir, m.images[i].name, "_sh")
 			pairs = max(pairs, es.pairs)
 			dc_upload(g, &st, params)
 		}
@@ -492,7 +503,7 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 		in_view_photos += 1
 		if e.views == 1 do append(&judged, j)
 		if check.verbose {
-			if sh_path != "" {
+			if o.sh_path != "" {
 				fmt.printfln("photos: %s  PSNR %.2f dB, SSIM %.4f  |  with SH %.2f dB, %.4f  |  %d beyond far", m.images[i].name, e.psnr, e.ssim, j.sh_psnr, j.sh_ssim, far)
 			} else {
 				fmt.printfln("photos: %s  PSNR %.2f dB, SSIM %.4f  |  %d beyond far", m.images[i].name, e.psnr, e.ssim, far)
@@ -521,7 +532,7 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 		"photos: %d splats against %d held-out photos: PSNR %.2f dB, SSIM %.4f  |  worst %s %.2f dB, best %s %.2f dB",
 		n, len(judged), psnr, ssim, m.images[worst.i].name, worst.psnr, m.images[best.i].name, best.psnr,
 	)
-	if sh_path != "" {
+	if o.sh_path != "" {
 		fmt.printfln("photos: with the .ply's view-dependent colour (SH degree %d), as its trainer drew it: PSNR %.2f dB (%+.2f), SSIM %.4f (%+.4f)", sh.degree, sh_psnr, sh_psnr - psnr, sh_ssim, sh_ssim - ssim)
 	}
 	near, far := cpu.clip_planes(extent, false, 0)
@@ -533,8 +544,8 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 		"photos: %.1f s: loading %.0f ms a photo, render and judge %.0f ms (SSIM on the CPU); at most %d tile pairs (capacity %d, grown %d times)",
 		time.duration_seconds(time.tick_since(t0)), 1000 * load_s / f64(len(judged)), 1000 * judge_s / f64(len(judged)), pairs, st.capacity, grown,
 	)
-	if dump_dir != "" {
-		os.make_directory_all(dump_dir)
+	if o.dump_dir != "" {
+		os.make_directory_all(o.dump_dir)
 		picks := [3]Judged{worst, judged[len(judged) / 2], best}
 		tags := [3]string{"worst", "median", "best"}
 		for pk, r in picks {
@@ -545,7 +556,7 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 			panels := make([dynamic][]u8, context.temp_allocator)
 			eval(g, &st, target, {cam}, {0}, false)
 			if rgb, rok := render_rgb8(g, &st); rok do append(&panels, rgb)
-			if sh_path != "" {
+			if o.sh_path != "" {
 				sh_upload(g, &st, &ps, pk.i, sh, sh_params, sh_rgb)
 				eval(g, &st, target, {cam}, {0}, false)
 				if rgb, rok := render_rgb8(g, &st); rok do append(&panels, rgb)
@@ -562,12 +573,12 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: stri
 			for y in 0 ..< ps.h do for pi in 0 ..< k {
 				copy(out[(y * k + pi) * row:][:row], panels[pi][y * row:][:row])
 			}
-			path := fmt.ctprintf("%s/%s_%s.png", dump_dir, tags[r], filepath.stem(m.images[pk.i].name))
+			path := fmt.ctprintf("%s/%s_%s.png", o.dump_dir, tags[r], filepath.stem(m.images[pk.i].name))
 			// the stride is i32 or ptrdiff_t, by Odin version
 			if stbi.write_png(path, i32(ps.w * k), i32(ps.h), 3, raw_data(out), auto_cast (row * k)) == 0 {
 				fmt.eprintfln("photos: could not write %s", path)
 			} else {
-				fmt.printfln("photos: wrote %s (%s)", path, "render, render with SH, photo" if sh_path != "" else "render, photo")
+				fmt.printfln("photos: wrote %s (%s)", path, "render, render with SH, photo" if o.sh_path != "" else "render, photo")
 			}
 			delete(out)
 			for p in panels do delete(p)
