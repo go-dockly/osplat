@@ -441,6 +441,45 @@ BLEND_IMAGE_TOLERANCE :: 2e-3    // per channel, most pixels
 BLEND_GRAD_TOLERANCE :: 1e-2     // per splat and group, relative
 BLEND_BAD_SHARE :: 2e-3          // splats allowed over it
 
+// blend_check's state: the blend on the cloud's splats from cam, what it
+// read back, and the verdicts.
+@(private = "file")
+Blend_Check :: struct {
+	g:         ^gpu.Device,
+	name:      string,
+	alpha_max: f32,
+	tb:        Blend,
+	bg:        [3]f32,
+	w:         int,
+	h:         int,
+	weights:   [][4]f32,
+	n:         u64,
+	count:     int,
+	order:     []u32,
+	proj:      []cpu.Projected,
+	gpu_img:   [][4]f32,
+	gpu_grads: []f32,
+	splats:    []cpu.Blend_Splat,
+	px:        []cpu.Blend_Pixel,
+	grads:     []cpu.Blend_Grad,
+	img_max:   f64,
+	img_over:  int,
+	bad:       int,
+	l2:        [4]f64,
+	l2_worst:  f64,
+	img_ok:    bool,
+	grads_ok:  bool,
+}
+
+@(private = "file")
+blend_check_destroy :: proc(bc: ^Blend_Check) {
+	delete(bc.grads)
+	delete(bc.px)
+	delete(bc.splats)
+	delete(bc.weights)
+	blend_destroy(&bc.tb)
+}
+
 // --check: the training blend on the frame the tiles check just drew (its
 // projected splats, depth order and tile lists), against cpu.blend_forward
 // and cpu.blend_backward with the same alpha_max and dL/dC.
@@ -452,103 +491,117 @@ BLEND_BAD_SHARE :: 2e-3          // splats allowed over it
 // alpha_max: training's 0.999 by default; the synthetic scene's splats stay
 // under it, so one view uses less to reach the clamp.
 blend_check :: proc(g: ^gpu.Device, p: ^render.Project, s: ^render.Sort, tl: ^render.Tiles, name: string, alpha_max := f32(cpu.ALPHA_MAX_TRAIN)) -> bool {
-	tb, ok := blend_init(g, p, tl)
-	defer blend_destroy(&tb)
+	bc_state := Blend_Check{g = g, name = name, alpha_max = alpha_max}
+	bc := &bc_state
+	defer blend_check_destroy(bc)
+	ok: bool
+	bc.tb, ok = blend_init(bc.g, p, tl)
 	if !ok {
-		check.headline("check train    %-8s skipped: no f32 atomics on this adapter", name)
+		check.headline("check train    %-8s skipped: no f32 atomics on this adapter", bc.name)
 		return true
 	}
 	bg8 := render.BACKGROUND
-	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
-	blend_set(g, &tb, bg, alpha_max)
-	w, h := int(tb.w), int(tb.h)
-	weights := make([][4]f32, w * h)
-	defer delete(weights)
-	for y in 0 ..< h do for x in 0 ..< w {
+	bc.bg = [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
+	blend_set(bc.g, &bc.tb, bc.bg, bc.alpha_max)
+	bc.w, bc.h = int(bc.tb.w), int(bc.tb.h)
+	bc.weights = make([][4]f32, bc.w * bc.h)
+	for y in 0 ..< bc.h do for x in 0 ..< bc.w {
 		c := check_weight(x, y)
-		weights[y * w + x] = {c.r, c.g, c.b, 0}
+		bc.weights[y * bc.w + x] = {c.r, c.g, c.b, 0}
 	}
-	wgpu.QueueWriteBuffer(g.queue, tb.dl_dc, 0, raw_data(weights), uint(len(weights) * 16))
+	wgpu.QueueWriteBuffer(bc.g.queue, bc.tb.dl_dc, 0, raw_data(bc.weights), uint(len(bc.weights) * 16))
 
-	n := u64(tb.n)
+	bc.n = u64(bc.tb.n)
 	off_order := u64(16)
-	off_proj := off_order + n * 4
-	off_img := off_proj + n * size_of(cpu.Projected)
-	off_grads := off_img + u64(w * h) * 16
-	size := off_grads + n * GRAD_FLOATS * 4
-	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "train check readback", usage = {.MapRead, .CopyDst}, size = size})
+	off_proj := off_order + bc.n * 4
+	off_img := off_proj + bc.n * size_of(cpu.Projected)
+	off_grads := off_img + u64(bc.w * bc.h) * 16
+	size := off_grads + bc.n * GRAD_FLOATS * 4
+	rb := wgpu.DeviceCreateBuffer(bc.g.device, &{label = "train check readback", usage = {.MapRead, .CopyDst}, size = size})
 	defer gpu.release_buffer(rb)
-	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	blend_encode(&tb, enc)
+	enc := wgpu.DeviceCreateCommandEncoder(bc.g.device, nil)
+	blend_encode(&bc.tb, enc)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.args, 0, rb, 0, 16)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, s.out_vals, 0, rb, off_order, n * 4)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.projected, 0, rb, off_proj, n * size_of(cpu.Projected))
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, tb.image, 0, rb, off_img, u64(w * h) * 16)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, tb.grads, 0, rb, off_grads, n * GRAD_FLOATS * 4)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, s.out_vals, 0, rb, off_order, bc.n * 4)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.projected, 0, rb, off_proj, bc.n * size_of(cpu.Projected))
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, bc.tb.image, 0, rb, off_img, u64(bc.w * bc.h) * 16)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, bc.tb.grads, 0, rb, off_grads, bc.n * GRAD_FLOATS * 4)
 	cmd := wgpu.CommandEncoderFinish(enc, nil)
-	wgpu.QueueSubmit(g.queue, {cmd})
+	wgpu.QueueSubmit(bc.g.queue, {cmd})
 	wgpu.CommandBufferRelease(cmd)
 	wgpu.CommandEncoderRelease(enc)
 	mapped := false
 	wgpu.BufferMapAsync(rb, {.Read}, 0, uint(size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
 		(^bool)(ud1)^ = status == .Success
 	}, userdata1 = &mapped})
-	wgpu.DevicePoll(g.device, true)
-	wgpu.InstanceProcessEvents(g.instance)
+	wgpu.DevicePoll(bc.g.device, true)
+	wgpu.InstanceProcessEvents(bc.g.instance)
 	if !mapped {
 		fmt.eprintln("train check: readback failed")
 		return false
 	}
 	defer wgpu.BufferUnmap(rb)
 	bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
-	count := int((^u32)(&bytes[render.VISIBLE_OFFSET])^)
-	order := ([^]u32)(&bytes[off_order])[:count]
-	proj := ([^]cpu.Projected)(&bytes[off_proj])[:n]
-	gpu_img := ([^][4]f32)(&bytes[off_img])[:w * h]
-	gpu_grads := ([^]f32)(&bytes[off_grads])[:n * GRAD_FLOATS]
+	bc.count = int((^u32)(&bytes[render.VISIBLE_OFFSET])^)
+	bc.order = ([^]u32)(&bytes[off_order])[:bc.count]
+	bc.proj = ([^]cpu.Projected)(&bytes[off_proj])[:bc.n]
+	bc.gpu_img = ([^][4]f32)(&bytes[off_img])[:bc.w * bc.h]
+	bc.gpu_grads = ([^]f32)(&bytes[off_grads])[:bc.n * GRAD_FLOATS]
 
+	blend_check_cpu(bc) or_return
+	blend_check_groups(bc) or_return
+	blend_check_exercised(bc) or_return
+	blend_check_timing(bc) or_return
+	return bc.img_ok && bc.grads_ok
+}
+
+// cpu.blend on the same splats.
+@(private = "file")
+blend_check_cpu :: proc(bc: ^Blend_Check) -> bool {
 	// the CPU's, from the same splats
-	screen := [2]f32{f32(w), f32(h)}
-	splats := make([]cpu.Blend_Splat, n)
-	defer delete(splats)
-	for slot in order do splats[slot] = cpu.blend_splat_from_projected(proj[slot], screen)
-	bg64 := [3]f64{f64(bg.r), f64(bg.g), f64(bg.b)}
-	img, px := cpu.blend_forward(splats, order, w, h, bg64, f64(alpha_max))
+	screen := [2]f32{f32(bc.w), f32(bc.h)}
+	bc.splats = make([]cpu.Blend_Splat, bc.n)
+	for slot in bc.order do bc.splats[slot] = cpu.blend_splat_from_projected(bc.proj[slot], screen)
+	bg64 := [3]f64{f64(bc.bg.r), f64(bc.bg.g), f64(bc.bg.b)}
+	img, _px := cpu.blend_forward(bc.splats, bc.order, bc.w, bc.h, bg64, f64(bc.alpha_max))
+	bc.px = _px
 	defer delete(img)
-	defer delete(px)
-	dl := make([][3]f64, w * h)
+	dl := make([][3]f64, bc.w * bc.h)
 	defer delete(dl)
-	for c, i in weights do dl[i] = {f64(c.r), f64(c.g), f64(c.b)}
-	grads := make([]cpu.Blend_Grad, n)
-	defer delete(grads)
-	cpu.blend_backward(splats, order, w, h, bg64, f64(alpha_max), px, dl, grads)
+	for c, i in bc.weights do dl[i] = {f64(c.r), f64(c.g), f64(c.b)}
+	bc.grads = make([]cpu.Blend_Grad, bc.n)
+	cpu.blend_backward(bc.splats, bc.order, bc.w, bc.h, bg64, f64(bc.alpha_max), bc.px, dl, bc.grads)
 
-	img_max: f64
-	img_over := 0
+	bc.img_over = 0
 	for c, i in img do for k in 0 ..< 3 {
-		d := abs(f64(gpu_img[i][k]) - c[k])
-		img_max = max(img_max, d)
-		if d > BLEND_IMAGE_TOLERANCE do img_over += 1
+		d := abs(f64(bc.gpu_img[i][k]) - c[k])
+		bc.img_max = max(bc.img_max, d)
+		if d > BLEND_IMAGE_TOLERANCE do bc.img_over += 1
 	}
+	return true
+}
+
+// The image and each group of gradients against the CPU's.
+@(private = "file")
+blend_check_groups :: proc(bc: ^Blend_Check) -> bool {
 	// per group: centre 0..2, conic 2..5, colour 5..8, opacity 8
 	GROUPS :: [4][2]int{{0, 2}, {2, 5}, {5, 8}, {8, 9}}
-	GROUP_NAMES :: [4]string{"centre", "conic", "colour", "opacity"}
 	big: [4]f64
-	for slot in order {
-		gc := grads[slot]
+	for slot in bc.order {
+		gc := bc.grads[slot]
 		v := ([^]f64)(&gc)
 		for gr, gi in GROUPS do for j in gr[0] ..< gr[1] do big[gi] = max(big[gi], abs(v[j]))
 	}
 	diff2, ref2: [4]f64
-	bad := 0
+	bc.bad = 0
 	worst: f64
-	for slot in order {
-		gc := grads[slot]
+	for slot in bc.order {
+		gc := bc.grads[slot]
 		v := ([^]f64)(&gc)
 		splat_bad := false
 		for gr, gi in GROUPS {
 			for j in gr[0] ..< gr[1] {
-				gv := f64(gpu_grads[int(slot) * GRAD_FLOATS + j])
+				gv := f64(bc.gpu_grads[int(slot) * GRAD_FLOATS + j])
 				d := abs(gv - v[j])
 				diff2[gi] += d * d
 				ref2[gi] += v[j] * v[j]
@@ -557,55 +610,68 @@ blend_check :: proc(g: ^gpu.Device, p: ^render.Project, s: ^render.Sort, tl: ^re
 				if rel > BLEND_GRAD_TOLERANCE do splat_bad = true
 			}
 		}
-		if splat_bad do bad += 1
+		if splat_bad do bc.bad += 1
 	}
-	l2: [4]f64
-	l2_worst: f64
 	for gi in 0 ..< 4 {
-		l2[gi] = math.sqrt(diff2[gi] / max(ref2[gi], 1e-300))
-		l2_worst = max(l2_worst, l2[gi])
+		bc.l2[gi] = math.sqrt(diff2[gi] / max(ref2[gi], 1e-300))
+		bc.l2_worst = max(bc.l2_worst, bc.l2[gi])
 	}
+	return true
+}
+
+// What the frame exercised, said.
+@(private = "file")
+blend_check_exercised :: proc(bc: ^Blend_Check) -> bool {
 	// what the frame exercised: pixels stopped at T < 1e-4, fragments clamped
 	stopped, clamped := 0, 0
 	{
-		lists := cpu.blend_lists(splats, order, w, h, context.temp_allocator)
-		for y in 0 ..< h do for x in 0 ..< w {
-			pp := px[y * w + x]
+		lists := cpu.blend_lists(bc.splats, bc.order, bc.w, bc.h, context.temp_allocator)
+		for y in 0 ..< bc.h do for x in 0 ..< bc.w {
+			pp := bc.px[y * bc.w + x]
 			if pp.T < cpu.BLEND_T_STOP do stopped += 1
 			list := cpu.blend_list_at(lists, x, y)
 			for k in 0 ..< int(pp.last) {
-				f, fok := cpu.blend_fragment(splats[list[k]], {f64(x) + 0.5, f64(y) + 0.5}, f64(alpha_max))
+				f, fok := cpu.blend_fragment(bc.splats[list[k]], {f64(x) + 0.5, f64(y) + 0.5}, f64(bc.alpha_max))
 				if fok && f.clamped do clamped += 1
 			}
 		}
 	}
-	channels := w * h * 3
-	img_ok := img_over * 1000 <= channels && img_max <= 0.05
-	grads_ok := f64(bad) <= BLEND_BAD_SHARE * f64(max(count, 1)) && l2_worst <= 1e-3
+	channels := bc.w * bc.h * 3
+	bc.img_ok = bc.img_over * 1000 <= channels && bc.img_max <= 0.05
+	bc.grads_ok = f64(bc.bad) <= BLEND_BAD_SHARE * f64(max(bc.count, 1)) && bc.l2_worst <= 1e-3
 	check.line(
 		"check train    %-8s alpha_max %.2f, %d splats, %d px stopped, %d fragments clamped  |  image vs cpu.blend_forward: max %.1e, %.3f%% of channels over %.0e  |  %s",
-		name, alpha_max, count, stopped, clamped, img_max, 100 * f64(img_over) / f64(channels), BLEND_IMAGE_TOLERANCE, "ok" if img_ok else "MISMATCH",
+		bc.name, bc.alpha_max, bc.count, stopped, clamped, bc.img_max, 100 * f64(bc.img_over) / f64(channels), BLEND_IMAGE_TOLERANCE, "ok" if bc.img_ok else "MISMATCH",
 	)
 	check.line(
 		"check train    %-8s gradients vs cpu.blend_backward: %d splats (%.3f%%) over %.0e relative; L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
-		name, bad, 100 * f64(bad) / f64(max(count, 1)), BLEND_GRAD_TOLERANCE,
-		GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], "ok" if grads_ok else "MISMATCH",
+		bc.name, bc.bad, 100 * f64(bc.bad) / f64(max(bc.count, 1)), BLEND_GRAD_TOLERANCE,
+		BLEND_CHECK_GROUP_NAMES[0], bc.l2[0], BLEND_CHECK_GROUP_NAMES[1], bc.l2[1], BLEND_CHECK_GROUP_NAMES[2], bc.l2[2], BLEND_CHECK_GROUP_NAMES[3], bc.l2[3], "ok" if bc.grads_ok else "MISMATCH",
 	)
+	return true
+}
+
+// --check's timing line: the backward's wall time, the best of five.
+@(private = "file")
+blend_check_timing :: proc(bc: ^Blend_Check) -> bool {
 	// How long the pass takes: wall time from submit to done, the best of
 	// five. Enough to choose between atomics per fragment and a sum per
 	// tile first; the frame's passes are timed on the GPU.
 	best := max(f64)
 	for _ in 0 ..< 5 {
-		e := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		blend_encode(&tb, e)
+		e := wgpu.DeviceCreateCommandEncoder(bc.g.device, nil)
+		blend_encode(&bc.tb, e)
 		c := wgpu.CommandEncoderFinish(e, nil)
 		t0 := time.tick_now()
-		wgpu.QueueSubmit(g.queue, {c})
-		wgpu.DevicePoll(g.device, true)
+		wgpu.QueueSubmit(bc.g.queue, {c})
+		wgpu.DevicePoll(bc.g.device, true)
 		best = min(best, time.duration_milliseconds(time.tick_since(t0)))
 		wgpu.CommandBufferRelease(c)
 		wgpu.CommandEncoderRelease(e)
 	}
-	check.line("check train    %-8s forward and backward: %.2f ms (wall, best of 5)", name, best)
-	return img_ok && grads_ok
+	check.line("check train    %-8s forward and backward: %.2f ms (wall, best of 5)", bc.name, best)
+	return true
 }
+
+@(private = "file")
+BLEND_CHECK_GROUP_NAMES :: [4]string{"centre", "conic", "colour", "opacity"}

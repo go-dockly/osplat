@@ -878,6 +878,44 @@ tiles_destroy :: proc(tl: ^Tiles) {
 	tl^ = {}
 }
 
+Combo :: struct {
+	variant: Raster_Variant,
+	bin:     Bin_Variant,
+}
+
+// What tiles_check's variants share: the readback's layout, the reference
+// image and splats the first one leaves, and the tallies.
+@(private = "file")
+Tiles_Check :: struct {
+	g:            ^gpu.Device,
+	p:            ^Project,
+	s:            ^Sort,
+	tl:           ^Tiles,
+	cam:          cpu.Project_Camera,
+	name:         string,
+	reproject:    bool,
+	n:            u64,
+	row:          u64,
+	off_order:    u64,
+	off_proj:     u64,
+	off_img:      u64,
+	off_pairs:    u64,
+	size:         u64,
+	rb:           wgpu.Buffer,
+	want:         []u8,
+	poison:       []u8,
+	ref_order:    []u32,
+	ref_proj:     []cpu.Projected,
+	all_ok:       bool,
+	counts_n:     int,
+	counts_worst: f64,
+	counts_bad:   [dynamic]string,
+	rest_n:       int,
+	rest_worst:   int,
+	rest_over:    int,
+	rest_bad:     [dynamic]string,
+}
+
 // --check: render one frame with the tiles for `cam`, read back the image,
 // the depth order and the projected splats, and draw the same frame with
 // cpu.raster_reference (far to near over every quad, no tiles). Both are the
@@ -904,10 +942,6 @@ tiles_check :: proc(g: ^gpu.Device, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "tiles check readback", usage = {.MapRead, .CopyDst}, size = size})
 	defer gpu.release_buffer(rb)
 
-	Combo :: struct {
-		variant: Raster_Variant,
-		bin:     Bin_Variant,
-	}
 	in_use := Combo{tl.variant, tl.bin}
 	defer tiles_choose(tl, in_use.variant, in_use.bin)
 	combos := make([dynamic]Combo, context.temp_allocator)
@@ -932,132 +966,142 @@ tiles_check :: proc(g: ^gpu.Device, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.
 	counts_bad := make([dynamic]string, context.temp_allocator)
 	rest_n, rest_worst, rest_over := 0, 0, 0
 	rest_bad := make([dynamic]string, context.temp_allocator)
-	for combo, ci in combos {
-		tiles_choose(tl, combo.variant, combo.bin)
-		wgpu.QueueWriteTexture(g.queue, &{texture = tl.image, aspect = .All}, raw_data(poison), uint(len(poison)), &{bytesPerRow = tl.w * 4, rowsPerImage = tl.h}, &{tl.w, tl.h, 1})
-		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		if ci == 0 {
-			if reproject {
-				project_set_camera(g, p, cam, write_src = true, reset = false)
-				reproject_encode(p, enc, nil)
-			} else {
-				project_set_camera(g, p, cam, write_src = false)
-				project_encode(p, enc, nil)
-				sort_encode(s, enc, nil)
-			}
-		}
-		tiles_encode(tl, enc, nil)
-		if ci == 0 {
-			wgpu.CommandEncoderCopyBufferToBuffer(enc, p.args, 0, rb, 0, 16)
-			wgpu.CommandEncoderCopyBufferToBuffer(enc, s.out_vals, 0, rb, off_order, n * 4)
-			wgpu.CommandEncoderCopyBufferToBuffer(enc, p.projected, 0, rb, off_proj, n * size_of(cpu.Projected))
-		}
-		wgpu.CommandEncoderCopyTextureToBuffer(enc,
-			&{texture = tl.image, aspect = .All},
-			&{layout = {offset = off_img, bytesPerRow = u32(row), rowsPerImage = tl.h}, buffer = rb},
-			&{tl.w, tl.h, 1},
-		)
-		wgpu.CommandEncoderCopyBufferToBuffer(enc, tl.pair_args, 0, rb, off_pairs, 16)
-		cmd := wgpu.CommandEncoderFinish(enc, nil)
-		wgpu.QueueSubmit(g.queue, {cmd})
-		wgpu.CommandBufferRelease(cmd)
-		wgpu.CommandEncoderRelease(enc)
-
-		mapped := false
-		wgpu.BufferMapAsync(rb, {.Read}, 0, uint(size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
-			(^bool)(ud1)^ = status == .Success
-		}, userdata1 = &mapped})
-		wgpu.DevicePoll(g.device, true)
-		wgpu.InstanceProcessEvents(g.instance)
-		if !mapped {
-			fmt.eprintln("tiles check: readback failed")
-			return false
-		}
-		bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
-		count := int((^u32)(&bytes[VISIBLE_OFFSET])^)
-		pairs := ([^]u32)(&bytes[off_pairs])[:4]
-		if ci == 0 {
-			order := ([^]u32)(&bytes[off_order])[:count]
-			proj := ([^]cpu.Projected)(&bytes[off_proj])[:n]
-			bg := BACKGROUND
-			want = cpu.raster_reference(proj, order, int(tl.w), int(tl.h), {f32(bg.r), f32(bg.g), f32(bg.b)} / 255)
-			if tl.stats {
-				ref_order = make([]u32, count)
-				ref_proj = make([]cpu.Projected, n)
-				copy(ref_order, order)
-				copy(ref_proj, proj)
-			}
-		}
-
-		max_diff, over2, sum := 0, 0, 0
-		for y in 0 ..< int(tl.h) do for x in 0 ..< int(tl.w) {
-			gi := u64(off_img) + u64(y) * row + u64(x) * 4
-			for k in 0 ..< 3 {
-				d := abs(int(bytes[gi + u64(k)]) - int(want[(y * int(tl.w) + x) * 4 + k]))
-				max_diff = max(max_diff, d)
-				sum += d
-				if d > 2 do over2 += 1
-			}
-		}
-		pairs_wanted, pairs_fit := pairs[2], pairs[1]
-		wgpu.BufferUnmap(rb)
-
-		px := int(tl.w * tl.h) * 3
-		ok := pairs_wanted <= pairs_fit && over2 <= px / 1000 && max_diff <= 24
-		all_ok &&= ok
-		if ci == 0 {
-			check.line(
-				"check %-8s %-8s %-6s %d splats, %d pairs (%.2f a splat, capacity %d)%s  |  image vs CPU reference: max %d/255, mean %.3f, %.3f%% of channels over 2/255  |  %s",
-				name, RASTER_SHAPES[combo.variant].name, "folded" if combo.bin == .Folded else "count", count, pairs_wanted, f64(pairs_wanted) / max(f64(count), 1), tl.capacity,
-				"  OVERFLOW" if pairs_wanted > pairs_fit else "",
-				max_diff, f64(sum) / f64(px), 100 * f64(over2) / f64(px), "ok" if ok else "MISMATCH",
-			)
-		} else {
-			rest_n += 1
-			rest_worst = max(rest_worst, max_diff)
-			rest_over = max(rest_over, over2)
-			if !ok do append(&rest_bad, fmt.tprintf("%s/%s", RASTER_SHAPES[combo.variant].name, "folded" if combo.bin == .Folded else "count"))
-		}
-
-		if !tl.stats do continue
-		got, _, got_ok := tiles_count(g, tl, combo.variant)
-		if !got_ok do return false
-		sh := RASTER_SHAPES[combo.variant]
-		ref := cpu.raster_counts(ref_proj, ref_order, int(tl.w), int(tl.h), int(sh.batch), int(sh.subw))
-		// Relative differences. The GPU's exp and unpack round differently
-		// from the CPU's, so a pixel can turn opaque one entry earlier or
-		// later, and a tile's last batch move by one; a broken count is off
-		// by whole pixels' or tiles' worth.
-		rel :: proc(a, b: u64) -> f64 {return abs(f64(a) - f64(b)) / max(f64(b), 1)}
-		worst := max(rel(got.loaded, ref.loaded), rel(got.walked, ref.walked), rel(got.blended, ref.blended), rel(got.opaque, ref.opaque))
-		c_ok := worst <= COUNTS_TOLERANCE
-		all_ok &&= c_ok
-		if ci == 0 {
-			px := f64(tl.w * tl.h)
-			check.line(
-				"check %-8s %-8s counts  loaded %d (cpu %+d), walked %d (%+d), blended %d (%+d), opaque px %d (%+d)  |  %.1f walked, %.1f blended a px  |  worst %.1e  |  %s",
-				name, sh.name, got.loaded, i64(got.loaded) - i64(ref.loaded), got.walked, i64(got.walked) - i64(ref.walked),
-				got.blended, i64(got.blended) - i64(ref.blended), got.opaque, i64(got.opaque) - i64(ref.opaque),
-				f64(got.walked) / px, f64(got.blended) / px, worst, "ok" if c_ok else "MISMATCH",
-			)
-		} else {
-			counts_n += 1
-			counts_worst = max(counts_worst, worst)
-			if !c_ok do append(&counts_bad, fmt.tprintf("%s/%s", sh.name, "folded" if combo.bin == .Folded else "count"))
-		}
-	}
-	if rest_n > 0 {
+	tc := Tiles_Check{g = g, p = p, s = s, tl = tl, cam = cam, name = name, reproject = reproject, n = n, row = row, off_order = off_order, off_proj = off_proj, off_img = off_img, off_pairs = off_pairs, size = size, rb = rb, want = want, poison = poison, ref_order = ref_order, ref_proj = ref_proj, all_ok = all_ok, counts_n = counts_n, counts_worst = counts_worst, counts_bad = counts_bad, rest_n = rest_n, rest_worst = rest_worst, rest_over = rest_over, rest_bad = rest_bad}
+	for combo, ci in combos do tiles_check_combo(&tc, combo, ci) or_return
+	want = tc.want
+	ref_order = tc.ref_order
+	ref_proj = tc.ref_proj
+	if tc.rest_n > 0 {
 		check.line(
 			"check %-8s %d more variants on the same splats  |  worst max %d/255, worst %.3f%% of channels over 2/255  |  %s%s",
-			name, rest_n, rest_worst, 100 * f64(rest_over) / f64(int(tl.w * tl.h) * 3),
-			"ok" if len(rest_bad) == 0 else "MISMATCH: ", strings.join(rest_bad[:], " ", context.temp_allocator),
+			name, tc.rest_n, tc.rest_worst, 100 * f64(tc.rest_over) / f64(int(tl.w * tl.h) * 3),
+			"ok" if len(tc.rest_bad) == 0 else "MISMATCH: ", strings.join(tc.rest_bad[:], " ", context.temp_allocator),
 		)
 	}
-	if counts_n > 0 {
+	if tc.counts_n > 0 {
 		check.line(
 			"check %-8s counts of %d more variants vs cpu.raster_counts  |  worst %.1e  |  %s%s",
-			name, counts_n, counts_worst, "ok" if len(counts_bad) == 0 else "MISMATCH: ", strings.join(counts_bad[:], " ", context.temp_allocator),
+			name, tc.counts_n, tc.counts_worst, "ok" if len(tc.counts_bad) == 0 else "MISMATCH: ", strings.join(tc.counts_bad[:], " ", context.temp_allocator),
 		)
 	}
-	return all_ok
+	return tc.all_ok
+}
+
+// One raster variant and binning: drawn over magenta, its image against the
+// first's (or the CPU's), its counts and the rest; false if a readback failed.
+@(private = "file")
+tiles_check_combo :: proc(tc: ^Tiles_Check, combo: Combo, ci: int) -> bool {
+	tiles_choose(tc.tl, combo.variant, combo.bin)
+	wgpu.QueueWriteTexture(tc.g.queue, &{texture = tc.tl.image, aspect = .All}, raw_data(tc.poison), uint(len(tc.poison)), &{bytesPerRow = tc.tl.w * 4, rowsPerImage = tc.tl.h}, &{tc.tl.w, tc.tl.h, 1})
+	enc := wgpu.DeviceCreateCommandEncoder(tc.g.device, nil)
+	if ci == 0 {
+		if tc.reproject {
+			project_set_camera(tc.g, tc.p, tc.cam, write_src = true, reset = false)
+			reproject_encode(tc.p, enc, nil)
+		} else {
+			project_set_camera(tc.g, tc.p, tc.cam, write_src = false)
+			project_encode(tc.p, enc, nil)
+			sort_encode(tc.s, enc, nil)
+		}
+	}
+	tiles_encode(tc.tl, enc, nil)
+	if ci == 0 {
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, tc.p.args, 0, tc.rb, 0, 16)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, tc.s.out_vals, 0, tc.rb, tc.off_order, tc.n * 4)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, tc.p.projected, 0, tc.rb, tc.off_proj, tc.n * size_of(cpu.Projected))
+	}
+	wgpu.CommandEncoderCopyTextureToBuffer(enc,
+		&{texture = tc.tl.image, aspect = .All},
+		&{layout = {offset = tc.off_img, bytesPerRow = u32(tc.row), rowsPerImage = tc.tl.h}, buffer = tc.rb},
+		&{tc.tl.w, tc.tl.h, 1},
+	)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, tc.tl.pair_args, 0, tc.rb, tc.off_pairs, 16)
+	cmd := wgpu.CommandEncoderFinish(enc, nil)
+	wgpu.QueueSubmit(tc.g.queue, {cmd})
+	wgpu.CommandBufferRelease(cmd)
+	wgpu.CommandEncoderRelease(enc)
+
+	mapped := false
+	wgpu.BufferMapAsync(tc.rb, {.Read}, 0, uint(tc.size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
+		(^bool)(ud1)^ = status == .Success
+	}, userdata1 = &mapped})
+	wgpu.DevicePoll(tc.g.device, true)
+	wgpu.InstanceProcessEvents(tc.g.instance)
+	if !mapped {
+		fmt.eprintln("tiles check: readback failed")
+		return false
+	}
+	bytes := wgpu.BufferGetConstMappedRange(tc.rb, 0, uint(tc.size))
+	count := int((^u32)(&bytes[VISIBLE_OFFSET])^)
+	pairs := ([^]u32)(&bytes[tc.off_pairs])[:4]
+	if ci == 0 {
+		order := ([^]u32)(&bytes[tc.off_order])[:count]
+		proj := ([^]cpu.Projected)(&bytes[tc.off_proj])[:tc.n]
+		bg := BACKGROUND
+		tc.want = cpu.raster_reference(proj, order, int(tc.tl.w), int(tc.tl.h), {f32(bg.r), f32(bg.g), f32(bg.b)} / 255)
+		if tc.tl.stats {
+			tc.ref_order = make([]u32, count)
+			tc.ref_proj = make([]cpu.Projected, tc.n)
+			copy(tc.ref_order, order)
+			copy(tc.ref_proj, proj)
+		}
+	}
+
+	max_diff, over2, sum := 0, 0, 0
+	for y in 0 ..< int(tc.tl.h) do for x in 0 ..< int(tc.tl.w) {
+		gi := u64(tc.off_img) + u64(y) * tc.row + u64(x) * 4
+		for k in 0 ..< 3 {
+			d := abs(int(bytes[gi + u64(k)]) - int(tc.want[(y * int(tc.tl.w) + x) * 4 + k]))
+			max_diff = max(max_diff, d)
+			sum += d
+			if d > 2 do over2 += 1
+		}
+	}
+	pairs_wanted, pairs_fit := pairs[2], pairs[1]
+	wgpu.BufferUnmap(tc.rb)
+
+	px := int(tc.tl.w * tc.tl.h) * 3
+	ok := pairs_wanted <= pairs_fit && over2 <= px / 1000 && max_diff <= 24
+	tc.all_ok &&= ok
+	if ci == 0 {
+		check.line(
+			"check %-8s %-8s %-6s %d splats, %d pairs (%.2f a splat, capacity %d)%s  |  image vs CPU reference: max %d/255, mean %.3f, %.3f%% of channels over 2/255  |  %s",
+			tc.name, RASTER_SHAPES[combo.variant].name, "folded" if combo.bin == .Folded else "count", count, pairs_wanted, f64(pairs_wanted) / max(f64(count), 1), tc.tl.capacity,
+			"  OVERFLOW" if pairs_wanted > pairs_fit else "",
+			max_diff, f64(sum) / f64(px), 100 * f64(over2) / f64(px), "ok" if ok else "MISMATCH",
+		)
+	} else {
+		tc.rest_n += 1
+		tc.rest_worst = max(tc.rest_worst, max_diff)
+		tc.rest_over = max(tc.rest_over, over2)
+		if !ok do append(&tc.rest_bad, fmt.tprintf("%s/%s", RASTER_SHAPES[combo.variant].name, "folded" if combo.bin == .Folded else "count"))
+	}
+
+	if !tc.tl.stats do return true
+	got, _, got_ok := tiles_count(tc.g, tc.tl, combo.variant)
+	if !got_ok do return false
+	sh := RASTER_SHAPES[combo.variant]
+	ref := cpu.raster_counts(tc.ref_proj, tc.ref_order, int(tc.tl.w), int(tc.tl.h), int(sh.batch), int(sh.subw))
+	// Relative differences. The GPU's exp and unpack round differently
+	// from the CPU's, so a pixel can turn opaque one entry earlier or
+	// later, and a tile's last batch move by one; a broken count is off
+	// by whole pixels' or tiles' worth.
+	rel :: proc(a, b: u64) -> f64 {return abs(f64(a) - f64(b)) / max(f64(b), 1)}
+	worst := max(rel(got.loaded, ref.loaded), rel(got.walked, ref.walked), rel(got.blended, ref.blended), rel(got.opaque, ref.opaque))
+	c_ok := worst <= COUNTS_TOLERANCE
+	tc.all_ok &&= c_ok
+	if ci == 0 {
+		px := f64(tc.tl.w * tc.tl.h)
+		check.line(
+			"check %-8s %-8s counts  loaded %d (cpu %+d), walked %d (%+d), blended %d (%+d), opaque px %d (%+d)  |  %.1f walked, %.1f blended a px  |  worst %.1e  |  %s",
+			tc.name, sh.name, got.loaded, i64(got.loaded) - i64(ref.loaded), got.walked, i64(got.walked) - i64(ref.walked),
+			got.blended, i64(got.blended) - i64(ref.blended), got.opaque, i64(got.opaque) - i64(ref.opaque),
+			f64(got.walked) / px, f64(got.blended) / px, worst, "ok" if c_ok else "MISMATCH",
+		)
+	} else {
+		tc.counts_n += 1
+		tc.counts_worst = max(tc.counts_worst, worst)
+		if !c_ok do append(&tc.counts_bad, fmt.tprintf("%s/%s", sh.name, "folded" if combo.bin == .Folded else "count"))
+	}
+	return true
 }

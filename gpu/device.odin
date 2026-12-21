@@ -66,8 +66,17 @@ init :: proc(window: glfw.WindowHandle, opts: Options, width, height: i32) -> (g
 		fmt.eprintln("wgpu: no surface for the window")
 		return
 	}
+	request_adapter(&g) or_return
+	take_limits(&g) or_return
+	features, n_features := pick_features(&g)
+	request_device(&g, features, n_features) or_return
+	configure_surface(&g, opts, width, height) or_return
+	return g, true
+}
 
-	// ---- adapter -----------------------------------------------------------
+// The adapter, and what it is.
+@(private = "file")
+request_adapter :: proc(g: ^Device) -> (ok: bool) {
 	Adapter_Reply :: struct {
 		done:    bool,
 		status:  wgpu.RequestAdapterStatus,
@@ -99,11 +108,14 @@ init :: proc(window: glfw.WindowHandle, opts: Options, width, height: i32) -> (g
 		fmt.printfln("adapter: %s (%v, %v, driver: %s)", info.device, info.backendType, info.adapterType, info.description)
 		wgpu.AdapterInfoFreeMembers(info)
 	}
+	return true
+}
 
-	// ---- limits ------------------------------------------------------------
-	// Ask for everything the adapter offers. The defaults are WebGPU's portable
-	// minimum (maxBufferSize 256 MiB, maxStorageBufferBindingSize 128 MiB), far
-	// below one buffer of 8.5 M splats.
+// Ask for everything the adapter offers. The defaults are WebGPU's portable
+// minimum (maxBufferSize 256 MiB, maxStorageBufferBindingSize 128 MiB), far
+// below one buffer of 8.5 M splats.
+@(private = "file")
+take_limits :: proc(g: ^Device) -> (ok: bool) {
 	adapter_limits, limits_status := wgpu.AdapterGetLimits(g.adapter)
 	if limits_status != .Success {
 		fmt.eprintln("wgpu: could not read the adapter's limits")
@@ -124,10 +136,13 @@ init :: proc(window: glfw.WindowHandle, opts: Options, width, height: i32) -> (g
 		)
 	}
 	g.limits = adapter_limits
+	return true
+}
 
-	// ---- features ----------------------------------------------------------
-	features: [2]wgpu.FeatureName
-	n_features := 0
+// The optional features the adapter has, to request with the device:
+// timestamp queries and f32 atomics.
+@(private = "file")
+pick_features :: proc(g: ^Device) -> (features: [2]wgpu.FeatureName, n_features: int) {
 	if wgpu.AdapterHasFeature(g.adapter, .TimestampQuery) {
 		features[n_features] = .TimestampQuery
 		n_features += 1
@@ -149,8 +164,13 @@ init :: proc(window: glfw.WindowHandle, opts: Options, width, height: i32) -> (g
 		"yes" if wgpu.AdapterHasFeature(g.adapter, .Subgroups) else "no",
 		"yes" if g.has_float_atomics else "no",
 	)
+	return
+}
 
-	// ---- device ------------------------------------------------------------
+// The device, with the limits and features chosen, and its queue.
+@(private = "file")
+request_device :: proc(g: ^Device, features: [2]wgpu.FeatureName, n_features: int) -> (ok: bool) {
+	features := features
 	Device_Reply :: struct {
 		done:    bool,
 		status:  wgpu.RequestDeviceStatus,
@@ -183,8 +203,12 @@ init :: proc(window: glfw.WindowHandle, opts: Options, width, height: i32) -> (g
 	}
 	g.device = dr.device
 	g.queue = wgpu.DeviceGetQueue(g.device)
+	return true
+}
 
-	// ---- surface -----------------------------------------------------------
+// The surface at width x height: its format, present mode and alpha.
+@(private = "file")
+configure_surface :: proc(g: ^Device, opts: Options, width, height: i32) -> (ok: bool) {
 	caps, caps_status := wgpu.SurfaceGetCapabilities(g.surface, g.adapter)
 	if caps_status != .Success || caps.formatCount == 0 {
 		fmt.eprintln("wgpu: the surface reports no formats")
@@ -212,7 +236,7 @@ init :: proc(window: glfw.WindowHandle, opts: Options, width, height: i32) -> (g
 	}
 	wgpu.SurfaceConfigure(g.surface, &g.config)
 	if check.print_setup do fmt.printfln("surface: %v, present %v (offered %v), %d x %d px", format, present, caps.presentModes[:caps.presentModeCount], fw, fh)
-	return g, true
+	return true
 }
 
 resize :: proc(g: ^Device, w, h: i32) {

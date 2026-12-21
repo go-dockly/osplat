@@ -535,162 +535,213 @@ sh_destroy :: proc(s: ^Sh) {
 	for b in ([]wgpu.Buffer{s.uniform, s.sh, s.grads, s.m, s.v, s.moves}) do if b != nil do gpu.release_buffer(b)
 }
 
+// sh_check's state: the step and SH on the capture's first splats, and
+// each comparison's verdict.
+@(private = "file")
+Sh_Check :: struct {
+	g:            ^gpu.Device,
+	cam:          cpu.Project_Camera,
+	n:            int,
+	tp:           Project,
+	params:       []Splat_32,
+	s:            Sh,
+	rest:         []f32,
+	bl:           []f32,
+	adam:         cpu.Adam,
+	enc:          wgpu.CommandEncoder,
+	culls:        []u32,
+	grads:        []Splat_32,
+	sh_grads:     []f32,
+	visible:      int,
+	clamped:      int,
+	col_err:      f64,
+	gb_err:       f64,
+	gr_err:       f64,
+	gr_most:      f64,
+	culled_bad:   int,
+	fwd_ok:       bool,
+	after:        []f32,
+	adam_err:     f64,
+	above_moved:  int,
+	culled_moved: int,
+	moved:        int,
+	adam_ok:      bool,
+	move_bad:     int,
+	moves_ok:     bool,
+	all:          bool,
+	splats:       []Splat_Out,
+}
+
+@(private = "file")
+sh_check_destroy :: proc(shc: ^Sh_Check) {
+	delete(shc.after)
+	{delete(shc.splats); delete(shc.culls); delete(shc.grads); delete(shc.sh_grads)}
+	delete(shc.bl)
+	delete(shc.rest)
+	sh_destroy(&shc.s)
+	delete(shc.params)
+	project_destroy(&shc.tp)
+}
+
 // check sh (0059): the SH kernels against cpu/sh_train.odin on the capture's
 // first splats from cam (perspective): the colour (degree 3) and both
 // gradients in f64; Adam at degree 2 (the coefficients above it unchanged,
 // the culled unchanged, the rest one step as cpu's); a refine's copies (the
 // coefficients copied, the moments cleared at both ends).
 sh_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cam: cpu.Project_Camera) -> bool {
+	shc_state := Sh_Check{g = g, cam = cam}
+	shc := &shc_state
+	defer sh_check_destroy(shc)
 	N :: 20000
-	n := min(N, len(cloud))
-	tp, okp := project_init(g, u32(n))
+	shc.n = min(N, len(cloud))
+	okp: bool
+	shc.tp, okp = project_init(shc.g, u32(shc.n))
 	if !okp do return false
-	defer project_destroy(&tp)
-	params := make([]Splat_32, n)
-	defer delete(params)
-	for i in 0 ..< n do params[i] = splat_32(cpu.train_splat_from_packed(cloud[i]))
+	shc.params = make([]Splat_32, shc.n)
+	for i in 0 ..< shc.n do shc.params[i] = splat_32(cpu.train_splat_from_packed(cloud[i]))
 	// 0072: Brush's colour is free: every fifth base colour a little under
 	// 0, where the projection's draw clamp stops its gradient but base + SH
 	// can still be over 0 and pass it
-	for i := 0; i < n; i += 5 do params[i].colour = {-0.05, -0.05, -0.05}
-	wgpu.QueueWriteBuffer(g.queue, tp.params, 0, raw_data(params), uint(n * 64))
-	project_set_camera(g, &tp, cam)
-	s, oks := sh_init(g, &tp, 3)
+	for i := 0; i < shc.n; i += 5 do shc.params[i].colour = {-0.05, -0.05, -0.05}
+	wgpu.QueueWriteBuffer(shc.g.queue, shc.tp.params, 0, raw_data(shc.params), uint(shc.n * 64))
+	project_set_camera(shc.g, &shc.tp, shc.cam)
+	oks: bool
+	shc.s, oks = sh_init(shc.g, &shc.tp, 3)
 	if !oks do return false
-	defer sh_destroy(&s)
-	FL :: cpu.SH_TRAIN_FLOATS
-	rest := make([]f32, n * FL)
-	defer delete(rest)
+	shc.rest = make([]f32, shc.n * SH_CHECK_FL)
 	state := u64(59)
 	rnd :: proc(state: ^u64) -> f32 {
 		state^ = state^ * 6364136223846793005 + 1442695040888963407
 		return f32(state^ >> 40) / f32(1 << 24) * 2 - 1
 	}
-	for &r in rest do r = 0.15 * rnd(&state)
-	bl := make([]f32, n * GRAD_FLOATS)
-	defer delete(bl)
-	for &b in bl do b = rnd(&state)
-	wgpu.QueueWriteBuffer(g.queue, s.sh, 0, raw_data(rest), uint(len(rest) * 4))
-	wgpu.QueueWriteBuffer(g.queue, tp.blend_grads, 0, raw_data(bl), uint(len(bl) * 4))
-	adam := cpu.adam_default(1)
-	LR :: 1e-3
-	sh_set_step(g, &s, u32(n), 3, LR, adam, 1, true)
+	for &r in shc.rest do r = 0.15 * rnd(&state)
+	shc.bl = make([]f32, shc.n * GRAD_FLOATS)
+	for &b in shc.bl do b = rnd(&state)
+	wgpu.QueueWriteBuffer(shc.g.queue, shc.s.sh, 0, raw_data(shc.rest), uint(len(shc.rest) * 4))
+	wgpu.QueueWriteBuffer(shc.g.queue, shc.tp.blend_grads, 0, raw_data(shc.bl), uint(len(shc.bl) * 4))
+	shc.adam = cpu.adam_default(1)
+	sh_set_step(shc.g, &shc.s, u32(shc.n), 3, SH_CHECK_LR, shc.adam, 1, true)
 
+	sh_check_gradients(shc) or_return
+	sh_check_adam(shc) or_return
+	sh_check_moves(shc) or_return
+	sh_check_adam_mini(shc) or_return
+	return shc.all
+}
+
+// The colour at degree 3 and both gradients against cpu/sh_train.odin.
+@(private = "file")
+sh_check_gradients :: proc(shc: ^Sh_Check) -> bool {
 	// project + forward, back + sh back
-	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	nx, ny := gpu.dispatch_2d(u32(n), 256)
-	pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "check sh"})
-	wgpu.ComputePassEncoderSetBindGroup(pass, 0, tp.group)
-	wgpu.ComputePassEncoderSetPipeline(pass, tp.project)
+	shc.enc = wgpu.DeviceCreateCommandEncoder(shc.g.device, nil)
+	nx, ny := gpu.dispatch_2d(u32(shc.n), 256)
+	pass := wgpu.CommandEncoderBeginComputePass(shc.enc, &{label = "check sh"})
+	wgpu.ComputePassEncoderSetBindGroup(pass, 0, shc.tp.group)
+	wgpu.ComputePassEncoderSetPipeline(pass, shc.tp.project)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
-	sh_encode_forward(&s, pass)
-	wgpu.ComputePassEncoderSetBindGroup(pass, 0, tp.group)
-	wgpu.ComputePassEncoderSetPipeline(pass, tp.back)
+	sh_encode_forward(&shc.s, pass)
+	wgpu.ComputePassEncoderSetBindGroup(pass, 0, shc.tp.group)
+	wgpu.ComputePassEncoderSetPipeline(pass, shc.tp.back)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
-	sh_encode_back(&s, pass)
+	sh_encode_back(&shc.s, pass)
 	wgpu.ComputePassEncoderEnd(pass)
 	wgpu.ComputePassEncoderRelease(pass)
-	gpu.submit_wait(g, enc)
-	read :: proc(g: ^gpu.Device, b: wgpu.Buffer, size: u64, $T: typeid, count: int) -> []T {
-		rb := wgpu.DeviceCreateBuffer(g.device, &{label = "check sh readback", usage = {.MapRead, .CopyDst}, size = size})
-		defer gpu.release_buffer(rb)
-		e := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		wgpu.CommandEncoderCopyBufferToBuffer(e, b, 0, rb, 0, size)
-		gpu.submit_wait(g, e)
-		if !gpu.map_wait(g, rb, size) do return nil
-		out := slice.clone(wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(count), T))
-		wgpu.BufferUnmap(rb)
-		return out
-	}
-	Splat_Out :: struct {
-		centre:          [2]f32,
-		opacity, radius: f32,
-		conic, colour:   [4]f32,
-	}
+	gpu.submit_wait(shc.g, shc.enc)
 	#assert(size_of(Splat_Out) == SPLAT_BYTES)
-	splats := read(g, tp.splats, u64(n) * SPLAT_BYTES, Splat_Out, n)
-	culls := read(g, tp.culls, u64(n) * 4, u32, n)
-	grads := read(g, tp.grads, u64(n) * 64, Splat_32, n)
-	sh_grads := read(g, s.grads, sh_bytes(u32(n)), f32, n * FL)
-	defer {delete(splats); delete(culls); delete(grads); delete(sh_grads)}
-	if splats == nil || culls == nil || grads == nil || sh_grads == nil do return false
+	shc.splats = sh_check_read(shc.g, shc.tp.splats, u64(shc.n) * SPLAT_BYTES, Splat_Out, shc.n)
+	shc.culls = sh_check_read(shc.g, shc.tp.culls, u64(shc.n) * 4, u32, shc.n)
+	shc.grads = sh_check_read(shc.g, shc.tp.grads, u64(shc.n) * 64, Splat_32, shc.n)
+	shc.sh_grads = sh_check_read(shc.g, shc.s.grads, sh_bytes(u32(shc.n)), f32, shc.n * SH_CHECK_FL)
+	if shc.splats == nil || shc.culls == nil || shc.grads == nil || shc.sh_grads == nil do return false
 
-	eye := cpu.camera_eye(cam.view)
-	visible, clamped := 0, 0
-	col_err, gb_err, gr_err, gr_most: f64
-	culled_bad := 0
-	r64: [FL]f64
-	for i in 0 ..< n {
-		if culls[i] != 0 {
-			for j in 0 ..< FL do if sh_grads[i * FL + j] != 0 do culled_bad += 1
+	eye := cpu.camera_eye(shc.cam.view)
+	shc.visible, shc.clamped = 0, 0
+	shc.culled_bad = 0
+	r64: [SH_CHECK_FL]f64
+	for i in 0 ..< shc.n {
+		if shc.culls[i] != 0 {
+			for j in 0 ..< SH_CHECK_FL do if shc.sh_grads[i * SH_CHECK_FL + j] != 0 do shc.culled_bad += 1
 			continue
 		}
-		visible += 1
-		p := params[i]
-		for j in 0 ..< FL do r64[j] = f64(rest[i * FL + j])
+		shc.visible += 1
+		p := shc.params[i]
+		for j in 0 ..< SH_CHECK_FL do r64[j] = f64(shc.rest[i * SH_CHECK_FL + j])
 		d := cpu.sh_dir({f64(p.pos.x), f64(p.pos.y), f64(p.pos.z)}, eye)
 		rgb, mask := cpu.sh_train_colour({f64(p.colour.x), f64(p.colour.y), f64(p.colour.z)}, r64[:], d, 3)
-		if mask != {1, 1, 1} do clamped += 1
+		if mask != {1, 1, 1} do shc.clamped += 1
 		b := i * GRAD_FLOATS
-		gcol := [3]f64{f64(bl[b + 5]), f64(bl[b + 6]), f64(bl[b + 7])}
+		gcol := [3]f64{f64(shc.bl[b + 5]), f64(shc.bl[b + 6]), f64(shc.bl[b + 7])}
 		gbase, grest := cpu.sh_train_backward(gcol, mask, d, 3)
 		for c in 0 ..< 3 {
-			col_err = max(col_err, abs(f64(splats[i].colour[c]) - rgb[c]))
-			gb_err = max(gb_err, abs(f64(grads[i].colour[c]) - gbase[c]))
+			shc.col_err = max(shc.col_err, abs(f64(shc.splats[i].colour[c]) - rgb[c]))
+			shc.gb_err = max(shc.gb_err, abs(f64(shc.grads[i].colour[c]) - gbase[c]))
 		}
-		for j in 0 ..< FL {
-			gr_err = max(gr_err, abs(f64(sh_grads[i * FL + j]) - grest[j]))
-			gr_most = max(gr_most, abs(grest[j]))
+		for j in 0 ..< SH_CHECK_FL {
+			shc.gr_err = max(shc.gr_err, abs(f64(shc.sh_grads[i * SH_CHECK_FL + j]) - grest[j]))
+			shc.gr_most = max(shc.gr_most, abs(grest[j]))
 		}
 	}
-	fwd_ok := visible > n / 20 && visible < n && col_err < 2e-5 && gb_err < 1e-6 && gr_err < 1e-5 * max(gr_most, 1) && culled_bad == 0
+	shc.fwd_ok = shc.visible > shc.n / 20 && shc.visible < shc.n && shc.col_err < 2e-5 && shc.gb_err < 1e-6 && shc.gr_err < 1e-5 * max(shc.gr_most, 1) && shc.culled_bad == 0
+	return true
+}
 
+// One Adam step at degree 2 against the CPU's.
+@(private = "file")
+sh_check_adam :: proc(shc: ^Sh_Check) -> bool {
 	// Adam at degree 2 (8 coefficients a channel), one step
-	sh_set_step(g, &s, u32(n), 2, LR, adam, 1, true)
-	enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	sh_encode_adam(&s, enc)
-	gpu.submit_wait(g, enc)
-	after := read(g, s.sh, sh_bytes(u32(n)), f32, n * FL)
-	defer delete(after)
-	if after == nil do return false
-	adam_err: f64
-	above_moved, culled_moved, moved := 0, 0, 0
-	for i in 0 ..< n do for j in 0 ..< FL {
-		a, r := after[i * FL + j], rest[i * FL + j]
-		if culls[i] != 0 || j >= 3 * 8 {
+	sh_set_step(shc.g, &shc.s, u32(shc.n), 2, SH_CHECK_LR, shc.adam, 1, true)
+	shc.enc = wgpu.DeviceCreateCommandEncoder(shc.g.device, nil)
+	sh_encode_adam(&shc.s, shc.enc)
+	gpu.submit_wait(shc.g, shc.enc)
+	shc.after = sh_check_read(shc.g, shc.s.sh, sh_bytes(u32(shc.n)), f32, shc.n * SH_CHECK_FL)
+	if shc.after == nil do return false
+	shc.above_moved, shc.culled_moved, shc.moved = 0, 0, 0
+	for i in 0 ..< shc.n do for j in 0 ..< SH_CHECK_FL {
+		a, r := shc.after[i * SH_CHECK_FL + j], shc.rest[i * SH_CHECK_FL + j]
+		if shc.culls[i] != 0 || j >= 3 * 8 {
 			if a != r {
-				if culls[i] != 0 do culled_moved += 1
-				else do above_moved += 1
+				if shc.culls[i] != 0 do shc.culled_moved += 1
+				else do shc.above_moved += 1
 			}
 			continue
 		}
-		g0 := f64(sh_grads[i * FL + j])
-		bc1, bc2 := 1 - adam.beta1, 1 - adam.beta2
-		mj, vj := (1 - adam.beta1) * g0, (1 - adam.beta2) * g0 * g0
-		want := f64(r) - LR * (mj / bc1) / (math.sqrt(vj / bc2) + adam.eps)
-		adam_err = max(adam_err, abs(f64(a) - want))
-		if a != r do moved += 1
+		g0 := f64(shc.sh_grads[i * SH_CHECK_FL + j])
+		bc1, bc2 := 1 - shc.adam.beta1, 1 - shc.adam.beta2
+		mj, vj := (1 - shc.adam.beta1) * g0, (1 - shc.adam.beta2) * g0 * g0
+		want := f64(r) - SH_CHECK_LR * (mj / bc1) / (math.sqrt(vj / bc2) + shc.adam.eps)
+		shc.adam_err = max(shc.adam_err, abs(f64(a) - want))
+		if a != r do shc.moved += 1
 	}
-	adam_ok := adam_err < 2e-6 && above_moved == 0 && culled_moved == 0 && moved > 0
+	shc.adam_ok = shc.adam_err < 2e-6 && shc.above_moved == 0 && shc.culled_moved == 0 && shc.moved > 0
+	return true
+}
 
+// A refine's copies of the coefficients, in two phases.
+@(private = "file")
+sh_check_moves :: proc(shc: ^Sh_Check) -> bool {
 	// moves: 8 copies in phase 1, 4 in phase 2 (from slots phase 1 wrote)
 	rm: cpu.Refine_Moves
 	defer cpu.refine_moves_destroy(&rm)
-	for k in 0 ..< 8 do append(&rm.phase[0], [2]i32{i32(k), i32(n / 2 + k)})
-	for k in 0 ..< 4 do append(&rm.phase[1], [2]i32{i32(n / 2 + k), i32(n - 1 - k)})
-	sh_apply_moves(g, &s, &rm, u32(n))
-	sh2 := read(g, s.sh, sh_bytes(u32(n)), f32, n * FL)
-	m2 := read(g, s.m, sh_bytes(u32(n)), f32, n * FL)
+	for k in 0 ..< 8 do append(&rm.phase[0], [2]i32{i32(k), i32(shc.n / 2 + k)})
+	for k in 0 ..< 4 do append(&rm.phase[1], [2]i32{i32(shc.n / 2 + k), i32(shc.n - 1 - k)})
+	sh_apply_moves(shc.g, &shc.s, &rm, u32(shc.n))
+	sh2 := sh_check_read(shc.g, shc.s.sh, sh_bytes(u32(shc.n)), f32, shc.n * SH_CHECK_FL)
+	m2 := sh_check_read(shc.g, shc.s.m, sh_bytes(u32(shc.n)), f32, shc.n * SH_CHECK_FL)
 	defer {delete(sh2); delete(m2)}
 	if sh2 == nil || m2 == nil do return false
-	move_bad := 0
+	shc.move_bad = 0
 	for k in 0 ..< 8 {
-		if !slice.equal(sh2[(n / 2 + k) * FL:][:FL], after[k * FL:][:FL]) do move_bad += 1
-		for j in 0 ..< FL do if m2[k * FL + j] != 0 || m2[(n / 2 + k) * FL + j] != 0 do move_bad += 1
+		if !slice.equal(sh2[(shc.n / 2 + k) * SH_CHECK_FL:][:SH_CHECK_FL], shc.after[k * SH_CHECK_FL:][:SH_CHECK_FL]) do shc.move_bad += 1
+		for j in 0 ..< SH_CHECK_FL do if m2[k * SH_CHECK_FL + j] != 0 || m2[(shc.n / 2 + k) * SH_CHECK_FL + j] != 0 do shc.move_bad += 1
 	}
-	for k in 0 ..< 4 do if !slice.equal(sh2[(n - 1 - k) * FL:][:FL], after[k * FL:][:FL]) do move_bad += 1
-	moves_ok := move_bad == 0
+	for k in 0 ..< 4 do if !slice.equal(sh2[(shc.n - 1 - k) * SH_CHECK_FL:][:SH_CHECK_FL], shc.after[k * SH_CHECK_FL:][:SH_CHECK_FL]) do shc.move_bad += 1
+	shc.moves_ok = shc.move_bad == 0
+	return true
+}
 
+// Brush's Adam-mini at degree 2 against cpu.brush_sh_adam_mini.
+@(private = "file")
+sh_check_adam_mini :: proc(shc: ^Sh_Check) -> bool {
 	// 0065: Adam-mini at degree 2 (a row of 3 + 24), two steps from zero
 	// moments with the same gradients, every splat (Brush's dense Adam),
 	// against cpu.brush_sh_adam_mini: the base colour, the bands, the shared v
@@ -700,54 +751,80 @@ sh_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cam: cpu.Project_Cam
 	{
 		MLR_DC :: 1e-2
 		MLR_REST :: 1e-3
-		size := sh_bytes(u32(n))
-		enc2 := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		wgpu.CommandEncoderClearBuffer(enc2, s.m, 0, size)
-		wgpu.CommandEncoderClearBuffer(enc2, s.v, 0, size)
-		gpu.submit_wait(g, enc2)
-		sh0 := read(g, s.sh, size, f32, n * FL)
-		p0 := read(g, tp.params, u64(n) * 64, Splat_32, n)
+		size := sh_bytes(u32(shc.n))
+		enc2 := wgpu.DeviceCreateCommandEncoder(shc.g.device, nil)
+		wgpu.CommandEncoderClearBuffer(enc2, shc.s.m, 0, size)
+		wgpu.CommandEncoderClearBuffer(enc2, shc.s.v, 0, size)
+		gpu.submit_wait(shc.g, enc2)
+		sh0 := sh_check_read(shc.g, shc.s.sh, size, f32, shc.n * SH_CHECK_FL)
+		p0 := sh_check_read(shc.g, shc.tp.params, u64(shc.n) * 64, Splat_32, shc.n)
 		defer {delete(sh0); delete(p0)}
 		if sh0 == nil || p0 == nil do return false
-		sh_set_mini(&s, MLR_DC)
+		sh_set_mini(&shc.s, MLR_DC)
 		for t in 1 ..= 2 {
-			sh_set_step(g, &s, u32(n), 2, MLR_REST, adam, t, false)
-			enc2 = wgpu.DeviceCreateCommandEncoder(g.device, nil)
-			sh_encode_adam(&s, enc2)
-			gpu.submit_wait(g, enc2)
+			sh_set_step(shc.g, &shc.s, u32(shc.n), 2, MLR_REST, shc.adam, t, false)
+			enc2 = wgpu.DeviceCreateCommandEncoder(shc.g.device, nil)
+			sh_encode_adam(&shc.s, enc2)
+			gpu.submit_wait(shc.g, enc2)
 		}
-		s.mini = false
-		sh1 := read(g, s.sh, size, f32, n * FL)
-		p1 := read(g, tp.params, u64(n) * 64, Splat_32, n)
-		v1 := read(g, s.v, size, f32, n * FL)
+		shc.s.mini = false
+		sh1 := sh_check_read(shc.g, shc.s.sh, size, f32, shc.n * SH_CHECK_FL)
+		p1 := sh_check_read(shc.g, shc.tp.params, u64(shc.n) * 64, Splat_32, shc.n)
+		v1 := sh_check_read(shc.g, shc.s.v, size, f32, shc.n * SH_CHECK_FL)
 		defer {delete(sh1); delete(p1); delete(v1)}
 		if sh1 == nil || p1 == nil || v1 == nil do return false
 		R :: 3 * 8
-		for i in 0 ..< n {
+		for i in 0 ..< shc.n {
 			base := [3]f64{f64(p0[i].colour.x), f64(p0[i].colour.y), f64(p0[i].colour.z)}
-			gb := [3]f64{f64(grads[i].colour.x), f64(grads[i].colour.y), f64(grads[i].colour.z)}
-			rest, mr, gr: [R]f64
+			gb := [3]f64{f64(shc.grads[i].colour.x), f64(shc.grads[i].colour.y), f64(shc.grads[i].colour.z)}
+			rest64, mr, gr: [R]f64
 			for j in 0 ..< R {
-				rest[j] = f64(sh0[i * FL + j])
-				gr[j] = f64(sh_grads[i * FL + j])
+				rest64[j] = f64(sh0[i * SH_CHECK_FL + j])
+				gr[j] = f64(shc.sh_grads[i * SH_CHECK_FL + j])
 			}
 			mb: [3]f64
 			vr: f64
-			for t in 1 ..= 2 do cpu.brush_sh_adam_mini(&base, &mb, gb, rest[:], mr[:], gr[:], &vr, MLR_DC, MLR_REST, adam, t)
+			for t in 1 ..= 2 do cpu.brush_sh_adam_mini(&base, &mb, gb, rest64[:], mr[:], gr[:], &vr, MLR_DC, MLR_REST, shc.adam, t)
 			for c in 0 ..< 3 do mini_err = max(mini_err, abs(f64(p1[i].colour[c]) - base[c]))
-			for j in 0 ..< R do mini_err = max(mini_err, abs(f64(sh1[i * FL + j]) - rest[j]))
-			for j in R ..< FL do if sh1[i * FL + j] != sh0[i * FL + j] do mini_above += 1
-			mini_v_err = max(mini_v_err, abs(f64(v1[i * FL]) - vr) / max(vr, 1e-30))
+			for j in 0 ..< R do mini_err = max(mini_err, abs(f64(sh1[i * SH_CHECK_FL + j]) - rest64[j]))
+			for j in R ..< SH_CHECK_FL do if sh1[i * SH_CHECK_FL + j] != sh0[i * SH_CHECK_FL + j] do mini_above += 1
+			mini_v_err = max(mini_v_err, abs(f64(v1[i * SH_CHECK_FL]) - vr) / max(vr, 1e-30))
 			if p1[i].colour != p0[i].colour do mini_moved += 1
 		}
 	}
 	mini_ok := mini_err < 2e-6 && mini_v_err < 1e-4 && mini_above == 0 && mini_moved > 0
 
-	all := fwd_ok && adam_ok && moves_ok && mini_ok
+	shc.all = shc.fwd_ok && shc.adam_ok && shc.moves_ok && mini_ok
 	check.headline(
 		"check sh       %s  |  %d of %d splats visible, %d clamped  |  colour max %.1e, d base %.1e, d SH %.1e (of %.1e), culled with a gradient %d  |  adam (degree 2) %.1e, above the degree moved %d, culled moved %d, moved %d  |  moves %s  |  adam-mini (degree 2, 2 steps) %.1e, v %.1e, above the degree moved %d, base colours moved %d",
-		"ok" if all else "MISMATCH", visible, n, clamped, col_err, gb_err, gr_err, gr_most, culled_bad, adam_err, above_moved, culled_moved, moved, "ok" if moves_ok else fmt.tprintf("%d off", move_bad),
+		"ok" if shc.all else "MISMATCH", shc.visible, shc.n, shc.clamped, shc.col_err, shc.gb_err, shc.gr_err, shc.gr_most, shc.culled_bad, shc.adam_err, shc.above_moved, shc.culled_moved, shc.moved, "ok" if shc.moves_ok else fmt.tprintf("%d off", shc.move_bad),
 		mini_err, mini_v_err, mini_above, mini_moved,
 	)
-	return all
+	return true
+}
+
+@(private = "file")
+SH_CHECK_FL :: cpu.SH_TRAIN_FLOATS
+
+@(private = "file")
+SH_CHECK_LR :: 1e-3
+
+@(private = "file")
+sh_check_read :: proc(g: ^gpu.Device, b: wgpu.Buffer, size: u64, $T: typeid, count: int) -> []T {
+	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "check sh readback", usage = {.MapRead, .CopyDst}, size = size})
+	defer gpu.release_buffer(rb)
+	e := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+	wgpu.CommandEncoderCopyBufferToBuffer(e, b, 0, rb, 0, size)
+	gpu.submit_wait(g, e)
+	if !gpu.map_wait(g, rb, size) do return nil
+	out := slice.clone(wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(count), T))
+	wgpu.BufferUnmap(rb)
+	return out
+}
+
+@(private = "file")
+Splat_Out :: struct {
+	centre:          [2]f32,
+	opacity, radius: f32,
+	conic, colour:   [4]f32,
 }

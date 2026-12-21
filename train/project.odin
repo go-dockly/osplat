@@ -444,6 +444,26 @@ PROJECT_BAD_SHARE :: 2e-3
 REFINE_TOLERANCE :: 1e-2 // 0062: the refine weight and the extent, relative (f32 projection against f64)
 REFINE_MAX_SLACK :: 1e-3 // 0062: the record's max of two equal steps over the second's (the atomics' order)
 
+// What project_check's cameras share: the splats, the pass, the readback.
+@(private = "file")
+Project_Check :: struct {
+	g:          ^gpu.Device,
+	names:      []string,
+	step:       int,
+	params:     []Splat_32,
+	n:          int,
+	tag:        string,
+	blend:      []f32,
+	tp:         Project,
+	nn:         u64,
+	off_splats: u64,
+	off_culls:  u64,
+	off_grads:  u64,
+	size:       u64,
+	rb:         wgpu.Buffer,
+	all_ok:     bool,
+}
+
 // --check: the training projection and its backward on the cloud's splats
 // (as cpu.train_splat_from_packed makes them, with quaternions of length
 // 0.5 to 1.5 and every other one made thin) for each camera, the blend's gradients random but fixed,
@@ -480,160 +500,221 @@ project_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cams: []cpu.Pro
 	defer gpu.release_buffer(rb)
 
 	all_ok = true
-	for cam, ci in cams {
-		project_set_camera(g, &tp, cam)
-		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		project_encode(&tp, enc, back = true)
-		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.splats, 0, rb, off_splats, nn * SPLAT_BYTES)
-		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.culls, 0, rb, off_culls, nn * 4)
-		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.grads, 0, rb, off_grads, nn * 64)
-		cmd := wgpu.CommandEncoderFinish(enc, nil)
-		wgpu.QueueSubmit(g.queue, {cmd})
-		wgpu.CommandBufferRelease(cmd)
-		wgpu.CommandEncoderRelease(enc)
-		mapped := false
-		wgpu.BufferMapAsync(rb, {.Read}, 0, uint(size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
-			(^bool)(ud1)^ = status == .Success
-		}, userdata1 = &mapped})
-		wgpu.DevicePoll(g.device, true)
-		wgpu.InstanceProcessEvents(g.instance)
-		if !mapped {
-			fmt.eprintln("train project check: readback failed")
-			return false
-		}
-		bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
-		Gpu_Splat :: struct {
-			centre:  [2]f32,
-			opacity: f32,
-			radius:  f32,
-			conic:   [4]f32,
-			colour:  [4]f32,
-		}
-		#assert(size_of(Gpu_Splat) == SPLAT_BYTES)
-		gs := ([^]Gpu_Splat)(&bytes[off_splats])[:n]
-		gcull := ([^]u32)(&bytes[off_culls])[:n]
-		ggrad := ([^]Splat_32)(&bytes[off_grads])[:n]
-
-		// forward
-		visible, cull_differ := 0, 0
-		worst_centre, worst_cov, worst_radius, worst_opacity: f64
-		fwd_over := 0
-		// gradients: position, log scale, rotation, opacity logit, colour
-		GROUPS :: [5][2]int{{0, 3}, {3, 6}, {6, 10}, {10, 11}, {11, 14}}
-		GROUP_NAMES :: [5]string{"position", "log scale", "rotation", "opacity", "colour"}
-		cpu_grads := make([]cpu.Train_Grad, n, context.temp_allocator)
-		big: [5]f64
-		for i in 0 ..< n {
-			s := splat_64(params[i])
-			b, c := cpu.project_train(s, cam, f64(params[i].floor))
-			if u32(c) != gcull[i] {
-				cull_differ += 1
-				continue
-			}
-			if c != .Visible do continue
-			visible += 1
-			gb := gs[i]
-			dc := max(abs(f64(gb.centre.x) - b.centre.x), abs(f64(gb.centre.y) - b.centre.y))
-			// 0071: with no 1024 px cap a splat by the camera can be visible
-			// with its centre many screens away, where f32's NDC keeps fewer
-			// bits: the centre is judged per half screen it lies away
-			sw, sh := f64(cam.screen.x), f64(cam.screen.y)
-			dc /= max(1, 2 * abs(b.centre.x - sw / 2) / sw, 2 * abs(b.centre.y - sh / 2) / sh)
-			cov :: proc(c: [3]f64) -> [3]f64 {
-				det := c[0] * c[2] - c[1] * c[1]
-				return {c[2] / det, -c[1] / det, c[0] / det}
-			}
-			cg := cov({f64(gb.conic[0]), f64(gb.conic[1]), f64(gb.conic[2])})
-			cc := cov(b.conic)
-			scale := max(cc[0], cc[2])
-			dv: f64
-			for k in 0 ..< 3 do dv = max(dv, abs(cg[k] - cc[k]) / scale)
-			dr := abs(f64(gb.radius) - b.radius) / max(b.radius, 1) // 0071: 0 for a splat under 1/255; relative above a pixel
-			do_ := abs(f64(gb.opacity) - b.opacity)
-			worst_centre = max(worst_centre, dc)
-			worst_cov = max(worst_cov, dv)
-			worst_radius = max(worst_radius, dr)
-			worst_opacity = max(worst_opacity, do_)
-			if dc > PROJECT_TOLERANCE || dv > PROJECT_TOLERANCE || dr > PROJECT_TOLERANCE || do_ > 1e-6 do fwd_over += 1
-
-			bg: cpu.Blend_Grad
-			bv := ([^]f64)(&bg)
-			for j in 0 ..< GRAD_FLOATS do bv[j] = f64(blend[i * GRAD_FLOATS + j])
-			cpu_grads[i] = cpu.project_train_backward(s, cam, bg, f64(params[i].floor))
-			v := ([^]f64)(&cpu_grads[i])
-			for gr, gi in GROUPS do for j in gr[0] ..< gr[1] do big[gi] = max(big[gi], abs(v[j]))
-		}
-		// backward, over the splats both call visible. L2 per group of
-		// parameters; per splat as vectors (see PROJECT_GRAD_TOLERANCE)
-		JUDGED :: [4][2]int{{0, 3}, {3, 10}, {10, 11}, {11, 14}}
-		JUDGED_NAMES :: [4]string{"position", "shape", "opacity", "colour"}
-		judged :: proc(g: cpu.Train_Grad, q_len: f64) -> (v: [14]f64) {
-			g := g
-			for j in 0 ..< 14 do v[j] = ([^]f64)(&g)[j]
-			for j in 6 ..< 10 do v[j] *= q_len
-			return
-		}
-		norm :: proc(v: []f64) -> (n: f64) {
-			for x in v do n += x * x
-			return math.sqrt(n)
-		}
-		jbig: [4]f64
-		for i in 0 ..< n {
-			if gcull[i] != 0 do continue
-			sp := params[i]
-			ql := math.sqrt(f64(sp.rot[0] * sp.rot[0] + sp.rot[1] * sp.rot[1] + sp.rot[2] * sp.rot[2] + sp.rot[3] * sp.rot[3]))
-			w := judged(cpu_grads[i], ql)
-			for gr, gi in JUDGED do jbig[gi] = max(jbig[gi], norm(w[gr[0]:gr[1]]))
-		}
-		diff2, ref2: [5]f64
-		bad := 0
-		bad_by: [4]int
-		for i in 0 ..< n {
-			if gcull[i] != 0 do continue
-			if _, c := cpu.project_train(splat_64(params[i]), cam, f64(params[i].floor)); c != .Visible do continue
-			gg := splat_64(ggrad[i])
-			got := ([^]f64)(&gg)
-			want := ([^]f64)(&cpu_grads[i])
-			for gr, gi in GROUPS do for j in gr[0] ..< gr[1] {
-				d := abs(got[j] - want[j])
-				diff2[gi] += d * d
-				ref2[gi] += want[j] * want[j]
-			}
-			sp := params[i]
-			ql := math.sqrt(f64(sp.rot[0] * sp.rot[0] + sp.rot[1] * sp.rot[1] + sp.rot[2] * sp.rot[2] + sp.rot[3] * sp.rot[3]))
-			wv, gv := judged(cpu_grads[i], ql), judged(gg, ql)
-			splat_bad := false
-			for gr, gi in JUDGED {
-				dv: [14]f64
-				for j in gr[0] ..< gr[1] do dv[j] = gv[j] - wv[j]
-				if norm(dv[gr[0]:gr[1]]) / max(norm(wv[gr[0]:gr[1]]), 1e-3 * jbig[gi], 1e-30) > PROJECT_GRAD_TOLERANCE {
-					bad_by[gi] += 1
-					splat_bad = true
-				}
-			}
-			if splat_bad do bad += 1
-		}
-		wgpu.BufferUnmap(rb)
-		l2: [5]f64
-		l2_worst: f64
-		for gi in 0 ..< 5 {
-			l2[gi] = math.sqrt(diff2[gi] / max(ref2[gi], 1e-300))
-			l2_worst = max(l2_worst, l2[gi])
-		}
-		share := f64(max(visible, 1))
-		fwd_ok := cull_differ * 1000 <= n && f64(fwd_over) <= PROJECT_BAD_SHARE * share
-		back_ok := f64(bad) <= PROJECT_BAD_SHARE * share && l2_worst <= 1e-3
-		all_ok &&= fwd_ok && back_ok
-		check.line(
-			"check %s %-7s %d splats (every %d), %d visible, culls differ %d  |  worst centre %.1e px, covariance %.1e, radius %.1e, opacity %.1e; %d over %.0e  |  %s",
-			tag, names[ci], n, step, visible, cull_differ, worst_centre, worst_cov, worst_radius, worst_opacity, fwd_over, PROJECT_TOLERANCE, "ok" if fwd_ok else "MISMATCH",
-		)
-		check.line(
-			"check %s %-7s gradients vs cpu.project_train_backward: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
-			tag, names[ci], bad, 100 * f64(bad) / share, PROJECT_GRAD_TOLERANCE,
-			JUDGED_NAMES[0], bad_by[0], JUDGED_NAMES[1], bad_by[1], JUDGED_NAMES[2], bad_by[2], JUDGED_NAMES[3], bad_by[3],
-			GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], GROUP_NAMES[4], l2[4], "ok" if back_ok else "MISMATCH",
-		)
-	}
+	pc := Project_Check{g = g, names = names, step = step, params = params, n = n, tag = tag, blend = blend, tp = tp, nn = nn, off_splats = off_splats, off_culls = off_culls, off_grads = off_grads, size = size, rb = rb, all_ok = all_ok}
+	for cam, ci in cams do project_check_camera(&pc, cam, ci) or_return
+	all_ok = pc.all_ok
 	return
+}
+
+// One camera's comparison: what the GPU read back, the CPU's gradients, and
+// the tallies the two halves leave the verdict.
+@(private = "file")
+Camera_Check :: struct {
+	pc:            ^Project_Check,
+	cam:           cpu.Project_Camera,
+	gs:            []Gpu_Splat,
+	gcull:         []u32,
+	ggrad:         []Splat_32,
+	visible:       int,
+	cull_differ:   int,
+	worst_centre:  f64,
+	worst_cov:     f64,
+	worst_radius:  f64,
+	worst_opacity: f64,
+	fwd_over:      int,
+	cpu_grads:     []cpu.Train_Splat,
+	diff2:         [5]f64,
+	ref2:          [5]f64,
+	bad:           int,
+	bad_by:        [4]int,
+}
+
+@(private = "file")
+camera_check_destroy :: proc(cmp: ^Camera_Check) {
+
+}
+
+// One camera: the projection and its backward on the GPU against the CPU's;
+// its verdict into all_ok, false if a readback failed.
+@(private = "file")
+project_check_camera :: proc(pc: ^Project_Check, cam: cpu.Project_Camera, ci: int) -> bool {
+	cmp_state := Camera_Check{pc = pc, cam = cam}
+	cmp := &cmp_state
+	defer camera_check_destroy(cmp)
+	project_set_camera(cmp.pc.g, &cmp.pc.tp, cmp.cam)
+	enc := wgpu.DeviceCreateCommandEncoder(cmp.pc.g.device, nil)
+	project_encode(&cmp.pc.tp, enc, back = true)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, cmp.pc.tp.splats, 0, cmp.pc.rb, cmp.pc.off_splats, cmp.pc.nn * SPLAT_BYTES)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, cmp.pc.tp.culls, 0, cmp.pc.rb, cmp.pc.off_culls, cmp.pc.nn * 4)
+	wgpu.CommandEncoderCopyBufferToBuffer(enc, cmp.pc.tp.grads, 0, cmp.pc.rb, cmp.pc.off_grads, cmp.pc.nn * 64)
+	cmd := wgpu.CommandEncoderFinish(enc, nil)
+	wgpu.QueueSubmit(cmp.pc.g.queue, {cmd})
+	wgpu.CommandBufferRelease(cmd)
+	wgpu.CommandEncoderRelease(enc)
+	mapped := false
+	wgpu.BufferMapAsync(cmp.pc.rb, {.Read}, 0, uint(cmp.pc.size), {mode = .AllowProcessEvents, callback = proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
+		(^bool)(ud1)^ = status == .Success
+	}, userdata1 = &mapped})
+	wgpu.DevicePoll(cmp.pc.g.device, true)
+	wgpu.InstanceProcessEvents(cmp.pc.g.instance)
+	if !mapped {
+		fmt.eprintln("train project check: readback failed")
+		return false
+	}
+	bytes := wgpu.BufferGetConstMappedRange(cmp.pc.rb, 0, uint(cmp.pc.size))
+	#assert(size_of(Gpu_Splat) == SPLAT_BYTES)
+	cmp.gs = ([^]Gpu_Splat)(&bytes[cmp.pc.off_splats])[:cmp.pc.n]
+	cmp.gcull = ([^]u32)(&bytes[cmp.pc.off_culls])[:cmp.pc.n]
+	cmp.ggrad = ([^]Splat_32)(&bytes[cmp.pc.off_grads])[:cmp.pc.n]
+
+	project_check_forward(cmp) or_return
+	project_check_backward(cmp) or_return
+	wgpu.BufferUnmap(cmp.pc.rb)
+	l2: [5]f64
+	l2_worst: f64
+	for gi in 0 ..< 5 {
+		l2[gi] = math.sqrt(cmp.diff2[gi] / max(cmp.ref2[gi], 1e-300))
+		l2_worst = max(l2_worst, l2[gi])
+	}
+	share := f64(max(cmp.visible, 1))
+	fwd_ok := cmp.cull_differ * 1000 <= cmp.pc.n && f64(cmp.fwd_over) <= PROJECT_BAD_SHARE * share
+	back_ok := f64(cmp.bad) <= PROJECT_BAD_SHARE * share && l2_worst <= 1e-3
+	cmp.pc.all_ok &&= fwd_ok && back_ok
+	check.line(
+		"check %s %-7s %d splats (every %d), %d visible, culls differ %d  |  worst centre %.1e px, covariance %.1e, radius %.1e, opacity %.1e; %d over %.0e  |  %s",
+		cmp.pc.tag, cmp.pc.names[ci], cmp.pc.n, cmp.pc.step, cmp.visible, cmp.cull_differ, cmp.worst_centre, cmp.worst_cov, cmp.worst_radius, cmp.worst_opacity, cmp.fwd_over, PROJECT_TOLERANCE, "ok" if fwd_ok else "MISMATCH",
+	)
+	check.line(
+		"check %s %-7s gradients vs cpu.project_train_backward: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
+		cmp.pc.tag, cmp.pc.names[ci], cmp.bad, 100 * f64(cmp.bad) / share, PROJECT_GRAD_TOLERANCE,
+		PROJECT_CHECK_CAMERA_JUDGED_NAMES[0], cmp.bad_by[0], PROJECT_CHECK_CAMERA_JUDGED_NAMES[1], cmp.bad_by[1], PROJECT_CHECK_CAMERA_JUDGED_NAMES[2], cmp.bad_by[2], PROJECT_CHECK_CAMERA_JUDGED_NAMES[3], cmp.bad_by[3],
+		PROJECT_CHECK_CAMERA_GROUP_NAMES[0], l2[0], PROJECT_CHECK_CAMERA_GROUP_NAMES[1], l2[1], PROJECT_CHECK_CAMERA_GROUP_NAMES[2], l2[2], PROJECT_CHECK_CAMERA_GROUP_NAMES[3], l2[3], PROJECT_CHECK_CAMERA_GROUP_NAMES[4], l2[4], "ok" if back_ok else "MISMATCH",
+	)
+	return true
+}
+
+// The forward: culls, centres, covariances, radii and opacities against
+// cpu.project_train; and the CPU's gradients for the backward.
+@(private = "file")
+project_check_forward :: proc(cmp: ^Camera_Check) -> bool {
+	// forward
+	cmp.visible, cmp.cull_differ = 0, 0
+	cmp.fwd_over = 0
+	cmp.cpu_grads = make([]cpu.Train_Grad, cmp.pc.n, context.temp_allocator)
+	big: [5]f64
+	for i in 0 ..< cmp.pc.n {
+		s := splat_64(cmp.pc.params[i])
+		b, c := cpu.project_train(s, cmp.cam, f64(cmp.pc.params[i].floor))
+		if u32(c) != cmp.gcull[i] {
+			cmp.cull_differ += 1
+			continue
+		}
+		if c != .Visible do continue
+		cmp.visible += 1
+		gb := cmp.gs[i]
+		dc := max(abs(f64(gb.centre.x) - b.centre.x), abs(f64(gb.centre.y) - b.centre.y))
+		// 0071: with no 1024 px cap a splat by the camera can be visible
+		// with its centre many screens away, where f32's NDC keeps fewer
+		// bits: the centre is judged per half screen it lies away
+		sw, sh := f64(cmp.cam.screen.x), f64(cmp.cam.screen.y)
+		dc /= max(1, 2 * abs(b.centre.x - sw / 2) / sw, 2 * abs(b.centre.y - sh / 2) / sh)
+		cov :: proc(c: [3]f64) -> [3]f64 {
+			det := c[0] * c[2] - c[1] * c[1]
+			return {c[2] / det, -c[1] / det, c[0] / det}
+		}
+		cg := cov({f64(gb.conic[0]), f64(gb.conic[1]), f64(gb.conic[2])})
+		cc := cov(b.conic)
+		scale := max(cc[0], cc[2])
+		dv: f64
+		for k in 0 ..< 3 do dv = max(dv, abs(cg[k] - cc[k]) / scale)
+		dr := abs(f64(gb.radius) - b.radius) / max(b.radius, 1) // 0071: 0 for a splat under 1/255; relative above a pixel
+		do_ := abs(f64(gb.opacity) - b.opacity)
+		cmp.worst_centre = max(cmp.worst_centre, dc)
+		cmp.worst_cov = max(cmp.worst_cov, dv)
+		cmp.worst_radius = max(cmp.worst_radius, dr)
+		cmp.worst_opacity = max(cmp.worst_opacity, do_)
+		if dc > PROJECT_TOLERANCE || dv > PROJECT_TOLERANCE || dr > PROJECT_TOLERANCE || do_ > 1e-6 do cmp.fwd_over += 1
+
+		bg: cpu.Blend_Grad
+		bv := ([^]f64)(&bg)
+		for j in 0 ..< GRAD_FLOATS do bv[j] = f64(cmp.pc.blend[i * GRAD_FLOATS + j])
+		cmp.cpu_grads[i] = cpu.project_train_backward(s, cmp.cam, bg, f64(cmp.pc.params[i].floor))
+		v := ([^]f64)(&cmp.cpu_grads[i])
+		for gr, gi in PROJECT_CHECK_CAMERA_GROUPS do for j in gr[0] ..< gr[1] do big[gi] = max(big[gi], abs(v[j]))
+	}
+	return true
+}
+
+// The backward over the splats both call visible: L2 per group, and per
+// splat as vectors.
+@(private = "file")
+project_check_backward :: proc(cmp: ^Camera_Check) -> bool {
+	// backward, over the splats both call visible. L2 per group of
+	// parameters; per splat as vectors (see PROJECT_GRAD_TOLERANCE)
+	JUDGED :: [4][2]int{{0, 3}, {3, 10}, {10, 11}, {11, 14}}
+	judged :: proc(g: cpu.Train_Grad, q_len: f64) -> (v: [14]f64) {
+		g := g
+		for j in 0 ..< 14 do v[j] = ([^]f64)(&g)[j]
+		for j in 6 ..< 10 do v[j] *= q_len
+		return
+	}
+
+	norm :: proc(v: []f64) -> (n: f64) {
+		for x in v do n += x * x
+		return math.sqrt(n)
+	}
+	jbig: [4]f64
+	for i in 0 ..< cmp.pc.n {
+		if cmp.gcull[i] != 0 do continue
+		sp := cmp.pc.params[i]
+		ql := math.sqrt(f64(sp.rot[0] * sp.rot[0] + sp.rot[1] * sp.rot[1] + sp.rot[2] * sp.rot[2] + sp.rot[3] * sp.rot[3]))
+		w := judged(cmp.cpu_grads[i], ql)
+		for gr, gi in JUDGED do jbig[gi] = max(jbig[gi], norm(w[gr[0]:gr[1]]))
+	}
+	cmp.bad = 0
+	for i in 0 ..< cmp.pc.n {
+		if cmp.gcull[i] != 0 do continue
+		if _, c := cpu.project_train(splat_64(cmp.pc.params[i]), cmp.cam, f64(cmp.pc.params[i].floor)); c != .Visible do continue
+		gg := splat_64(cmp.ggrad[i])
+		got := ([^]f64)(&gg)
+		want := ([^]f64)(&cmp.cpu_grads[i])
+		for gr, gi in PROJECT_CHECK_CAMERA_GROUPS do for j in gr[0] ..< gr[1] {
+			d := abs(got[j] - want[j])
+			cmp.diff2[gi] += d * d
+			cmp.ref2[gi] += want[j] * want[j]
+		}
+		sp := cmp.pc.params[i]
+		ql := math.sqrt(f64(sp.rot[0] * sp.rot[0] + sp.rot[1] * sp.rot[1] + sp.rot[2] * sp.rot[2] + sp.rot[3] * sp.rot[3]))
+		wv, gv := judged(cmp.cpu_grads[i], ql), judged(gg, ql)
+		splat_bad := false
+		for gr, gi in JUDGED {
+			dv: [14]f64
+			for j in gr[0] ..< gr[1] do dv[j] = gv[j] - wv[j]
+			if norm(dv[gr[0]:gr[1]]) / max(norm(wv[gr[0]:gr[1]]), 1e-3 * jbig[gi], 1e-30) > PROJECT_GRAD_TOLERANCE {
+				cmp.bad_by[gi] += 1
+				splat_bad = true
+			}
+		}
+		if splat_bad do cmp.bad += 1
+	}
+	return true
+}
+
+// gradients: position, log scale, rotation, opacity logit, colour
+@(private = "file")
+PROJECT_CHECK_CAMERA_GROUPS :: [5][2]int{{0, 3}, {3, 6}, {6, 10}, {10, 11}, {11, 14}}
+
+@(private = "file")
+PROJECT_CHECK_CAMERA_GROUP_NAMES :: [5]string{"position", "log scale", "rotation", "opacity", "colour"}
+
+@(private = "file")
+PROJECT_CHECK_CAMERA_JUDGED_NAMES :: [4]string{"position", "shape", "opacity", "colour"}
+
+@(private = "file")
+Gpu_Splat :: struct {
+	centre:  [2]f32,
+	opacity: f32,
+	radius:  f32,
+	conic:   [4]f32,
+	colour:  [4]f32,
 }
