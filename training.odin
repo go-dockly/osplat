@@ -22,6 +22,8 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 		os.exit(2)
 	}
 	bake := opts.path if opts.photo_bake_sh else ""
+	src, opts := src, opts
+	if opts.from_points && !opts.max_splats_set do fit_splat_cap(g, &src, &opts)
 	if opts.train > 0 {
 		ok := train.photo_train(g, src.cloud, src.info.extent, {
 			colmap_dir       = opts.colmap,
@@ -42,6 +44,8 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 			all_photos       = opts.all_photos,
 			capture          = opts.path if src.is_ply else "",
 			lod              = opts.lod,
+			save_every       = opts.save_every,
+			resume           = opts.resume,
 		})
 		os.exit(0 if ok else 1)
 	}
@@ -59,6 +63,23 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 		ply_path    = opts.path if src.is_ply else "",
 	})
 	os.exit(0 if ok else 1)
+}
+
+// --from-points' default cap (Brush's 10 M) lowered to what the device binds
+// in one buffer, said in a line; COLMAP's points are taken again if there were
+// more of them than that. A --max-splats given is kept as given.
+fit_splat_cap :: proc(g: ^gpu.Device, src: ^Source, opts: ^Options) {
+	cap := train.photo_splat_cap(g, opts.sh_degree)
+	if cap >= opts.max_splats do return
+	fmt.printfln(
+		"photos: the device binds %d MiB in one buffer: the cap is %d splats, not the default %d (%d bytes a splat; --max-splats N sets it)",
+		train.photo_binding_limit(g) >> 20, cap, opts.max_splats, train.photo_splat_bytes(opts.sh_degree),
+	)
+	opts.max_splats = cap
+	if len(src.cloud) > cap {
+		delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud)
+		src^ = load_source(opts^)
+	}
 }
 
 // --train: repair the kept splats against the capture before --keep, then

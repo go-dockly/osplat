@@ -55,12 +55,15 @@ Options :: struct {
 	photo_renders: string,   // --photo-renders: write every held-out photo's render here, as Brush's eval draws
 	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/brush.odin, cpu/mcmc.odin)
 	max_splats:    int,      // --max-splats: the cap of --from-points (default cpu.BRUSH_MAX_SPLATS, or MCMC_MAX_SPLATS)
+	max_splats_set: bool,    // given: kept as given; the default is lowered to what the device binds
 	sh_degree:     int,      // --sh-degree: SH trained beside the colour, baked into it at export (0059)
 	recipe:        cpu.Recipe, // --recipe: --from-points' training recipe, brush (default since 0066) or mcmc
 	recipe_set:    bool,
 	min_scale:     f64,      // --min-scale-factor: Brush's 3D filter (0067); -1: Brush's 0.1
 	bake_repair:   int,      // --bake-repair: steps on the base colour after the SH bake (0068)
 	all_photos:    bool,     // --all-photos: the held-out photos train too (0069)
+	save_every:    int,      // --save-every: OUT.resume every N training steps (0: train.PHOTO_SCORE_EVERY)
+	resume:        bool,     // --resume: go on from OUT.resume
 	lod:           train.Lod_Options, // --lod-*: Brush's splat-count reduction after training (0075)
 	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
 	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
@@ -123,7 +126,8 @@ usage :: proc() {
   --from-points  with --colmap and --train N, no cloud: start from COLMAP's points3D.txt and densify
                  (--recipe) up to --max-splats; the whole scene trains, --export writes it all
                  (cut it afterwards: --cut ... --export with the trained file)
-  --max-splats N --from-points' cap, default 10000000 (Brush's; 3000000 with --recipe mcmc)
+  --max-splats N --from-points' cap, default 10000000 (Brush's; 3000000 with --recipe mcmc), lowered to
+                 what the device binds in one buffer (64 bytes a splat, 180 with --sh-degree)
   --recipe NAME  --from-points' recipe: brush (Brush's, the default since 0066: rates, start, noise,
                  refine, background, Adam-mini for the SH; the README's "Brush's recipe") or mcmc
                  (gsplat's 3DGS-MCMC, 0052)
@@ -131,6 +135,10 @@ usage :: proc() {
                  sqrt(X) px of the nearest training camera; default 0.1 (Brush's), 0: off
   --all-photos   with --colmap --train: the held-out photos train too, for a mission's final file
                  (their scores are then training scores)
+  --save-every N  training on photos: every N steps (default 5000, with the scores) write OUT.resume,
+                 the whole training state, so a run that breaks off can go on (--resume); removed at the end
+  --resume       go on from OUT.resume: the same command line as the run that wrote it, plus --resume;
+                 the steps already trained are not trained again (train/resume.odin)
   --bake-repair N  with --sh-degree: after the bake, N more steps on the base colour and opacity
                  alone against the photos (geometry frozen), to win back what the bake loses
   --lod-levels N   with --from-points --recipe brush: after training, N times cut the splats by Brush's
@@ -333,6 +341,12 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.recipe_set = true
 		case "--all-photos":
 			o.all_photos = true
+		case "--resume":
+			o.resume = true
+		case "--save-every":
+			v := next(args, &i) or_return
+			o.save_every = strconv.parse_int(v) or_return
+			if o.save_every < 1 do return o, false
 		case "--bake-repair":
 			v := next(args, &i) or_return
 			o.bake_repair = strconv.parse_int(v) or_return
@@ -373,6 +387,7 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.max_splats = strconv.parse_int(v) or_return
 			if o.max_splats < 1 do return o, false
+			o.max_splats_set = true
 		case "--photo-lr":
 			v := next(args, &i) or_return
 			o.photo_lr = strconv.parse_f64(v) or_return
@@ -423,6 +438,10 @@ resolve_options :: proc(o: ^Options) -> bool {
 		}
 		if o.lod.keep == 0 do o.lod.keep = 0.5
 		if o.lod.refine_steps == 0 && !o.lod.refine_set do o.lod.refine_steps = 5000
+	}
+	if (o.resume || o.save_every > 0) && (!photo_training || o.train <= 0) {
+		fmt.eprintln("photos: --resume and --save-every go with training on photos: --colmap DIR, --train N and --export OUT")
+		return false
 	}
 	if o.bake_repair > 0 && (!photo_training || o.sh_degree == 0) {
 		fmt.eprintln("photos: --bake-repair repairs the SH bake: it goes with --colmap DIR, --train N and --sh-degree N")

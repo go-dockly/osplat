@@ -220,11 +220,14 @@ Photo_Train_Options :: struct {
 	all_photos:       bool,        // --all-photos: the held-out photos train too
 	capture:          string,      // the source .ply, if it is one
 	lod:              Lod_Options, // --lod-*: cuts after training
+	save_every:       int,         // --save-every: OUT.resume every this many steps; 0: PHOTO_SCORE_EVERY
+	resume:           bool,        // --resume: go on from OUT.resume (train/resume.odin)
 }
 
 // photo_train's state, from the photos to the last write. Its stages
 // (photo_run_*) fill it in order; photo_run_destroy frees what they made.
-@(private = "file")
+// (Package-wide for train/resume.odin, which saves and restores it.)
+@(private)
 Photo_Run :: struct {
 	g:      ^gpu.Device,
 	o:      Photo_Train_Options,
@@ -339,7 +342,7 @@ photo_train :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: 
 	photo_run_params(run) or_return
 	photo_run_step(run) or_return
 	photo_run_masks(run) or_return
-	photo_run_score_before(run) or_return
+	if !run.o.resume do photo_run_score_before(run) or_return // a resume has the saved scores
 	photo_run_optimizer(run) or_return
 	// every rand call from here on draws from this stream: the order of the
 	// photos, shuffled each pass
@@ -347,7 +350,9 @@ photo_train :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: 
 	context.random_generator = rand.default_random_generator(&run.rng)
 	photo_run_begin(run)
 	run.t1 = time.tick_now()
-	photo_run_train(run) or_return
+	first := 0
+	if run.o.resume do first = resume_load(run) or_return
+	photo_run_train(run, first) or_return
 	run.secs = time.duration_seconds(time.tick_since(run.t1))
 	if run.brush do blend_set(run.g, &run.st.tb, run.bg, cpu.ALPHA_MAX_TRAIN)
 	run.after = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent)
@@ -360,7 +365,29 @@ photo_train :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: 
 	if run.clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than the capacity %d: their images were clipped", run.clipped, run.st.capacity)
 	if run.mcmc do fmt.printfln("train: %d live splats of the cap %d", run.st.tp.live, run.n)
 	photo_nonfinite_log(run.g, &run.f, &run.ps, run.step_photo, run.extent, &run.nf_last, &run.nf_reported, true)
-	return photo_write(run.g, &run.st, run.frozen, run.n_train, run.o.export)
+	photo_write(run.g, &run.st, run.frozen, run.n_train, run.o.export) or_return
+	// done: nothing left to resume
+	if rp := resume_path(run.o.export); os.exists(rp) && os.remove(rp) == nil do fmt.printfln("train: %s removed: the run is done", rp)
+	return true
+}
+
+// The bytes a splat takes in the largest of training's per-splat buffers:
+// 64 (its parameters, and their gradients, m and v), or with SH its
+// SH_TRAIN_FLOATS coefficients (180). Each buffer is one binding.
+photo_splat_bytes :: proc(sh_degree: int) -> int {
+	return max(64, int(sh_bytes(1))) if sh_degree > 0 else 64
+}
+
+// What one buffer may hold and bind on this device.
+photo_binding_limit :: proc(g: ^gpu.Device) -> u64 {
+	return min(g.limits.maxStorageBufferBindingSize, g.limits.maxBufferSize)
+}
+
+// The most splats training's buffers hold on this device: --from-points'
+// default cap is lowered to this (lavapipe binds 128 MiB: 2.1 M splats,
+// 745 K with SH), where Brush's 10 M would need 610 MiB.
+photo_splat_cap :: proc(g: ^gpu.Device, sh_degree: int) -> int {
+	return int(photo_binding_limit(g) / u64(photo_splat_bytes(sh_degree)))
 }
 
 // The photos: the set, which train, which are held out and which probe the
@@ -380,8 +407,11 @@ photo_run_photos :: proc(run: ^Photo_Run) -> bool {
 	run.live = len(run.splats)
 	// n: the buffers' splats; with --from-points the cap
 	run.n = max(run.o.max_splats, run.live) if run.mcmc else run.live
-	if run.n * 64 > int(run.g.limits.maxStorageBufferBindingSize) {
-		fmt.eprintfln("photos: %d splats need %d MiB in one binding; the adapter binds %d MiB", run.n, run.n * 64 >> 20, run.g.limits.maxStorageBufferBindingSize >> 20)
+	if run.n > photo_splat_cap(run.g, run.o.sh_degree) {
+		fmt.eprintfln(
+			"photos: %d splats need %d MiB in one binding; the adapter binds %d MiB, %d splats (--max-splats)",
+			run.n, run.n * photo_splat_bytes(run.o.sh_degree) >> 20, photo_binding_limit(run.g) >> 20, photo_splat_cap(run.g, run.o.sh_degree),
+		)
 		return false
 	}
 	fmt.printfln("photos: the adapter binds %d MiB in one buffer; %d splats take %d MiB", run.g.limits.maxStorageBufferBindingSize >> 20, run.n, run.n * 64 >> 20)
@@ -879,10 +909,12 @@ photo_run_mcmc_refine :: proc(run: ^Photo_Run, s: int) -> bool {
 	return true
 }
 
-// The training steps, each with its log line, refine and checkpoint as due.
+// The training steps from `first` (0, or a resume's), each with its log line,
+// refine, checkpoint and saved state as due.
 @(private = "file")
-photo_run_train :: proc(run: ^Photo_Run) -> bool {
-	for s in 0 ..< run.o.steps {
+photo_run_train :: proc(run: ^Photo_Run, first: int) -> bool {
+	save_every := run.o.save_every if run.o.save_every > 0 else PHOTO_SCORE_EVERY
+	for s in first ..< run.o.steps {
 		r := photo_run_step_once(run, s)
 		if (s + 1) % run.log_every == 0 || s == run.o.steps - 1 do photo_run_log(run, s, r)
 		if run.brush && cpu.brush_refine_due(s, run.o.steps) do photo_run_brush_refine(run, s) or_return
@@ -895,6 +927,8 @@ photo_run_train :: proc(run: ^Photo_Run) -> bool {
 			photo_report(fmt.tprintf("step %d", s + 1), sc, tc, &run.before, &run.tbefore, run.masks != nil)
 			if !photo_write(run.g, &run.st, run.frozen, run.n_train, checkpoint_path(run.o.export, s + 1)) do return false
 		}
+		// after the step's refine and checkpoint: what the next step starts from
+		if (s + 1) % save_every == 0 && s + 1 < run.o.steps && !resume_save(run, s + 1) do return false
 	}
 	return true
 }
