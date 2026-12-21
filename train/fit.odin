@@ -408,9 +408,11 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 		// the regularisers' gradients: opacity's through the sigmoid, scale's through exp
 		let p0 = before[0];
 		let p1 = before[1];
-		let o = sigmoid(p0.w);
+		// dσ/dlogit as σ(x) σ(-x): 1 - σ(x) in f32 keeps only ulp(1) / (1 - o)
+		// of its bits, 3.7e-6 at o = 0.984, where Adam's step can turn on r's
+		// last bits (the image's gradient cancelling it to near eps)
 		var add: array<vec4<f32>, 4>;
-		add[0] = vec4<f32>(0.0, 0.0, 0.0, A.opacity_reg * o * (1.0 - o));
+		add[0] = vec4<f32>(0.0, 0.0, 0.0, A.opacity_reg * sigmoid(p0.w) * sigmoid(-p0.w));
 		add[1] = vec4<f32>(A.scale_reg * exp(p1.xyz), 0.0);
 		for (var k = 0u; k < 4u; k++) {
 			let j = i * 4u + k;
