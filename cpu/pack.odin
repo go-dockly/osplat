@@ -25,7 +25,7 @@ Raw_Splat :: struct {
 }
 
 // 32 bytes per splat; 8.54 M of them are 273 MB in one storage buffer.
-// The WGSL side (splats.odin) declares the same layout:
+// The WGSL side (render/splats.odin) declares the same layout:
 //   struct Splat { pos: array<f32, 3>, rgba: u32, rot: vec2<u32>, scale: vec2<u32> }
 // with rot and scale read through unpack2x16float.
 Packed_Splat :: struct {

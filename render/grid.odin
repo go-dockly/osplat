@@ -1,4 +1,4 @@
-package main
+package render
 
 // A ground grid and the three axes: the smallest scene that proves the
 // pipeline, uniform buffer and camera maths are right before splats exist.
@@ -8,7 +8,8 @@ import "core:fmt"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../gpu"
 
 Line_Vertex :: struct {
 	pos:   [3]f32,
@@ -68,7 +69,7 @@ grid_lines :: proc(allocator := context.allocator) -> [dynamic]Line_Vertex {
 	return v
 }
 
-grid_init :: proc(g: ^Gpu) -> (s: Grid, ok: bool) {
+grid_init :: proc(g: ^gpu.Device) -> (s: Grid, ok: bool) {
 	lines := grid_lines(context.temp_allocator)
 	s.count = u32(len(lines))
 	size := u64(len(lines) * size_of(Line_Vertex))

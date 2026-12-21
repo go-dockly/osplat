@@ -16,7 +16,7 @@ package cpu
 // A second record keeps the first splat whose gradient was finite but whose
 // parameters were not after Adam's update and the noise.
 //
-// The terms follow train_proj.odin's back line for line (cpu.
+// The terms follow train/project.odin's back line for line (cpu.
 // project_train_backward is the same maths in f64; the test holds the two
 // together).
 
@@ -30,7 +30,7 @@ import "core:strings"
 NONFINITE_BYTES :: 512
 NONFINITE_PARTS :: [5]string{"position", "opacity", "scale", "rotation", "colour"}
 
-// the GPU's record, as u32 (train_fit.odin's Adam writes it)
+// the GPU's record, as u32 (train/fit.odin's Adam writes it)
 NF_SKIPS :: 0     // splat-steps whose gradient was not finite
 NF_BY_PART :: 1   // 5 counts, by NONFINITE_PARTS
 NF_CLAIM_A :: 6
@@ -125,7 +125,7 @@ flat3_s :: proc(m: matrix[3, 3]$T) -> []T {
 	return slice.clone([]T{m[0, 0], m[0, 1], m[0, 2], m[1, 0], m[1, 1], m[1, 2], m[2, 0], m[2, 1], m[2, 2]}, context.temp_allocator)
 }
 
-// train_proj.odin's project_full and back for one splat (a GPU record) with
+// train/project.odin's project_full and back for one splat (a GPU record) with
 // its blend gradients, in T (f32: as the GPU; f64: as the CPU references).
 trace_back :: proc(p: Record, blend: [9]f32, cam: Project_Camera, $T: typeid, allocator := context.allocator) -> (tr: Trace) where intrinsics.type_is_float(T) {
 	tr.terms = make([dynamic]Trace_Term, allocator)

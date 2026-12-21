@@ -1,4 +1,4 @@
-package main
+package render
 
 // Exclusive prefix sum of a u32 buffer on the GPU, in place: 512 elements a
 // workgroup (Blelloch), each block's total into a buffer one level up,
@@ -10,6 +10,7 @@ package main
 import "core:fmt"
 
 import "vendor:wgpu"
+import "../gpu"
 
 SCAN_BLOCK :: 512 // elements a scan workgroup handles
 SCAN_WG :: 256
@@ -98,7 +99,7 @@ Scan :: struct {
 	total:  wgpu.Buffer, // one u32: the sum of everything, after the scan
 }
 
-scan_init :: proc(g: ^Gpu, data: wgpu.Buffer, length: u32) -> (s: Scan, ok: bool) {
+scan_init :: proc(g: ^gpu.Device, data: wgpu.Buffer, length: u32) -> (s: Scan, ok: bool) {
 	s.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "scan.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = SCAN_WGSL}})
 	entries := [3]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Compute}, buffer = {type = .Uniform}},
@@ -141,7 +142,7 @@ scan_init :: proc(g: ^Gpu, data: wgpu.Buffer, length: u32) -> (s: Scan, ok: bool
 scan_record :: proc(s: ^Scan, pass: wgpu.ComputePassEncoder) {
 	groups :: proc(length: u32) -> (x, y: u32) {
 		blocks := (length + SCAN_BLOCK - 1) / SCAN_BLOCK
-		return dispatch_2d(blocks * SCAN_WG, SCAN_WG)
+		return gpu.dispatch_2d(blocks * SCAN_WG, SCAN_WG)
 	}
 	wgpu.ComputePassEncoderSetPipeline(pass, s.block)
 	for &lv in s.levels {
@@ -160,11 +161,11 @@ scan_record :: proc(s: ^Scan, pass: wgpu.ComputePassEncoder) {
 scan_destroy :: proc(s: ^Scan) {
 	for &lv, i in s.levels {
 		if lv.group != nil do wgpu.BindGroupRelease(lv.group)
-		release_buffer(lv.params)
-		if i > 0 do release_buffer(lv.data) // the sums buffers; level 0 is the caller's
+		gpu.release_buffer(lv.params)
+		if i > 0 do gpu.release_buffer(lv.data) // the sums buffers; level 0 is the caller's
 	}
 	delete(s.levels)
-	release_buffer(s.total)
+	gpu.release_buffer(s.total)
 	if s.block != nil do wgpu.ComputePipelineRelease(s.block)
 	if s.add != nil do wgpu.ComputePipelineRelease(s.add)
 	if s.pl != nil do wgpu.PipelineLayoutRelease(s.pl)

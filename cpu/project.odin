@@ -2,7 +2,7 @@ package cpu
 
 // CPU reference of the project pass: the vertex shader of sandtable's
 // app/splat.odin, line for line, applied to a packed splat. It is what the
-// WGSL in project.odin is checked against (`--check`, and the tests here), so
+// WGSL in render/project.odin is checked against (`--check`, and the tests here), so
 // it follows sandtable rather than any cleaner formulation.
 //
 // What sandtable's vertex shader does per splat, and so what this does:
@@ -55,7 +55,7 @@ Cull :: enum {
 	Cut,        // outside the cut (cpu/cut.odin)
 }
 
-// cull_off_screen false: the reproject pass (project.odin), which refreshes
+// cull_off_screen false: the reproject pass (render/project.odin), which refreshes
 // splats already chosen and keeps them whether or not they reach the view.
 project_splat :: proc(p: Packed_Splat, cam: Project_Camera, cull_off_screen := true) -> (out: Projected, cull: Cull) {
 	if !inside_cut_splat(cam.cut, p) do return out, .Cut

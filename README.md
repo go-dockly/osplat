@@ -57,9 +57,9 @@ A frame is five compute passes over storage buffers, nothing read back between t
 
 | Pass | Does | Time |
 |---|---|---|
-| Project (`project.odin`) | sandtable's vertex-shader maths per splat (+0.3 px², 3σ; `--footprint brush`: to alpha 1/255, no cap, as training), its culls, survivors appended | 2.9 ms |
-| Depth sort (`sort.odin`) | 16-bit log-depth keys, stable LSD radix sort, 4-bit digits (wgpu offers no subgroups on the M4 Pro) | 4.9 ms |
-| Bin (`tiles.odin`) | one (tile, splat) pair for each 16 x 16 tile a splat's box of kept pixels touches | 7.5 ms |
+| Project (`render/project.odin`) | sandtable's vertex-shader maths per splat (+0.3 px², 3σ; `--footprint brush`: to alpha 1/255, no cap, as training), its culls, survivors appended | 2.9 ms |
+| Depth sort (`render/sort.odin`) | 16-bit log-depth keys, stable LSD radix sort, 4-bit digits (wgpu offers no subgroups on the M4 Pro) | 4.9 ms |
+| Bin (`render/tiles.odin`) | one (tile, splat) pair for each 16 x 16 tile a splat's box of kept pixels touches | 7.5 ms |
 | Tile sort | the same radix sort on the tile number | 7.1 ms |
 | Raster | one workgroup per tile, batches of 256, sixteen 4 x 4 sub-tile lists, front to back, stops when opaque (`b256s4`, the fastest of nine variants) | 32.1 ms |
 
@@ -78,15 +78,15 @@ The training chain runs on GPU in f32 & each stage has a CPU reference in f64 th
 
 | Stage | Files | Does |
 |---|---|---|
-| Projection | `train_proj.odin`, `cpu/train_project.odin` | parameters (position, log scale, quaternion, opacity logit, colour) to 2D splats & back, the gradient through every term but the culls |
-| Blend | `train.odin`, `cpu/blend.odin` | forward & backward on the tile lists, alpha clamped to 0.999 (Brush's, 0070), an f32 `atomicAdd` per fragment; per splat whether it drew (0069) |
-| Step | `train_step.odin`, `cpu/train_step.odin` | project, compact by a scan (so the order is the CPU's), depth sort, bin, tile sort, forward, backward, project back: eight timed passes |
-| Loss & Adam | `train_fit.odin`, `cpu/loss.odin` | 0.8 L1 + 0.2 (1 − SSIM) as 3DGS; torch's Adam, a per-splat frozen mask, a live count |
-| SH | `train_sh.odin`, `cpu/sh_train.odin` | `--sh-degree N`: view-dependent colour trained beside the base colour, baked into it at export |
+| Projection | `train/project.odin`, `cpu/train_project.odin` | parameters (position, log scale, quaternion, opacity logit, colour) to 2D splats & back, the gradient through every term but the culls |
+| Blend | `train/blend.odin`, `cpu/blend.odin` | forward & backward on the tile lists, alpha clamped to 0.999 (Brush's, 0070), an f32 `atomicAdd` per fragment; per splat whether it drew (0069) |
+| Step | `train/step.odin`, `cpu/train_step.odin` | project, compact by a scan (so the order is the CPU's), depth sort, bin, tile sort, forward, backward, project back: eight timed passes |
+| Loss & Adam | `train/fit.odin`, `cpu/loss.odin` | 0.8 L1 + 0.2 (1 − SSIM) as 3DGS; torch's Adam, a per-splat frozen mask, a live count |
+| SH | `train/sh.odin`, `cpu/sh_train.odin` | `--sh-degree N`: view-dependent colour trained beside the base colour, baked into it at export |
 
-**Prune & repair** (`--keep F --train N`, `train_run.odin`). The kept splats are trained against renders of the capture before pruning, from 96 views round `--view`, every 8th held out. The repaired 17.5% beats the unrepaired 50% by 6.4 dB at twice the frame rate.
+**Prune & repair** (`--keep F --train N`, `train/repair.odin`). The kept splats are trained against renders of the capture before pruning, from 96 views round `--view`, every 8th held out. The repaired 17.5% beats the unrepaired 50% by 6.4 dB at twice the frame rate.
 
-**On photos** (`--colmap DIR`, `photos.odin`, `photos_train.odin`). COLMAP's poses convert to viewer's frame; reprojection error slightly better 1.415 px against COLMAP's 1.431. Every 8th photo by name is held out & photos posed worse than 4px are left out. Scores PSNR & SSIM on the held-out photos, base colour only unless said. `--all-photos` trains on the held-out photos, for a scene's final file; their scores are then training scores. `--train 0` judges a capture. `--train N` trains it: every splat draws, only those inside `--cut` train & checkpoint `OUT_5000.ply` is written.
+**On photos** (`--colmap DIR`, `train/photos.odin`, `train/photos_train.odin`). COLMAP's poses convert to viewer's frame; reprojection error slightly better 1.415 px against COLMAP's 1.431. Every 8th photo by name is held out & photos posed worse than 4px are left out. Scores PSNR & SSIM on the held-out photos, base colour only unless said. `--all-photos` trains on the held-out photos, for a scene's final file; their scores are then training scores. `--train 0` judges a capture. `--train N` trains it: every splat draws, only those inside `--cut` train & checkpoint `OUT_5000.ply` is written.
 
 ### From COLMAP points: Brush's recipe
 

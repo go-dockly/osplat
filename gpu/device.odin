@@ -1,4 +1,4 @@
-package main
+package gpu
 
 // Instance, adapter, device and surface. Everything here is about getting a
 // device that can hold 8.5 M splats and about never failing silently: on
@@ -13,13 +13,14 @@ import "core:time"
 import "vendor:glfw"
 import "vendor:wgpu"
 import "vendor:wgpu/glfwglue"
+import "../check"
 
 // One storage buffer of all 8.54 M splats at ~32 bytes each (plan step 2).
 // The device must allow a binding at least this big; WebGPU's default of
 // 128 MiB does not.
 SPLAT_BUFFER_BYTES :: u64(8_540_000 * 32)
 
-Gpu :: struct {
+Device :: struct {
 	instance:       wgpu.Instance,
 	surface:        wgpu.Surface,
 	adapter:        wgpu.Adapter,
@@ -34,19 +35,19 @@ Gpu :: struct {
 }
 
 // Callbacks run on the C side; they need an Odin context to print.
-g_main_ctx: runtime.Context
+main_ctx: runtime.Context
 
 // Uncaptured wgpu errors so far. main prints the total on exit and the title
 // shows it, so a broken frame cannot pass as a working one.
-gpu_errors: int
+errors: int
 
-Gpu_Options :: struct {
+Options :: struct {
 	vsync: bool,
 }
 
 // width, height: the surface's size in pixels (main's surface_size).
-gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i32) -> (g: Gpu, ok: bool) {
-	g_main_ctx = context
+init :: proc(window: glfw.WindowHandle, opts: Options, width, height: i32) -> (g: Device, ok: bool) {
+	main_ctx = context
 
 	// wgpu-native's own log: warnings and errors that never reach a callback
 	// (backend selection, Metal shader compile failures).
@@ -80,7 +81,7 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 		{mode = .AllowProcessEvents, callback = on_adapter, userdata1 = &ar},
 	)
 	on_adapter :: proc "c" (status: wgpu.RequestAdapterStatus, adapter: wgpu.Adapter, message: string, ud1, ud2: rawptr) {
-		context = g_main_ctx
+		context = main_ctx
 		r := (^Adapter_Reply)(ud1)
 		r.status, r.adapter, r.done = status, adapter, true
 		r.message = strings.clone(message) // only valid during the callback
@@ -108,7 +109,7 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 		fmt.eprintln("wgpu: could not read the adapter's limits")
 		return
 	}
-	if print_setup do fmt.printfln(
+	if check.print_setup do fmt.printfln(
 		"limits: maxBufferSize %v MiB, maxStorageBufferBindingSize %v MiB, maxComputeWorkgroupsPerDimension %v, maxComputeInvocationsPerWorkgroup %v, maxComputeWorkgroupStorageSize %v B",
 		adapter_limits.maxBufferSize >> 20,
 		adapter_limits.maxStorageBufferBindingSize >> 20,
@@ -171,7 +172,7 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 		{mode = .AllowProcessEvents, callback = on_device, userdata1 = &dr},
 	)
 	on_device :: proc "c" (status: wgpu.RequestDeviceStatus, device: wgpu.Device, message: string, ud1, ud2: rawptr) {
-		context = g_main_ctx
+		context = main_ctx
 		r := (^Device_Reply)(ud1)
 		r.status, r.device, r.done = status, device, true
 		r.message = strings.clone(message)
@@ -210,17 +211,17 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 		alphaMode   = alpha,
 	}
 	wgpu.SurfaceConfigure(g.surface, &g.config)
-	if print_setup do fmt.printfln("surface: %v, present %v (offered %v), %d x %d px", format, present, caps.presentModes[:caps.presentModeCount], fw, fh)
+	if check.print_setup do fmt.printfln("surface: %v, present %v (offered %v), %d x %d px", format, present, caps.presentModes[:caps.presentModeCount], fw, fh)
 	return g, true
 }
 
-gpu_resize :: proc(g: ^Gpu, w, h: i32) {
+resize :: proc(g: ^Device, w, h: i32) {
 	if w <= 0 || h <= 0 do return // minimised: keep the old size, skip frames
 	g.config.width, g.config.height = u32(w), u32(h)
 	wgpu.SurfaceConfigure(g.surface, &g.config)
 }
 
-gpu_destroy :: proc(g: ^Gpu) {
+destroy :: proc(g: ^Device) {
 	if g.queue != nil do wgpu.QueueRelease(g.queue)
 	if g.device != nil {
 		wgpu.DeviceDestroy(g.device)
@@ -270,26 +271,26 @@ wait_for :: proc(instance: wgpu.Instance, done: ^bool) -> bool {
 
 @(private = "file")
 on_uncaptured_error :: proc "c" (device: ^wgpu.Device, type: wgpu.ErrorType, message: string, ud1, ud2: rawptr) {
-	context = g_main_ctx
-	gpu_errors += 1
+	context = main_ctx
+	errors += 1
 	// The first few in full; after that a validation error usually repeats
 	// every frame and would bury everything else.
-	if gpu_errors <= 10 {
+	if errors <= 10 {
 		fmt.eprintfln("wgpu %v error: %s", type, message)
-	} else if gpu_errors == 11 {
+	} else if errors == 11 {
 		fmt.eprintln("wgpu: more errors follow; only the count is kept")
 	}
 }
 
 @(private = "file")
 on_device_lost :: proc "c" (device: ^wgpu.Device, reason: wgpu.DeviceLostReason, message: string, ud1, ud2: rawptr) {
-	context = g_main_ctx
+	context = main_ctx
 	if reason == .Destroyed || reason == .CallbackCancelled do return // our own shutdown
 	fmt.eprintfln("wgpu: device lost (%v): %s", reason, message)
 }
 
 @(private = "file")
 on_log :: proc "c" (level: wgpu.LogLevel, message: string, userdata: rawptr) {
-	context = g_main_ctx
+	context = main_ctx
 	fmt.eprintfln("wgpu-native %v: %s", level, message)
 }

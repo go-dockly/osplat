@@ -1,18 +1,18 @@
-package main
+package train
 
 // Training's projection on the GPU: next step 2, stage 3b. One thread per
 // splat, in f32, cpu/train_project.odin's maths:
 //   project   Train_Splat (position, log scale, quaternion of any length,
 //             opacity logit, colour) to the float splat the training blend
-//             draws (train.odin's Splat), and a cull code per splat
+//             draws (train/blend.odin's Splat), and a cull code per splat
 //             (cpu.Cull); a culled splat gets radius and opacity 0
 //   back      the blend's nine gradients of each splat (centre, conic,
-//             colour, opacity: train.odin's grads) to its fourteen
+//             colour, opacity: train/blend.odin's grads) to its fourteen
 //             (Train_Grad), recomputing the forward's intermediates
 // Indexed by splat, not compacted as the viewer's project pass is: stage 3c
 // chains these with the depth sort, the binning and the blend.
 //
-// --check (train_project_check) runs both on the loaded cloud for the check
+// --check (project_check) runs both on the loaded cloud for the check
 // cameras, with fixed random blend gradients, against cpu.project_train and
 // cpu.project_train_backward in f64.
 
@@ -22,9 +22,11 @@ import "core:math/rand"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
 
-TRAIN_PROJ_WGSL :: `
+PROJ_WGSL :: `
 // cpu.Train_Splat in f32, and Train_Grad in the same layout
 struct Train_Splat {
 	pos: vec3<f32>,
@@ -36,7 +38,7 @@ struct Train_Splat {
 	_b: f32,
 }
 
-// train.odin's Splat
+// train/blend.odin's Splat
 struct Splat {
 	centre: vec2<f32>,
 	opacity: f32,
@@ -52,7 +54,7 @@ struct Camera {
 	ortho: u32,
 	margin: f32,
 	n: u32,
-	near: f32, // the depth key's planes (train_step.odin)
+	near: f32, // the depth key's planes (train/step.odin)
 	far: f32,
 	_c: u32,
 }
@@ -282,7 +284,7 @@ fn back(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 
 // cpu.Train_Splat in f32: position and opacity logit, log scale, rotation,
 // colour (64 bytes); Train_Grad the same.
-Train_Splat_32 :: struct {
+Splat_32 :: struct {
 	pos:           [3]f32,
 	opacity_logit: f32,
 	log_scale:     [3]f32,
@@ -291,9 +293,9 @@ Train_Splat_32 :: struct {
 	colour:        [3]f32,
 	_b:            f32,
 }
-#assert(size_of(Train_Splat_32) == 64)
+#assert(size_of(Splat_32) == 64)
 
-train_splat_32 :: proc(s: cpu.Train_Splat) -> Train_Splat_32 {
+splat_32 :: proc(s: cpu.Train_Splat) -> Splat_32 {
 	return {
 		pos           = {f32(s.pos.x), f32(s.pos.y), f32(s.pos.z)},
 		opacity_logit = f32(s.opacity_logit),
@@ -303,7 +305,7 @@ train_splat_32 :: proc(s: cpu.Train_Splat) -> Train_Splat_32 {
 	}
 }
 
-train_splat_64 :: proc(s: Train_Splat_32) -> cpu.Train_Splat {
+splat_64 :: proc(s: Splat_32) -> cpu.Train_Splat {
 	return {
 		pos           = {f64(s.pos.x), f64(s.pos.y), f64(s.pos.z)},
 		opacity_logit = f64(s.opacity_logit),
@@ -313,26 +315,26 @@ train_splat_64 :: proc(s: Train_Splat_32) -> cpu.Train_Splat {
 	}
 }
 
-Train_Camera :: struct {
+Camera :: struct {
 	view, proj: cpu.Mat4,
 	screen:     [2]f32,
 	ortho:      u32,
 	margin:     f32,
 	n:          u32,
-	near, far:  f32, // the depth key's planes (train_step.odin)
+	near, far:  f32, // the depth key's planes (train/step.odin)
 	_pad:       u32,
 }
-#assert(size_of(Train_Camera) == 160)
+#assert(size_of(Camera) == 160)
 
-Train_Project :: struct {
+Project :: struct {
 	n:           u32,         // the buffers' splats
 	live:        u32,         // those drawn and trained: the first live (n unless training refines, cpu/mcmc.odin)
 	camera:      wgpu.Buffer,
-	params:      wgpu.Buffer, // Train_Splat_32 per splat
-	splats:      wgpu.Buffer, // train.odin's Splat per splat
+	params:      wgpu.Buffer, // Splat_32 per splat
+	splats:      wgpu.Buffer, // train/blend.odin's Splat per splat
 	culls:       wgpu.Buffer,
 	blend_grads: wgpu.Buffer, // 9 per splat
-	grads:       wgpu.Buffer, // Train_Splat_32 per splat
+	grads:       wgpu.Buffer, // Splat_32 per splat
 	module:      wgpu.ShaderModule,
 	bgl:         wgpu.BindGroupLayout,
 	pl:          wgpu.PipelineLayout,
@@ -340,17 +342,17 @@ Train_Project :: struct {
 	group:       wgpu.BindGroup,
 }
 
-train_project_init :: proc(g: ^Gpu, n: u32) -> (tp: Train_Project, ok: bool) {
+project_init :: proc(g: ^gpu.Device, n: u32) -> (tp: Project, ok: bool) {
 	tp.n = n
 	tp.live = n
 	nn := u64(n)
-	tp.camera = wgpu.DeviceCreateBuffer(g.device, &{label = "train camera", usage = {.Uniform, .CopyDst}, size = size_of(Train_Camera)})
+	tp.camera = wgpu.DeviceCreateBuffer(g.device, &{label = "train camera", usage = {.Uniform, .CopyDst}, size = size_of(Camera)})
 	tp.params = wgpu.DeviceCreateBuffer(g.device, &{label = "train parameters", usage = {.Storage, .CopyDst, .CopySrc}, size = nn * 64})
-	tp.splats = wgpu.DeviceCreateBuffer(g.device, &{label = "train projected", usage = {.Storage, .CopySrc}, size = nn * TRAIN_SPLAT_BYTES})
+	tp.splats = wgpu.DeviceCreateBuffer(g.device, &{label = "train projected", usage = {.Storage, .CopySrc}, size = nn * SPLAT_BYTES})
 	tp.culls = wgpu.DeviceCreateBuffer(g.device, &{label = "train culls", usage = {.Storage, .CopySrc}, size = nn * 4})
 	tp.blend_grads = wgpu.DeviceCreateBuffer(g.device, &{label = "train blend gradients", usage = {.Storage, .CopyDst, .CopySrc}, size = nn * GRAD_FLOATS * 4})
 	tp.grads = wgpu.DeviceCreateBuffer(g.device, &{label = "train parameter gradients", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})  // CopyDst: check fit writes a NaN in (0057)
-	tp.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_proj.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_PROJ_WGSL}})
+	tp.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_proj.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = PROJ_WGSL}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
 	}
@@ -364,9 +366,9 @@ train_project_init :: proc(g: ^Gpu, n: u32) -> (tp: Train_Project, ok: bool) {
 		return tp, false
 	}
 	e := [6]wgpu.BindGroupEntry{
-		{binding = 0, buffer = tp.camera, size = size_of(Train_Camera)},
+		{binding = 0, buffer = tp.camera, size = size_of(Camera)},
 		{binding = 1, buffer = tp.params, size = nn * 64},
-		{binding = 2, buffer = tp.splats, size = nn * TRAIN_SPLAT_BYTES},
+		{binding = 2, buffer = tp.splats, size = nn * SPLAT_BYTES},
 		{binding = 3, buffer = tp.culls, size = nn * 4},
 		{binding = 4, buffer = tp.blend_grads, size = nn * GRAD_FLOATS * 4},
 		{binding = 5, buffer = tp.grads, size = nn * 64},
@@ -375,16 +377,16 @@ train_project_init :: proc(g: ^Gpu, n: u32) -> (tp: Train_Project, ok: bool) {
 	return tp, true
 }
 
-train_project_set_camera :: proc(g: ^Gpu, tp: ^Train_Project, cam: cpu.Project_Camera) {
-	c := Train_Camera{view = cam.view, proj = cam.proj, screen = cam.screen, ortho = u32(cam.ortho), margin = cam.margin, n = tp.live, near = cam.near, far = cam.far}
+project_set_camera :: proc(g: ^gpu.Device, tp: ^Project, cam: cpu.Project_Camera) {
+	c := Camera{view = cam.view, proj = cam.proj, screen = cam.screen, ortho = u32(cam.ortho), margin = cam.margin, n = tp.live, near = cam.near, far = cam.far}
 	wgpu.QueueWriteBuffer(g.queue, tp.camera, 0, &c, size_of(c))
 }
 
 // back: also the gradients, from what tp.blend_grads holds.
-train_project_encode :: proc(tp: ^Train_Project, enc: wgpu.CommandEncoder, back: bool) {
+project_encode :: proc(tp: ^Project, enc: wgpu.CommandEncoder, back: bool) {
 	pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "train project"})
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, tp.group)
-	x, y := dispatch_2d(tp.n, 256)
+	x, y := gpu.dispatch_2d(tp.n, 256)
 	wgpu.ComputePassEncoderSetPipeline(pass, tp.project)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, x, y, 1)
 	if back {
@@ -395,13 +397,13 @@ train_project_encode :: proc(tp: ^Train_Project, enc: wgpu.CommandEncoder, back:
 	wgpu.ComputePassEncoderRelease(pass)
 }
 
-train_project_destroy :: proc(tp: ^Train_Project) {
+project_destroy :: proc(tp: ^Project) {
 	if tp.group != nil do wgpu.BindGroupRelease(tp.group)
 	for pp in ([]wgpu.ComputePipeline{tp.project, tp.back}) do if pp != nil do wgpu.ComputePipelineRelease(pp)
 	if tp.pl != nil do wgpu.PipelineLayoutRelease(tp.pl)
 	if tp.bgl != nil do wgpu.BindGroupLayoutRelease(tp.bgl)
 	if tp.module != nil do wgpu.ShaderModuleRelease(tp.module)
-	for b in ([]wgpu.Buffer{tp.camera, tp.params, tp.splats, tp.culls, tp.blend_grads, tp.grads}) do release_buffer(b)
+	for b in ([]wgpu.Buffer{tp.camera, tp.params, tp.splats, tp.culls, tp.blend_grads, tp.grads}) do gpu.release_buffer(b)
 	tp^ = {}
 }
 
@@ -409,9 +411,9 @@ train_project_destroy :: proc(tp: ^Train_Project) {
 // cpu.train_splat_from_packed makes them, with quaternions of length 0.5 to
 // 1.5 (the normalisation's gradient) and one axis of every other splat 55
 // times shorter (the synthetic scene has no thin splats, a real capture many).
-train_check_splats :: proc(cloud: []cpu.Packed_Splat, step: int, allocator := context.allocator) -> []Train_Splat_32 {
+check_splats :: proc(cloud: []cpu.Packed_Splat, step: int, allocator := context.allocator) -> []Splat_32 {
 	n := (len(cloud) + step - 1) / step
-	params := make([]Train_Splat_32, n, allocator)
+	params := make([]Splat_32, n, allocator)
 	for i in 0 ..< n {
 		s := cpu.train_splat_from_packed(cloud[i * step])
 		s.rot *= 0.5 + 0.5 * f64(i % 3)
@@ -419,14 +421,14 @@ train_check_splats :: proc(cloud: []cpu.Packed_Splat, step: int, allocator := co
 		// 0072: Brush's colour is free; a channel under 0 draws 0 and passes
 		// no gradient
 		if i % 7 == 3 do s.colour[i % 3] = -0.1
-		params[i] = train_splat_32(s)
+		params[i] = splat_32(s)
 	}
 	return params
 }
 
 // Splats the check takes from the cloud, every k-th: enough to cover every
 // kind of splat, few enough for the CPU's f64.
-TRAIN_PROJECT_CHECK_MAX :: 500_000
+PROJECT_CHECK_MAX :: 500_000
 
 // Tolerances: f32 on the GPU, f64 on the CPU. A conic is compared through
 // the covariance it inverts (a thin splat's conic is ill-conditioned). The
@@ -436,21 +438,21 @@ TRAIN_PROJECT_CHECK_MAX :: 500_000
 // same covariance gradient, and their f32 error follows its size, not each
 // component's. A thin splat's long-axis log scale can be a small difference
 // of large terms, a few 1e-5 off in f32 next to rotation gradients of 10.
-TRAIN_PROJECT_TOLERANCE :: 1e-3  // centre in px, covariance and radius relative
-TRAIN_PROJECT_GRAD_TOLERANCE :: 1e-2
-TRAIN_PROJECT_BAD_SHARE :: 2e-3
-TRAIN_REFINE_TOLERANCE :: 1e-2 // 0062: the refine weight and the extent, relative (f32 projection against f64)
-TRAIN_REFINE_MAX_SLACK :: 1e-3 // 0062: the record's max of two equal steps over the second's (the atomics' order)
+PROJECT_TOLERANCE :: 1e-3  // centre in px, covariance and radius relative
+PROJECT_GRAD_TOLERANCE :: 1e-2
+PROJECT_BAD_SHARE :: 2e-3
+REFINE_TOLERANCE :: 1e-2 // 0062: the refine weight and the extent, relative (f32 projection against f64)
+REFINE_MAX_SLACK :: 1e-3 // 0062: the record's max of two equal steps over the second's (the atomics' order)
 
 // --check: the training projection and its backward on the cloud's splats
 // (as cpu.train_splat_from_packed makes them, with quaternions of length
 // 0.5 to 1.5 and every other one made thin) for each camera, the blend's gradients random but fixed,
 // against the CPU. floors (0067, `check floor`): every splat with a 3D-filter
 // floor of a tenth to three times its smallest axis, every tenth with none.
-train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string, floors := false) -> (all_ok: bool) {
+project_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string, floors := false) -> (all_ok: bool) {
 	if len(cloud) == 0 do return true
-	step := max(1, (len(cloud) + TRAIN_PROJECT_CHECK_MAX - 1) / TRAIN_PROJECT_CHECK_MAX)
-	params := train_check_splats(cloud, step)
+	step := max(1, (len(cloud) + PROJECT_CHECK_MAX - 1) / PROJECT_CHECK_MAX)
+	params := check_splats(cloud, step)
 	defer delete(params)
 	n := len(params)
 	rng := rand.create(41)
@@ -463,26 +465,26 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 	defer delete(blend)
 	for &v in blend do v = rand.float32_range(-1, 1)
 
-	tp, ok := train_project_init(g, u32(n))
-	defer train_project_destroy(&tp)
+	tp, ok := project_init(g, u32(n))
+	defer project_destroy(&tp)
 	if !ok do return false
 	wgpu.QueueWriteBuffer(g.queue, tp.params, 0, raw_data(params), uint(n * 64))
 	wgpu.QueueWriteBuffer(g.queue, tp.blend_grads, 0, raw_data(blend), uint(n * GRAD_FLOATS * 4))
 
 	nn := u64(n)
 	off_splats := u64(0)
-	off_culls := off_splats + nn * TRAIN_SPLAT_BYTES
+	off_culls := off_splats + nn * SPLAT_BYTES
 	off_grads := off_culls + nn * 4
 	size := off_grads + nn * 64
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "train project readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 
 	all_ok = true
 	for cam, ci in cams {
-		train_project_set_camera(g, &tp, cam)
+		project_set_camera(g, &tp, cam)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_project_encode(&tp, enc, back = true)
-		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.splats, 0, rb, off_splats, nn * TRAIN_SPLAT_BYTES)
+		project_encode(&tp, enc, back = true)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.splats, 0, rb, off_splats, nn * SPLAT_BYTES)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.culls, 0, rb, off_culls, nn * 4)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, tp.grads, 0, rb, off_grads, nn * 64)
 		cmd := wgpu.CommandEncoderFinish(enc, nil)
@@ -507,10 +509,10 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			conic:   [4]f32,
 			colour:  [4]f32,
 		}
-		#assert(size_of(Gpu_Splat) == TRAIN_SPLAT_BYTES)
+		#assert(size_of(Gpu_Splat) == SPLAT_BYTES)
 		gs := ([^]Gpu_Splat)(&bytes[off_splats])[:n]
 		gcull := ([^]u32)(&bytes[off_culls])[:n]
-		ggrad := ([^]Train_Splat_32)(&bytes[off_grads])[:n]
+		ggrad := ([^]Splat_32)(&bytes[off_grads])[:n]
 
 		// forward
 		visible, cull_differ := 0, 0
@@ -522,7 +524,7 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 		cpu_grads := make([]cpu.Train_Grad, n, context.temp_allocator)
 		big: [5]f64
 		for i in 0 ..< n {
-			s := train_splat_64(params[i])
+			s := splat_64(params[i])
 			b, c := cpu.project_train(s, cam, f64(params[i].floor))
 			if u32(c) != gcull[i] {
 				cull_differ += 1
@@ -552,7 +554,7 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			worst_cov = max(worst_cov, dv)
 			worst_radius = max(worst_radius, dr)
 			worst_opacity = max(worst_opacity, do_)
-			if dc > TRAIN_PROJECT_TOLERANCE || dv > TRAIN_PROJECT_TOLERANCE || dr > TRAIN_PROJECT_TOLERANCE || do_ > 1e-6 do fwd_over += 1
+			if dc > PROJECT_TOLERANCE || dv > PROJECT_TOLERANCE || dr > PROJECT_TOLERANCE || do_ > 1e-6 do fwd_over += 1
 
 			bg: cpu.Blend_Grad
 			bv := ([^]f64)(&bg)
@@ -562,7 +564,7 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			for gr, gi in GROUPS do for j in gr[0] ..< gr[1] do big[gi] = max(big[gi], abs(v[j]))
 		}
 		// backward, over the splats both call visible. L2 per group of
-		// parameters; per splat as vectors (see TRAIN_PROJECT_GRAD_TOLERANCE)
+		// parameters; per splat as vectors (see PROJECT_GRAD_TOLERANCE)
 		JUDGED :: [4][2]int{{0, 3}, {3, 10}, {10, 11}, {11, 14}}
 		JUDGED_NAMES :: [4]string{"position", "shape", "opacity", "colour"}
 		judged :: proc(g: cpu.Train_Grad, q_len: f64) -> (v: [14]f64) {
@@ -588,8 +590,8 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 		bad_by: [4]int
 		for i in 0 ..< n {
 			if gcull[i] != 0 do continue
-			if _, c := cpu.project_train(train_splat_64(params[i]), cam, f64(params[i].floor)); c != .Visible do continue
-			gg := train_splat_64(ggrad[i])
+			if _, c := cpu.project_train(splat_64(params[i]), cam, f64(params[i].floor)); c != .Visible do continue
+			gg := splat_64(ggrad[i])
 			got := ([^]f64)(&gg)
 			want := ([^]f64)(&cpu_grads[i])
 			for gr, gi in GROUPS do for j in gr[0] ..< gr[1] {
@@ -604,7 +606,7 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			for gr, gi in JUDGED {
 				dv: [14]f64
 				for j in gr[0] ..< gr[1] do dv[j] = gv[j] - wv[j]
-				if norm(dv[gr[0]:gr[1]]) / max(norm(wv[gr[0]:gr[1]]), 1e-3 * jbig[gi], 1e-30) > TRAIN_PROJECT_GRAD_TOLERANCE {
+				if norm(dv[gr[0]:gr[1]]) / max(norm(wv[gr[0]:gr[1]]), 1e-3 * jbig[gi], 1e-30) > PROJECT_GRAD_TOLERANCE {
 					bad_by[gi] += 1
 					splat_bad = true
 				}
@@ -619,16 +621,16 @@ train_project_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cams: []cpu.Proj
 			l2_worst = max(l2_worst, l2[gi])
 		}
 		share := f64(max(visible, 1))
-		fwd_ok := cull_differ * 1000 <= n && f64(fwd_over) <= TRAIN_PROJECT_BAD_SHARE * share
-		back_ok := f64(bad) <= TRAIN_PROJECT_BAD_SHARE * share && l2_worst <= 1e-3
+		fwd_ok := cull_differ * 1000 <= n && f64(fwd_over) <= PROJECT_BAD_SHARE * share
+		back_ok := f64(bad) <= PROJECT_BAD_SHARE * share && l2_worst <= 1e-3
 		all_ok &&= fwd_ok && back_ok
-		check_line(
+		check.line(
 			"check %s %-7s %d splats (every %d), %d visible, culls differ %d  |  worst centre %.1e px, covariance %.1e, radius %.1e, opacity %.1e; %d over %.0e  |  %s",
-			tag, names[ci], n, step, visible, cull_differ, worst_centre, worst_cov, worst_radius, worst_opacity, fwd_over, TRAIN_PROJECT_TOLERANCE, "ok" if fwd_ok else "MISMATCH",
+			tag, names[ci], n, step, visible, cull_differ, worst_centre, worst_cov, worst_radius, worst_opacity, fwd_over, PROJECT_TOLERANCE, "ok" if fwd_ok else "MISMATCH",
 		)
-		check_line(
+		check.line(
 			"check %s %-7s gradients vs cpu.project_train_backward: %d splats (%.3f%%) over %.0e relative (%s %d, %s %d, %s %d, %s %d); L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
-			tag, names[ci], bad, 100 * f64(bad) / share, TRAIN_PROJECT_GRAD_TOLERANCE,
+			tag, names[ci], bad, 100 * f64(bad) / share, PROJECT_GRAD_TOLERANCE,
 			JUDGED_NAMES[0], bad_by[0], JUDGED_NAMES[1], bad_by[1], JUDGED_NAMES[2], bad_by[2], JUDGED_NAMES[3], bad_by[3],
 			GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], GROUP_NAMES[4], l2[4], "ok" if back_ok else "MISMATCH",
 		)

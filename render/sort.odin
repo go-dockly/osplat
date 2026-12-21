@@ -1,4 +1,4 @@
-package main
+package render
 
 // GPU radix sort of (key, value) pairs (plan step 4): least significant digit
 // first, 4 bits a pass, stable, so its result equals cpu.radix_sort_pairs
@@ -26,7 +26,9 @@ import "core:fmt"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
 
 SORT_WG :: 256
 SORT_KPT :: 16                     // keys per thread
@@ -159,7 +161,6 @@ fn scatter(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: 
 }
 `
 
-
 Sort :: struct {
 	n_max:     u32,
 	bits:      int,
@@ -185,7 +186,7 @@ Sort :: struct {
 // Sorts up to n_max (key, value) pairs on the low `bits` bits of the key (a
 // multiple of SORT_DIGIT_BITS). The number of pairs is read on the GPU from
 // word 1 of `count` (the draw arguments' instance count, or the same layout).
-sort_init :: proc(g: ^Gpu, label: string, n_max: u32, keys, vals, count: wgpu.Buffer, bits: int) -> (s: Sort, ok: bool) {
+sort_init :: proc(g: ^gpu.Device, label: string, n_max: u32, keys, vals, count: wgpu.Buffer, bits: int) -> (s: Sort, ok: bool) {
 	assert(bits % SORT_DIGIT_BITS == 0 && bits > 0 && bits <= 32)
 	s.n_max = n_max
 	s.bits = bits
@@ -246,7 +247,7 @@ sort_init :: proc(g: ^Gpu, label: string, n_max: u32, keys, vals, count: wgpu.Bu
 // Records every pass into `pass`. Each dispatch sees the previous ones'
 // writes (WebGPU synchronises storage between dispatches).
 sort_record :: proc(s: ^Sort, pass: wgpu.ComputePassEncoder) {
-	bx, by := dispatch_2d(s.blocks * SORT_WG, SORT_WG)
+	bx, by := gpu.dispatch_2d(s.blocks * SORT_WG, SORT_WG)
 	for i in 0 ..< s.passes {
 		wgpu.ComputePassEncoderSetPipeline(pass, s.histogram)
 		wgpu.ComputePassEncoderSetBindGroup(pass, 0, s.groups[i])
@@ -267,16 +268,10 @@ sort_encode :: proc(s: ^Sort, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
 	wgpu.ComputePassEncoderRelease(pass)
 }
 
-release_buffer :: proc(b: wgpu.Buffer) {
-	if b == nil do return
-	wgpu.BufferDestroy(b)
-	wgpu.BufferRelease(b)
-}
-
 sort_destroy :: proc(s: ^Sort) {
 	scan_destroy(&s.scan)
 	for gr in s.groups do wgpu.BindGroupRelease(gr)
-	for pb in s.params do release_buffer(pb)
+	for pb in s.params do gpu.release_buffer(pb)
 	delete(s.groups)
 	delete(s.params)
 	if s.histogram != nil do wgpu.ComputePipelineRelease(s.histogram)
@@ -284,16 +279,16 @@ sort_destroy :: proc(s: ^Sort) {
 	if s.pl != nil do wgpu.PipelineLayoutRelease(s.pl)
 	if s.bgl != nil do wgpu.BindGroupLayoutRelease(s.bgl)
 	if s.module != nil do wgpu.ShaderModuleRelease(s.module)
-	release_buffer(s.keys_tmp)
-	release_buffer(s.vals_tmp)
-	release_buffer(s.hist)
+	gpu.release_buffer(s.keys_tmp)
+	gpu.release_buffer(s.vals_tmp)
+	gpu.release_buffer(s.hist)
 	s^ = {}
 }
 
 // --check: project with the orbit camera, read the pairs before and after the
 // sort, sort the "before" with cpu.radix_sort_pairs and compare entry for
 // entry. A stable radix sort has one right answer, so any difference is a bug.
-sort_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cam: cpu.Project_Camera) -> bool {
+sort_check :: proc(g: ^gpu.Device, p: ^Project, s: ^Sort, cam: cpu.Project_Camera) -> bool {
 	n := u64(p.count)
 	size := 16 + 4 * n * 4 // args, then keys and values before, keys and values after
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "sort check readback", usage = {.MapRead, .CopyDst}, size = size})
@@ -357,7 +352,7 @@ sort_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cam: cpu.Project_Camera) -> b
 		break
 	}
 	ok := wrong == 0 && ordered
-	check_line(
+	check.line(
 		"check sort     %d pairs  |  %d differ from the CPU's stable radix sort%s  |  keys ascending (back to front): %v  |  %s",
 		count, wrong, fmt.tprintf(" (first at %d)", first_wrong) if wrong > 0 else "", ordered, "ok" if ok else "MISMATCH",
 	)

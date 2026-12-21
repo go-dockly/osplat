@@ -68,7 +68,7 @@ reference_order_and_front_to_back :: proc(t: ^testing.T) {
 	i := (16 * 32 + 16) * 4
 	testing.expect(t, img[i + 1] > img[i + 2], "the near (green) splat is on top")
 
-	// front to back at that pixel, as tiles.odin does it
+	// front to back at that pixel, as render/tiles.odin does it
 	bg := [3]f32{0, 0, 0}
 	c: [3]f32
 	T := f32(1)

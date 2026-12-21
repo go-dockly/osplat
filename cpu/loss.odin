@@ -163,7 +163,7 @@ loss_l1_ssim :: proc(image, target: [][3]f64, w, h: int, dL_dC: [][3]f64 = nil) 
 // -C2/2), and at exactly 0 the form S (2 my / a2) is 0 times inf: NaN in dL/dC
 // for that channel (0058; the NaN behind 0052 to 0057). S / a2 and S / a1 are
 // written as a1 / (b1 b2) and a2 / (b1 b2): nothing divides by a2.
-// train_fit.odin's ssim kernel has the same lines.
+// train/fit.odin's ssim kernel has the same lines.
 Ssim_Partials :: struct {
 	s, dm, dxx, dxy: f64,
 }

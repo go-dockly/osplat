@@ -1,10 +1,10 @@
-package main
+package train
 
 // 0075: Brush's sensitivity score on the GPU (cpu/lod.odin has the
 // definitions and the f64 reference). After each photo's forward, plain-L1
-// loss, backward and projection back (train_step_encode with adam false),
+// loss, backward and projection back (step_encode with adam false),
 // `accumulate` adds J Jᵀ into each live splat's packed H, J being the
-// gradient of its position and log scale (Train_Splat_32's first two vec4).
+// gradient of its position and log scale (Splat_32's first two vec4).
 // After the last photo `log_det` writes log det H per splat by Brush's
 // Cholesky, in f32 as Brush's, -inf where H is not positive definite.
 //
@@ -16,9 +16,11 @@ import "core:math"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
 
-TRAIN_LOD_WGSL :: `
+LOD_WGSL :: `
 struct Lod_Params {
 	n: u32,
 	_a: u32,
@@ -109,7 +111,7 @@ fn log_det(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 }
 `
 
-Train_Lod :: struct {
+Lod :: struct {
 	n:              u32, // the live splats it scores
 	uniform:        wgpu.Buffer,
 	ha, hb, scores: wgpu.Buffer,
@@ -124,7 +126,7 @@ Train_Lod :: struct {
 LOD_H_BYTES :: 48 // a splat, in each of ha and hb
 
 // On the step's gradients, for its first `live` splats; H cleared.
-train_lod_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu, live: u32) -> (l: Train_Lod, ok: bool) {
+lod_init :: proc(g: ^gpu.Device, st: ^Step, live: u32) -> (l: Lod, ok: bool) {
 	l.n = live
 	nn := u64(max(live, 1))
 	if nn * LOD_H_BYTES > u64(g.limits.maxStorageBufferBindingSize) {
@@ -137,7 +139,7 @@ train_lod_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu, live: u32) -> (l: Train_Lod
 	l.ha = wgpu.DeviceCreateBuffer(g.device, &{label = "lod H a", usage = {.Storage, .CopyDst, .CopySrc}, size = nn * LOD_H_BYTES})
 	l.hb = wgpu.DeviceCreateBuffer(g.device, &{label = "lod H b", usage = {.Storage, .CopyDst, .CopySrc}, size = nn * LOD_H_BYTES})
 	l.scores = wgpu.DeviceCreateBuffer(g.device, &{label = "lod scores", usage = {.Storage, .CopySrc}, size = nn * 4})
-	l.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_lod.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_LOD_WGSL}})
+	l.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_lod.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = LOD_WGSL}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
 	}
@@ -161,12 +163,12 @@ train_lod_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu, live: u32) -> (l: Train_Lod
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	wgpu.CommandEncoderClearBuffer(enc, l.ha, 0, nn * LOD_H_BYTES)
 	wgpu.CommandEncoderClearBuffer(enc, l.hb, 0, nn * LOD_H_BYTES)
-	submit_wait(g, enc)
+	gpu.submit_wait(g, enc)
 	return l, true
 }
 
-train_lod_encode :: proc(l: ^Train_Lod, enc: wgpu.CommandEncoder, pipe: wgpu.ComputePipeline) {
-	nx, ny := dispatch_2d(max(l.n, 1), 256)
+lod_encode :: proc(l: ^Lod, enc: wgpu.CommandEncoder, pipe: wgpu.ComputePipeline) {
+	nx, ny := gpu.dispatch_2d(max(l.n, 1), 256)
 	pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "lod"})
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, l.group)
 	wgpu.ComputePassEncoderSetPipeline(pass, pipe)
@@ -176,17 +178,17 @@ train_lod_encode :: proc(l: ^Train_Lod, enc: wgpu.CommandEncoder, pipe: wgpu.Com
 }
 
 // After the photo's backward: H += J Jᵀ
-train_lod_encode_accumulate :: proc(l: ^Train_Lod, enc: wgpu.CommandEncoder) {
-	train_lod_encode(l, enc, l.accumulate)
+lod_encode_accumulate :: proc(l: ^Lod, enc: wgpu.CommandEncoder) {
+	lod_encode(l, enc, l.accumulate)
 }
 
 // log det H, read back; non-finite as -inf
-train_lod_read_scores :: proc(g: ^Gpu, l: ^Train_Lod, allocator := context.allocator) -> (scores: []f32, ok: bool) {
+lod_read_scores :: proc(g: ^gpu.Device, l: ^Lod, allocator := context.allocator) -> (scores: []f32, ok: bool) {
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	train_lod_encode(l, enc, l.log_det)
-	submit_wait(g, enc)
+	lod_encode(l, enc, l.log_det)
+	gpu.submit_wait(g, enc)
 	scores = make([]f32, l.n, allocator)
-	if !read_rows(g, l.scores, scores) {
+	if !gpu.read_rows(g, l.scores, scores) {
 		delete(scores, allocator)
 		return nil, false
 	}
@@ -194,13 +196,13 @@ train_lod_read_scores :: proc(g: ^Gpu, l: ^Train_Lod, allocator := context.alloc
 	return scores, true
 }
 
-train_lod_destroy :: proc(l: ^Train_Lod) {
+lod_destroy :: proc(l: ^Lod) {
 	if l.group != nil do wgpu.BindGroupRelease(l.group)
 	for p in ([]wgpu.ComputePipeline{l.accumulate, l.log_det}) do if p != nil do wgpu.ComputePipelineRelease(p)
 	if l.pl != nil do wgpu.PipelineLayoutRelease(l.pl)
 	if l.bgl != nil do wgpu.BindGroupLayoutRelease(l.bgl)
 	if l.module != nil do wgpu.ShaderModuleRelease(l.module)
-	for b in ([]wgpu.Buffer{l.uniform, l.ha, l.hb, l.scores}) do release_buffer(b)
+	for b in ([]wgpu.Buffer{l.uniform, l.ha, l.hb, l.scores}) do gpu.release_buffer(b)
 	l^ = {}
 }
 
@@ -218,10 +220,10 @@ LOD_CHECK_H :: 1e-4      // H, relative to the splat's largest entry
 LOD_CHECK_LOG_DET :: 1e-3 // the Cholesky, absolute, where both are finite
 LOD_CHECK_CUT :: 0.99    // the share of the cut both make
 
-train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, extent: f32, screen: [2]f32) -> bool {
+lod_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, center: cpu.Vec3, extent: f32, screen: [2]f32) -> bool {
 	if len(cloud) == 0 do return true
 	if !g.has_float_atomics {
-		check_headline("check lod      skipped: no f32 atomics on this adapter")
+		check.headline("check lod      skipped: no f32 atomics on this adapter")
 		return true
 	}
 	limit := int(g.limits.maxStorageBufferBindingSize / 64)
@@ -230,27 +232,27 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 	w, h := u32(screen.x), u32(screen.y)
 	px := int(w * h)
 
-	st, ok := train_step_init(g, u32(n), w, h)
-	defer train_step_destroy(&st)
+	st, ok := step_init(g, u32(n), w, h)
+	defer step_destroy(&st)
 	if !ok do return false
-	f: Train_Fit
-	f, ok = train_fit_init(g, &st, cpu.adam_default(1), 0)
-	defer train_fit_destroy(&f)
+	f: Fit
+	f, ok = fit_init(g, &st, cpu.adam_default(1), 0)
+	defer fit_destroy(&f)
 	if !ok do return false
-	train_blend_set(g, &st.tb, {0, 0, 0}, cpu.ALPHA_MAX_TRAIN)
+	blend_set(g, &st.tb, {0, 0, 0}, cpu.ALPHA_MAX_TRAIN)
 	f.lp.lambda = 0
 	wgpu.QueueWriteBuffer(g.queue, f.loss_params, 0, &f.lp, size_of(f.lp))
 	// Adam's rates as training's, so a step that ran it would move splats
-	train_fit_set_step(g, &f, 1)
+	fit_set_step(g, &f, 1)
 
-	params := make([]Train_Splat_32, n)
+	params := make([]Splat_32, n)
 	defer delete(params)
-	for i in 0 ..< n do params[i] = train_splat_32(cpu.train_splat_from_packed(cloud[i * every]))
+	for i in 0 ..< n do params[i] = splat_32(cpu.train_splat_from_packed(cloud[i * every]))
 	wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(params), uint(n * 64))
 
-	l: Train_Lod
-	l, ok = train_lod_init(g, &st, u32(n))
-	defer train_lod_destroy(&l)
+	l: Lod
+	l, ok = lod_init(g, &st, u32(n))
+	defer lod_destroy(&l)
 	if !ok do return false
 
 	// 16 cameras as photos round a capture: two rings, looking at the middle
@@ -264,7 +266,7 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 	defer delete(dl)
 	h64 := make([][cpu.LOD_H]f64, n)
 	defer delete(h64)
-	gr := make([]Train_Splat_32, n)
+	gr := make([]Splat_32, n)
 	defer delete(gr)
 	// the views that gave each splat a gradient: under 6, H is a sum of fewer
 	// than 6 rank-one terms and singular, so its log det is -inf exactly and
@@ -279,29 +281,29 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 		dist := extent * 1.4
 		eye := center + dist * cpu.Vec3{math.cos(pitch) * math.sin(yaw), math.sin(pitch), math.cos(pitch) * math.cos(yaw)}
 		cam := cpu.Project_Camera{view = cpu.look_at(eye, center, {0, 1, 0}), proj = cpu.perspective(55, screen.x / screen.y, near, far), screen = screen, near = near, far = far}
-		train_project_set_camera(g, &st.tp, cam)
+		project_set_camera(g, &st.tp, cam)
 		// the target: the cloud seen from here, its colours shifted, so every
 		// pixel the splats cover has a loss and a sign
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_step_encode(&st, enc, nil, true)
-		submit_wait(g, enc)
-		if !read_rows(g, st.tb.image, img) do return false
+		step_encode(&st, enc, nil, true)
+		gpu.submit_wait(g, enc)
+		if !gpu.read_rows(g, st.tb.image, img) do return false
 		for &p, q in img {
 			tint := f32((q * 7 + v * 3) % 5) * 0.05
 			p = {clamp(p.r + tint - 0.1, 0, 1), clamp(p.g - tint + 0.05, 0, 1), clamp(p.b + 0.5 * tint - 0.05, 0, 1), 0}
 		}
 		wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(img), uint(px * 16))
 		enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_step_encode(&st, enc, &f, adam = false)
-		train_lod_encode_accumulate(&l, enc)
-		submit_wait(g, enc)
-		if !read_rows(g, st.tb.image, out) || !read_rows(g, st.tb.dl_dc, dl) do return false
+		step_encode(&st, enc, &f, adam = false)
+		lod_encode_accumulate(&l, enc)
+		gpu.submit_wait(g, enc)
+		if !gpu.read_rows(g, st.tb.image, out) || !gpu.read_rows(g, st.tb.dl_dc, dl) do return false
 		for q in 0 ..< px do for ch in 0 ..< 3 {
 			d := f64(out[q][ch]) - f64(img[q][ch])
 			if abs(d) < 1e-5 do continue // L1's kink
 			dl_err = max(dl_err, abs(f64(dl[q][ch]) * f64(3 * px) - math.sign(d)))
 		}
-		if !read_rows(g, st.tp.grads, gr) do return false
+		if !gpu.read_rows(g, st.tp.grads, gr) do return false
 		for i in 0 ..< n {
 			j := [6]f64{f64(gr[i].pos.x), f64(gr[i].pos.y), f64(gr[i].pos.z), f64(gr[i].log_scale.x), f64(gr[i].log_scale.y), f64(gr[i].log_scale.z)}
 			if j != {} {
@@ -311,20 +313,20 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 			cpu.lod_hessian_add(&h64[i], j)
 		}
 	}
-	scores, sok := train_lod_read_scores(g, &l)
+	scores, sok := lod_read_scores(g, &l)
 	defer delete(scores)
 	if !sok do return false
 	// no Adam: the parameters as they were
-	after := make([]Train_Splat_32, n)
+	after := make([]Splat_32, n)
 	defer delete(after)
-	if !read_rows(g, st.tp.params, after) do return false
+	if !gpu.read_rows(g, st.tp.params, after) do return false
 	changed := 0
 	for p, i in after do if p != params[i] do changed += 1
 	ha := make([][3][4]f32, n)
 	defer delete(ha)
 	hb := make([][3][4]f32, n)
 	defer delete(hb)
-	if !read_rows(g, l.ha, ha) || !read_rows(g, l.hb, hb) do return false
+	if !gpu.read_rows(g, l.ha, ha) || !gpu.read_rows(g, l.hb, hb) do return false
 
 	ref := make([]f32, n)
 	defer delete(ref)
@@ -366,7 +368,7 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 	for x, i in mg do if x && mc[i] do shared += 1
 	cut := f64(shared) / f64(max(target, 1))
 	all := h_err <= LOD_CHECK_H && ld_err <= LOD_CHECK_LOG_DET && inf_one <= max(2, n / 10000) && cut >= LOD_CHECK_CUT && dl_err <= 1e-4 && finite > 0 && changed == 0
-	check_headline(
+	check.headline(
 		"check lod      %s  |  %d splats, %d views at %d x %d, %d splat-views with a gradient  |  H %.1e of its largest  |  log det on the GPU's H: %d finite, worst %.1e; %d -inf both, %d one side  |  the cut at half: %.4f shared with the f64 H's (%d singular, seen by under 6 views)  |  dL/dC at lambda 0 %.1e  |  parameters changed %d",
 		"ok" if all else "MISMATCH", n, VIEWS, w, h, moved, h_err, finite, ld_err, inf_both, inf_one, cut, singular, dl_err, changed,
 	)

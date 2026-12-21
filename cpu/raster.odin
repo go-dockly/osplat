@@ -1,6 +1,6 @@
 package cpu
 
-// CPU references for the tile rasteriser (tiles.odin).
+// CPU references for the tile rasteriser (render/tiles.odin).
 //
 // tile_rect: the 16 x 16 tiles a projected splat's quad can touch. The
 // hardware draw covers the pixels whose centres are within `radius` of the
@@ -104,7 +104,7 @@ raster_reference :: proc(projected: []Projected, order: []u32, w, h: int, backgr
 }
 
 // What the tile raster does in one frame (--stats), counted over the whole
-// image. The GPU's counting build (tiles.odin) counts the same.
+// image. The GPU's counting build (render/tiles.odin) counts the same.
 //   loaded   entries read from the tile lists into workgroup memory: whole
 //            batches, until the batch after which every pixel of the tile
 //            is opaque
@@ -118,7 +118,7 @@ Raster_Counts :: struct {
 }
 
 // The sub-tiles of side subw (4 or 8) whose pixel centres a box can reach;
-// bit s is sub-tile s, row-major. tiles.odin's sub_mask.
+// bit s is sub-tile s, row-major. render/tiles.odin's sub_mask.
 sub_tile_mask :: proc(c, e: [2]f32, origin: [2]f32, subw: int) -> u32 {
 	sx := TILE / subw
 	xm, ym: u32
@@ -203,7 +203,7 @@ raster_counts :: proc(projected: []Projected, order: []u32, w, h, batch, subw: i
 			for py in lo_y ..= hi_y do for px in lo_x ..= hi_x {
 				i := (py - ty * TILE) * TILE + (px - tx * TILE)
 				if done[i] do continue
-				// tiles.odin's blend_one
+				// render/tiles.odin's blend_one
 				d := [2]f32{f32(px) + 0.5, f32(py) + 0.5} - c
 				if abs(d.x) > e.x || abs(d.y) > e.y do continue
 				dx, dy := d.x, -d.y

@@ -7,7 +7,7 @@ package main
 // orbit camera, drawn at the window's size, and its orthographic game
 // camera, drawn into the art target and scaled up over the window, with the
 // projected and sorted splats kept between re-sorts as sandtable keeps its
-// order (game.odin, cpu/game.odin).
+// order (render/game.odin, cpu/game.odin).
 
 import "core:fmt"
 import "core:os"
@@ -21,9 +21,10 @@ import "vendor:wgpu"
 
 import "cpu"
 import "spz"
-
-// sandtable's clear colour (app/main.odin BACKGROUND), so screenshots match.
-BACKGROUND :: [4]u8{16, 14, 20, 255}
+import "check"
+import "gpu"
+import "render"
+import "train"
 
 // How often the window title's readout refreshes, and how long the start is
 // left out of the exit summary (shader compiles, first surface acquire).
@@ -32,9 +33,9 @@ WARM_UP :: time.Second
 
 // What the render pass draws of the splats. Comparing frame times between
 // the modes measures the draw when the GPU's own render-pass timestamps
-// cannot be trusted (see project.odin, on_timer_mapped).
+// cannot be trusted (see render/project.odin, on_timer_mapped).
 Draw_Mode :: enum {
-	Tiles,     // the compute tile rasteriser (tiles.odin), soft only
+	Tiles,     // the compute tile rasteriser (render/tiles.odin), soft only
 	Gaussians, // the hardware draw: one quad per visible splat
 	Points,    // one point per splat, all of them (the step 2 stand-in)
 	None,      // project only
@@ -51,7 +52,7 @@ Options :: struct {
 	hidpi:         bool,
 	seconds:       f64, // > 0: quit after this long and print the summary
 	path:          string, // the .ply; none: the grid alone
-	check:         Check_Groups, // compare these GPU stages with their CPU references at start (check.odin)
+	check:         Check_Groups, // compare these GPU stages with their CPU references at start (checks.odin)
 	verbose:       bool,   // every check's detail lines, and the set-up lines
 	draw:          Draw_Mode,
 	crisp:         bool,
@@ -59,14 +60,14 @@ Options :: struct {
 	camera:        Camera_Kind,
 	art:           [2]i32, // the game camera's art target, art pixels
 	ss:            i32,    // and its supersampling
-	view:          Maybe(Stored_View), // a sandtable level's "view"
+	view:          Maybe(render.Stored_View), // a sandtable level's "view"
 	turn:          f32,    // game camera: degrees a second it turns by itself
 	cut:           cpu.Cut,  // --cut: a rectangle or ellipse on the ground to keep (B draws one)
 	export:        string,   // --export: write the cut's records of the source to this .ply and quit
 	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
 	keep:          f32,      // share of the most important splats kept, 0 < keep <= 1
 	colmap:        string,   // --colmap: a COLMAP text model of the photos (cpu/colmap.odin)
-	photo_size:    int,      // --photo-size: the photos' long side for training (photos.odin)
+	photo_size:    int,      // --photo-size: the photos' long side for training (train/photos.odin)
 	photo_lr:      f64,      // --photo-lr: every Adam rate of training on photos times this (default 1)
 	photo_exposure: bool,    // --photo-exposure: per-photo gain and offset in training on photos
 	photo_bake_sh: bool,     // --photo-bake-sh: the SH averaged over the training cameras, as base colour
@@ -81,12 +82,12 @@ Options :: struct {
 	min_scale:     f64,      // --min-scale-factor: Brush's 3D filter (0067); -1: Brush's 0.1
 	bake_repair:   int,      // --bake-repair: steps on the base colour after the SH bake (0068)
 	all_photos:    bool,     // --all-photos: the held-out photos train too (0069)
-	lod:           Lod_Options, // --lod-*: Brush's splat-count reduction after training (0075)
+	lod:           train.Lod_Options, // --lod-*: Brush's splat-count reduction after training (0075)
 	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
 	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
-	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
-	raster:        Raster_Variant, // the tile raster's batch and sub-tiles
-	bin:           Bin_Variant,    // where binning gets each splat's tiles
+	train:         int,      // --train: steps of repair against the capture before --keep (train.repair.odin); -1: none
+	raster:        render.Raster_Variant, // the tile raster's batch and sub-tiles
+	bin:           render.Bin_Variant,    // where binning gets each splat's tiles
 	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
 	stats:         bool,           // count what the raster did in the last frame (tiles_count)
 }
@@ -98,15 +99,8 @@ MCMC_MAX_SPLATS :: 3_000_000 // --recipe mcmc's cap (Brush's is cpu.BRUSH_MAX_SP
 SWEEP_SETTLE :: 0.5
 
 Sweep_Phase :: struct {
-	variant: Raster_Variant,
-	bin:     Bin_Variant,
-}
-
-// sandtable's level.json "view": { "target": [x, y, z], "azimuth": a, "viewHeight": h }
-Stored_View :: struct {
-	target:      cpu.Vec3,
-	azimuth:     f32,
-	view_height: f32,
+	variant: render.Raster_Variant,
+	bin:     render.Bin_Variant,
 }
 
 usage :: proc() {
@@ -143,7 +137,7 @@ usage :: proc() {
                  sparse/0); with --check, check that our cameras see its points where COLMAP did;
                  with --train 0, judge the cloud against the held-out photos (every 8th by name);
                  with --train N, train N steps on the rest: every splat draws, those inside --cut
-                 train (the rest frozen), and --export writes the cut's (photos_train.odin)
+                 train (the rest frozen), and --export writes the cut's (train/photos_train.odin)
   --photo-size N the photos' long side for training, default 1920 (Brush's --max-resolution)
   --photo-lr X   training on photos: every Adam rate (the position's whole schedule too) times X, default 1
   --photo-bake-sh  with --colmap: each splat's base colour becomes its SH colour (the .ply's) averaged
@@ -293,13 +287,13 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 				f[k] = x
 			}
 			if f[4] <= 0 do return o, false
-			o.view = Stored_View{target = {f[0], f[1], f[2]}, azimuth = f[3], view_height = f[4]}
+			o.view = render.Stored_View{target = {f[0], f[1], f[2]}, azimuth = f[3], view_height = f[4]}
 		case "--turn":
 			v := next(args, &i) or_return
 			o.turn = strconv.parse_f32(v) or_return
 		case "--raster":
 			v := next(args, &i) or_return
-			o.raster = raster_variant_by_name(v) or_return
+			o.raster = render.raster_variant_by_name(v) or_return
 		case "--bin":
 			v := next(args, &i) or_return
 			switch v {
@@ -459,8 +453,8 @@ main :: proc() {
 		usage()
 		os.exit(2)
 	}
-	check_verbose = opts.verbose
-	print_setup = opts.check == {} || opts.verbose
+	check.verbose = opts.verbose
+	check.print_setup = opts.check == {} || opts.verbose
 	// --colmap --train N: training on the photos keeps every splat (the cut
 	// says which train) and must write what it trained
 	photo_training := opts.colmap != "" && opts.train > 0 && opts.check == {}
@@ -540,8 +534,8 @@ main :: proc() {
 			fmt.eprintln("osplat: --check colmap needs --colmap DIR")
 			os.exit(2)
 		}
-		check_begin()
-		check_done("colmap", colmap_check(opts.colmap))
+		check.begin()
+		check.done("colmap", train.colmap_check(opts.colmap))
 		if opts.check == {.Colmap} {
 			os.exit(0 if check_summary(opts.check) else 1)
 		}
@@ -631,7 +625,7 @@ main :: proc() {
 				sinfo.points, sinfo.version, sinfo.sh_degree, f64(info.file_bytes) / 1e6, info.kept, info.dropped[.Transparent], info.dropped[.Not_Finite], info.seconds,
 			)
 		}
-		if print_setup do fmt.printfln("bounds: centre %.2f, extent %.2f m (2nd-98th percentile, RUB)", info.center, info.extent)
+		if check.print_setup do fmt.printfln("bounds: centre %.2f, extent %.2f m (2nd-98th percentile, RUB)", info.center, info.extent)
 
 		// Pruning, in place: the crop, then the share kept. The framing
 		// follows what is left.
@@ -661,7 +655,7 @@ main :: proc() {
 			if opts.crop != nil do fmt.printf(", %d inside the %d-point crop (%.1f%%)", cropped, len(opts.crop), 100 * f64(cropped) / f64(max(before, 1)))
 			if opts.keep < 1 do fmt.printf(", %d kept of those at --keep %.3g (importance >= %.3g)", len(cloud), opts.keep, threshold)
 			fmt.printfln("  |  %.2f M left (%.1f%%)", f64(len(cloud)) / 1e6, 100 * f64(len(cloud)) / f64(max(before, 1)))
-			if print_setup do fmt.printfln("bounds: centre %.2f, extent %.2f m after pruning", info.center, info.extent)
+			if check.print_setup do fmt.printfln("bounds: centre %.2f, extent %.2f m after pruning", info.center, info.extent)
 			if len(cloud) == 0 {
 				fmt.eprintln("prune: nothing left")
 				os.exit(1)
@@ -677,7 +671,7 @@ main :: proc() {
 		fmt.eprintln("glfw: init failed")
 		os.exit(1)
 	}
-	glfw_ready = true
+	check.on_done = proc() {glfw.PollEvents()} // the window's events, between checks
 	defer glfw.Terminate()
 
 	glfw.WindowHint(glfw.CLIENT_API, glfw.NO_API) // wgpu owns the surface, no GL context
@@ -737,31 +731,31 @@ main :: proc() {
 		}
 	})
 
-	g, gpu_ok := gpu_init(window, {vsync = opts.vsync}, surface_size(window, opts.hidpi))
+	g, gpu_ok := gpu.init(window, {vsync = opts.vsync}, surface_size(window, opts.hidpi))
 	if !gpu_ok do os.exit(1)
-	defer gpu_destroy(&g)
+	defer gpu.destroy(&g)
 
-	scene, scene_ok := grid_init(&g)
+	scene, scene_ok := render.grid_init(&g)
 	if !scene_ok do os.exit(1)
-	defer grid_destroy(&scene)
+	defer render.grid_destroy(&scene)
 
-	// --colmap with --train 0: the cloud against the photos (photos.odin);
-	// with --train N, trained on them (photos_train.odin)
+	// --colmap with --train 0: the cloud against the photos (train/photos.odin);
+	// with --train N, trained on them (train/photos_train.odin)
 	if opts.colmap != "" && opts.train >= 0 && len(cloud) > 0 {
-		size := opts.photo_size if opts.photo_size > 0 else PHOTO_SIZE_DEFAULT
+		size := opts.photo_size if opts.photo_size > 0 else train.PHOTO_SIZE_DEFAULT
 		if opts.photo_bake_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-bake-sh reads the view-dependent colour from a .ply")
 			os.exit(2)
 		}
 		bake := opts.path if opts.photo_bake_sh else ""
 		if opts.train > 0 {
-			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree, opts.recipe, max(opts.min_scale, 0), opts.bake_repair, opts.all_photos, opts.path if source_is_ply else "", opts.lod) else 1)
+			os.exit(0 if train.photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree, opts.recipe, max(opts.min_scale, 0), opts.bake_repair, opts.all_photos, opts.path if source_is_ply else "", opts.lod) else 1)
 		}
 		if opts.photo_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")
 			os.exit(2)
 		}
-		os.exit(0 if photo_judge(&g, cloud, opts.colmap, size, info.extent, opts.path if opts.photo_sh else "", opts.photo_dump, bake, opts.photo_renders, opts.path if source_is_ply else "") else 1)
+		os.exit(0 if train.photo_judge(&g, cloud, opts.colmap, size, info.extent, opts.path if opts.photo_sh else "", opts.photo_dump, bake, opts.photo_renders, opts.path if source_is_ply else "") else 1)
 	}
 
 	// --train: repair the kept splats, then write them (--export) or show them
@@ -769,19 +763,19 @@ main :: proc() {
 		full := train_full if train_full != nil else cloud
 		if train_full == nil do fmt.println("train: nothing pruned, so the targets are these splats themselves")
 		art := [2]f32{f32(opts.art.x * opts.ss), f32(opts.art.y * opts.ss)}
-		trained, train_ok := train_run(&g, full, cloud, art, opts.train, opts.view)
+		trained, train_ok := train.repair(&g, full, cloud, art, opts.train, opts.view)
 		delete(train_full)
 		train_full = nil
 		if !train_ok do os.exit(1)
 		defer delete(trained)
 		if opts.export != "" {
-			if !export_trained(trained, opts.export) do os.exit(1)
+			if !train.export_trained(trained, opts.export) do os.exit(1)
 			os.exit(0)
 		}
 		// as the loader packs a record: a splat trained under 1/255 opacity is dropped
 		k := 0
 		for p in trained {
-			packed, drop := cpu.pack_splat(cpu.raw_from_train(train_splat_64(p)))
+			packed, drop := cpu.pack_splat(cpu.raw_from_train(train.splat_64(p)))
 			if drop != .Kept do continue
 			cloud[k] = packed
 			k += 1
@@ -791,65 +785,65 @@ main :: proc() {
 		glfw.ShowWindow(window)
 	}
 
-	splats: Splats
+	splats: render.Splats
 	if len(cloud) > 0 {
 		splats_ok: bool
-		splats, splats_ok = splats_init(&g, cloud, scene.uniforms)
+		splats, splats_ok = render.splats_init(&g, cloud, scene.uniforms)
 		if !splats_ok do os.exit(1)
 	}
-	defer splats_destroy(&splats)
+	defer render.splats_destroy(&splats)
 
-	project: Project
+	project: render.Project
 	if splats.count > 0 {
 		project_ok: bool
-		project, project_ok = project_init(&g, &splats)
+		project, project_ok = render.project_init(&g, &splats)
 		if !project_ok do os.exit(1)
 	}
-	defer project_destroy(&project)
+	defer render.project_destroy(&project)
 
-	sorter: Sort
+	sorter: render.Sort
 	if project.pipeline != nil && !opts.no_sort {
 		sort_ok: bool
-		sorter, sort_ok = sort_init(&g, "depth sort", project.count, project.keys, project.values, project.args, cpu.DEPTH_KEY_BITS)
+		sorter, sort_ok = render.sort_init(&g, "depth sort", project.count, project.keys, project.values, project.args, cpu.DEPTH_KEY_BITS)
 		if !sort_ok do os.exit(1)
 	}
-	defer sort_destroy(&sorter)
+	defer render.sort_destroy(&sorter)
 
-	draw: Draw
+	draw: render.Draw
 	if project.pipeline != nil {
 		draw_ok: bool
-		draw, draw_ok = draw_init(&g, &project)
+		draw, draw_ok = render.draw_init(&g, &project)
 		if !draw_ok do os.exit(1)
 	}
-	defer draw_destroy(&draw)
-	depth: Depth
-	defer depth_destroy(&depth)
-	art: Art_Target
-	defer art_destroy(&art)
-	upscale, upscale_ok := upscale_init(&g)
+	defer render.draw_destroy(&draw)
+	depth: render.Depth
+	defer render.depth_destroy(&depth)
+	art: render.Art_Target
+	defer render.art_destroy(&art)
+	upscale, upscale_ok := render.upscale_init(&g)
 	if !upscale_ok do os.exit(1)
-	defer upscale_destroy(&upscale)
+	defer render.upscale_destroy(&upscale)
 	art_px := [2]f32{f32(opts.art.x * opts.ss), f32(opts.art.y * opts.ss)}
 	// the raster variants to compile: all of them to check or sweep them
-	want_variants := bit_set[Raster_Variant]{opts.raster}
-	if opts.check & {.Tiles, .Train} != {} || opts.sweep > 0 do want_variants = ~bit_set[Raster_Variant]{}
+	want_variants := bit_set[render.Raster_Variant]{opts.raster}
+	if opts.check & {.Tiles, .Train} != {} || opts.sweep > 0 do want_variants = ~bit_set[render.Raster_Variant]{}
 	// the counting build of each of them: to check it, or to count with it
 	want_stats := opts.check & {.Tiles, .Train} != {} || opts.stats
-	tiles: Tiles
-	defer tiles_destroy(&tiles)
+	tiles: render.Tiles
+	defer render.tiles_destroy(&tiles)
 	mode := opts.draw
 	input.crisp = opts.crisp
 	// with a cloud the grid starts hidden: in tiles mode it is drawn over the image
 	input.grid = splats.count == 0
 
-	timer: Gpu_Timer
-	timer_init(&g, &timer)
-	defer timer_destroy(&timer)
+	timer: render.Gpu_Timer
+	render.timer_init(&g, &timer)
+	defer render.timer_destroy(&timer)
 
 	if opts.check != {} && splats.count > 0 {
 		C := opts.check
-		check_begin()
-		cams, names := check_cameras(info.center, info.extent, {f32(g.config.width), f32(g.config.height)})
+		check.begin()
+		cams, names := render.check_cameras(info.center, info.extent, {f32(g.config.width), f32(g.config.height)})
 		// The game camera, zoomed in to about sandtable's zoom-in end so the
 		// margin has splats to keep, and a frame of it between re-sorts
 		// (turned 2°, panned).
@@ -865,34 +859,34 @@ main :: proc() {
 		now := cpu.game_camera(moved, art_px, win, info.extent)
 
 		if .View in C {
-			check_done("view projection orbit, inside, ortho", project_check(&g, &project, cloud, cams[:], names[:]))
+			check.done("view projection orbit, inside, ortho", render.project_check(&g, &project, cloud, cams[:], names[:]))
 			// orbit: every splat visible; inside: a fraction, so blocks past the count are exercised
 			if sorter.scatter != nil do for c, ci in cams[:2] {
-				check_done(fmt.tprintf("view sort %s", names[ci]), sort_check(&g, &project, &sorter, c))
+				check.done(fmt.tprintf("view sort %s", names[ci]), render.sort_check(&g, &project, &sorter, c))
 			}
 		}
 		// the tiles at the window's size, for the orbit and the inside view;
 		// training's blend on each frame just drawn, inside with a lower
 		// clamp, which the synthetic scene's opacities do not reach at 0.999
 		if C & {.Tiles, .Train} != {} && sorter.scatter != nil {
-			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, g.config.width, g.config.height, want_variants, want_stats) do os.exit(1)
-			tiles_choose(&tiles, opts.raster, opts.bin)
+			if !render.tiles_ensure(&g, &tiles, &project, sorter.out_vals, g.config.width, g.config.height, want_variants, want_stats) do os.exit(1)
+			render.tiles_choose(&tiles, opts.raster, opts.bin)
 			for c, ci in cams[:2] {
 				cc := c
 				cc.screen = {f32(g.config.width), f32(g.config.height)}
-				check_done(fmt.tprintf("tiles %s", names[ci]), tiles_check(&g, &project, &sorter, &tiles, cc))
-				if .Train in C do check_done(fmt.tprintf("train %s", names[ci]), train_check(&g, &project, &sorter, &tiles, names[ci], f32(cpu.ALPHA_MAX_TRAIN) if ci == 0 else 0.9))
+				check.done(fmt.tprintf("tiles %s", names[ci]), render.tiles_check(&g, &project, &sorter, &tiles, cc))
+				if .Train in C do check.done(fmt.tprintf("train %s", names[ci]), train.blend_check(&g, &project, &sorter, &tiles, names[ci], f32(cpu.ALPHA_MAX_TRAIN) if ci == 0 else 0.9))
 			}
 		}
 		if .View in C {
-			check_done("view projection game", project_check(&g, &project, cloud, {at}, {"game"}))
+			check.done("view projection game", render.project_check(&g, &project, cloud, {at}, {"game"}))
 		}
 		// training's projection and its backward, splat by splat
 		if .Trainproj in C {
-			check_done("trainproj orbit, inside, ortho, game", train_project_check(&g, cloud, {cams[0], cams[1], cams[2], at}, {names[0], names[1], names[2], "game"}))
+			check.done("trainproj orbit, inside, ortho, game", train.project_check(&g, cloud, {cams[0], cams[1], cams[2], at}, {names[0], names[1], names[2], "game"}))
 		}
 		if .Floor in C {
-			check_done("floor orbit, inside, game", train_project_check(&g, cloud, {cams[0], cams[1], at}, {names[0], names[1], "game"}, floors = true))
+			check.done("floor orbit, inside, game", train.project_check(&g, cloud, {cams[0], cams[1], at}, {names[0], names[1], "game"}, floors = true))
 		}
 		// a whole training step on the GPU against cpu.train_step: the orbit and
 		// inside views at the window's size (inside with the lower clamp, as
@@ -902,20 +896,20 @@ main :: proc() {
 			for &c in step_cams[:2] do c.screen = {f32(g.config.width), f32(g.config.height)}
 			step_names := [3]string{names[0], names[1], "game"}
 			for c, ci in step_cams {
-				check_done(fmt.tprintf("step %s", step_names[ci]), train_step_check(&g, cloud, c, step_names[ci], 0.9 if ci == 1 else f32(cpu.ALPHA_MAX_TRAIN)))
+				check.done(fmt.tprintf("step %s", step_names[ci]), train.step_check(&g, cloud, c, step_names[ci], 0.9 if ci == 1 else f32(cpu.ALPHA_MAX_TRAIN)))
 			}
 		}
 		// the loss, Adam and a short fit, at half the window's size
 		if .Fit in C {
-			fit_cams, fit_names := check_cameras(info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})
-			check_done("fit", train_fit_check(&g, cloud, fit_cams[:], fit_names[:], info.extent))
+			fit_cams, fit_names := render.check_cameras(info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})
+			check.done("fit", train.fit_check(&g, cloud, fit_cams[:], fit_names[:], info.extent))
 		}
 		if .Lod in C {
-			check_done("lod", train_lod_check(&g, cloud, info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)}))
+			check.done("lod", train.lod_check(&g, cloud, info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)}))
 		}
 		if .Sh in C {
-			sh_cams, _ := check_cameras(info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})
-			check_done("sh", train_sh_check(&g, cloud, sh_cams[1])) // inside: many culled
+			sh_cams, _ := render.check_cameras(info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})
+			check.done("sh", train.sh_check(&g, cloud, sh_cams[1])) // inside: many culled
 		}
 		if .View in C {
 			// the cut, live in the project pass: an ellipse round the middle
@@ -926,17 +920,17 @@ main :: proc() {
 			}
 			whole_cam := cut_cam
 			whole_cam.cut.contain = true
-			check_done("view projection cut, whole", project_check(&g, &project, cloud, {cut_cam, whole_cam}, {"cut", "whole"}))
+			check.done("view projection cut, whole", render.project_check(&g, &project, cloud, {cut_cam, whole_cam}, {"cut", "whole"}))
 		}
 		// the reproject kernel; the game's tiles are drawn from what it leaves
 		if C & {.View, .Tiles, .Train} != {} {
-			check_done("view reproject", game_check(&g, &project, &sorter, cloud, at, now))
+			check.done("view reproject", render.game_check(&g, &project, &sorter, cloud, at, now))
 		}
 		if C & {.Tiles, .Train} != {} && sorter.scatter != nil {
-			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, u32(art_px.x), u32(art_px.y), want_variants, want_stats) do os.exit(1)
-			tiles_choose(&tiles, opts.raster, opts.bin)
-			check_done("tiles game", tiles_check(&g, &project, &sorter, &tiles, now, "game", reproject = true))
-			if .Train in C do check_done("train game", train_check(&g, &project, &sorter, &tiles, "game"))
+			if !render.tiles_ensure(&g, &tiles, &project, sorter.out_vals, u32(art_px.x), u32(art_px.y), want_variants, want_stats) do os.exit(1)
+			render.tiles_choose(&tiles, opts.raster, opts.bin)
+			check.done("tiles game", render.tiles_check(&g, &project, &sorter, &tiles, now, "game", reproject = true))
+			if .Train in C do check.done("train game", train.blend_check(&g, &project, &sorter, &tiles, "game"))
 		}
 		all_ok := check_summary(C)
 		if checks_only do os.exit(0 if all_ok else 1)
@@ -949,7 +943,7 @@ main :: proc() {
 	if splats.count > 0 do center, extent = info.center, info.extent
 	cam := cpu.orbit_frame(center, extent)
 	// The game camera's start: framed as sandtable's iso_frame, or a level's view.
-	game_start :: proc(center: cpu.Vec3, extent: f32, view: Maybe(Stored_View)) -> cpu.Game {
+	game_start :: proc(center: cpu.Vec3, extent: f32, view: Maybe(render.Stored_View)) -> cpu.Game {
 		c := cpu.game_frame(center, extent)
 		if v, ok := view.?; ok do c = cpu.game_with_view(c, v.target, v.azimuth, v.view_height)
 		return c
@@ -975,7 +969,7 @@ main :: proc() {
 	sweep_phases := make([dynamic]Sweep_Phase)
 	defer delete(sweep_phases)
 	if opts.sweep > 0 {
-		for v in Raster_Variant do append(&sweep_phases, Sweep_Phase{v, opts.bin})
+		for v in render.Raster_Variant do append(&sweep_phases, Sweep_Phase{v, opts.bin})
 		append(&sweep_phases, Sweep_Phase{opts.raster, .Folded if opts.bin == .Count else .Count})
 	}
 	sweep_frames := make([][dynamic]f64, len(sweep_phases))
@@ -1028,7 +1022,7 @@ main :: proc() {
 		// ---- input --------------------------------------------------------
 		if input.resized {
 			input.resized = false
-			gpu_resize(&g, surface_size(window, opts.hidpi))
+			gpu.resize(&g, surface_size(window, opts.hidpi))
 		}
 		dt := f32(time.duration_seconds(time.tick_diff(last_loop, now)))
 		last_loop = now
@@ -1060,7 +1054,7 @@ main :: proc() {
 				// points from the outline count as on it), a drag carries it.
 				// All on the bottom's plane, where its outline is drawn.
 				plane := heights.x
-				if sel.kind != .None do plane = cut_plane(sel, ground_y)
+				if sel.kind != .None do plane = render.cut_plane(sel, ground_y)
 				p := ground(game, cursor, win_pts, art_px, plane)
 				if !was_left {
 					tol := 6 * game.view_height / f32(win_h)
@@ -1163,9 +1157,9 @@ main :: proc() {
 			cpu.rolling_clear(&recent)
 			// GPU time of each pass that ran in the last half second
 			gpu_parts := make([dynamic]string, context.temp_allocator)
-			for which in Timed {
+			for which in render.Timed {
 				r := cpu.rolling_summary(&timer.recent[which])
-				if r.frames > 0 do append(&gpu_parts, fmt.tprintf("%s %.2f", TIMED_NAMES[which], r.mean_ms))
+				if r.frames > 0 do append(&gpu_parts, fmt.tprintf("%s %.2f", render.TIMED_NAMES[which], r.mean_ms))
 				cpu.rolling_clear(&timer.recent[which])
 			}
 			cam_part := "orbit"
@@ -1185,7 +1179,7 @@ main :: proc() {
 				"osplat  %.0f fps  %.2f ms  p95 %.2f  |  %s  %v%s  |  gpu ms: %s  |  %.1f M pairs  |  %.2f of %.2f M %s  |  %dx%d %v  %v  |  %d errors",
 				s.mean_fps, s.mean_ms, s.p95_ms, cam_part, mode, " crisp" if input.crisp && mode == .Gaussians else "", strings.join(gpu_parts[:], "  ", context.temp_allocator),
 				f64(timer.pairs) / 1e6, f64(timer.visible) / 1e6, f64(splats.count) / 1e6, "sorted" if camera == .Game else "visible",
-				g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
+				g.config.width, g.config.height, g.config.presentMode, g.backend, gpu.errors,
 			)
 			glfw.SetWindowTitle(window, title)
 		}
@@ -1204,28 +1198,28 @@ main :: proc() {
 				near   = near,
 				far    = far,
 			}
-			depth_ensure(&g, &depth, g.config.width, g.config.height)
+			render.depth_ensure(&g, &depth, g.config.width, g.config.height)
 		case .Game:
 			pcam = cpu.game_camera(game, art_px, {w, h}, extent)
 			pcam.cut = applied
 			half := cpu.game_half_size(game, art_px, {w, h})
 			resort = cpu.game_needs_sort(sorted_view, game, half)
 			if resort do sorted_view = cpu.game_sorted_now(game, half)
-			art_ensure(&g, &art, u32(art_px.x), u32(art_px.y))
+			render.art_ensure(&g, &art, u32(art_px.x), u32(art_px.y))
 		}
 		timer.record = time.tick_diff(start, now) > WARM_UP
 		if camera == .Game && timer.record {
 			game_frames += 1
 			if resort do game_resorts += 1
 		}
-		if project.pipeline != nil do project_set_camera(&g, &project, pcam, write_src = camera == .Game, reset = resort)
-		if draw.soft != nil do draw_set_frame(&g, &draw, pcam.screen)
+		if project.pipeline != nil do render.project_set_camera(&g, &project, pcam, write_src = camera == .Game, reset = resort)
+		if draw.soft != nil do render.draw_set_frame(&g, &draw, pcam.screen)
 		if mode == .Tiles && sorter.scatter != nil {
-			if !tiles_ensure(&g, &tiles, &project, sorter.out_vals, u32(pcam.screen.x), u32(pcam.screen.y), want_variants, want_stats) do os.exit(1)
+			if !render.tiles_ensure(&g, &tiles, &project, sorter.out_vals, u32(pcam.screen.x), u32(pcam.screen.y), want_variants, want_stats) do os.exit(1)
 			if sweep_phase >= 0 {
-				tiles_choose(&tiles, sweep_phases[sweep_phase].variant, sweep_phases[sweep_phase].bin)
+				render.tiles_choose(&tiles, sweep_phases[sweep_phase].variant, sweep_phases[sweep_phase].bin)
 			} else {
-				tiles_choose(&tiles, opts.raster, opts.bin)
+				render.tiles_choose(&tiles, opts.raster, opts.bin)
 			}
 		}
 		timer.tag = sweep_phase if sweep_settled else -1
@@ -1241,10 +1235,10 @@ main :: proc() {
 			} else if opts.cut.kind != .None {
 				shown, look = opts.cut, 1
 			}
-			overlay := cut_overlay(shown, look, game, {w, h}, art_px, ground_y)
-			upscale_set(&g, &upscale, art.color_view, art.w, art.h, {w, h}, overlay)
+			overlay := render.cut_overlay(shown, look, game, {w, h}, art_px, ground_y)
+			render.upscale_set(&g, &upscale, art.color_view, art.w, art.h, {w, h}, overlay)
 		}
-		timer_begin_frame(&timer)
+		render.timer_begin_frame(&timer)
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
 		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, resort = resort}
 		switch render_frame(&g, &scene, &splats, &project, &sorter, &tiles, &draw, &depth, &art, &upscale, &timer, frame, window, opts.hidpi) {
@@ -1271,19 +1265,19 @@ main :: proc() {
 	fmt.printfln(
 		"summary: %d frames after %v warm-up  mean %.2f ms (%.0f fps)  p50 %.2f  p95 %.2f  p99 %.2f  max %.2f  |  %dx%d px, %v, %v  |  %d wgpu errors  |  skipped: %d hidden, %d surface reconfigured",
 		s.frames, WARM_UP, s.mean_ms, s.mean_fps, s.p50_ms, s.p95_ms, s.p99_ms, s.max_ms,
-		g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,
+		g.config.width, g.config.height, g.config.presentMode, g.backend, gpu.errors,
 		skipped.occluded, skipped.reconfigured,
 	)
 	if timer.queries != nil {
 		variant_part := ""
-		if mode == .Tiles do variant_part = fmt.tprintf(" (%s, %s binning)", RASTER_SHAPES[tiles.variant].name, "folded" if tiles.bin == .Folded else "count")
+		if mode == .Tiles do variant_part = fmt.tprintf(" (%s, %s binning)", render.RASTER_SHAPES[tiles.variant].name, "folded" if tiles.bin == .Folded else "count")
 		fmt.printfln("gpu: %v%s%s at the end, %.2f M visible, %.2f M tile pairs", mode, " crisp" if input.crisp && mode == .Gaussians else "", variant_part, f64(timer.visible) / 1e6, f64(timer.pairs) / 1e6)
-		for which in Timed {
+		for which in render.Timed {
 			a := cpu.summarize(timer.all[which][:])
 			if a.frames == 0 && timer.invalid[which] == 0 do continue
 			fmt.printfln(
 				"gpu %-10s %5d timed (%d invalid)  mean %6.2f ms  p50 %6.2f  p95 %6.2f  max %6.2f",
-				TIMED_NAMES[which], a.frames, timer.invalid[which], a.mean_ms, a.p50_ms, a.p95_ms, a.max_ms,
+				render.TIMED_NAMES[which], a.frames, timer.invalid[which], a.mean_ms, a.p50_ms, a.p95_ms, a.max_ms,
 			)
 		}
 	}
@@ -1295,8 +1289,8 @@ main :: proc() {
 		fmt.println("sweep raster    bin      wg mem   frames  frame ms   p95  raster ms  bin ms")
 		for ph, k in sweep_phases {
 			f := cpu.summarize(sweep_frames[k][:])
-			sums: [Timed]f64
-			counts: [Timed]int
+			sums: [render.Timed]f64
+			counts: [render.Timed]int
 			for tt in timer.tagged do if tt.tag == k {
 				sums[tt.which] += tt.ms
 				counts[tt.which] += 1
@@ -1304,7 +1298,7 @@ main :: proc() {
 			mean :: proc(sum: f64, n: int) -> f64 {return sum / f64(n) if n > 0 else 0}
 			fmt.printfln(
 				"sweep %-9s %-7s %5.1f kB  %6d  %8.2f  %5.1f  %9.2f  %6.2f",
-				RASTER_SHAPES[ph.variant].name, "folded" if ph.bin == .Folded else "count", f64(raster_shared_bytes(ph.variant)) / 1024,
+				render.RASTER_SHAPES[ph.variant].name, "folded" if ph.bin == .Folded else "count", f64(render.raster_shared_bytes(ph.variant)) / 1024,
 				f.frames, f.mean_ms, f.p95_ms, mean(sums[.Raster], counts[.Raster]), mean(sums[.Bin], counts[.Bin]),
 			)
 		}
@@ -1330,14 +1324,14 @@ main :: proc() {
 // an approximation with --turn. The raster time includes find_ranges, a
 // small share. With --sweep, one row per phase, each with its own variant's
 // counts and that phase's raster time.
-print_stats :: proc(g: ^Gpu, tl: ^Tiles, mode: Draw_Mode, phases: []Sweep_Phase, timer: ^Gpu_Timer) {
+print_stats :: proc(g: ^gpu.Device, tl: ^render.Tiles, mode: Draw_Mode, phases: []Sweep_Phase, timer: ^render.Gpu_Timer) {
 	if mode != .Tiles || tl.raster == nil || !tl.stats {
 		fmt.println("stats: only the tiles mode is counted, and the run ended in another (P)")
 		return
 	}
 	// how the pairs spread over the tiles: a long list runs its batches one
 	// after another in one workgroup, perhaps while the rest of the GPU idles
-	if lengths, ok := tiles_lengths(g, tl, context.temp_allocator); ok {
+	if lengths, ok := render.tiles_lengths(g, tl, context.temp_allocator); ok {
 		d := cpu.tile_spread(lengths)
 		fmt.printfln(
 			"stats tiles: %d tiles, %d with pairs  |  pairs a tile: mean %.0f, p50 %d, p90 %d, p99 %d, max %d (%.1f x the mean, %d batches of 256)  |  the heaviest 1%% (%d tiles) hold %.1f%% of the pairs",
@@ -1347,11 +1341,11 @@ print_stats :: proc(g: ^Gpu, tl: ^Tiles, mode: Draw_Mode, phases: []Sweep_Phase,
 	px := f64(tl.w * tl.h)
 	ns :: proc(ms: f64, n: u64) -> f64 {return ms * 1e6 / f64(n) if n > 0 && ms > 0 else 0}
 	if len(phases) == 0 {
-		n, pairs, ok := tiles_count(g, tl, tl.variant)
+		n, pairs, ok := render.tiles_count(g, tl, tl.variant)
 		if !ok do return
 		fmt.printfln(
 			"stats: %s (%s binning), %dx%d px, the last frame: %.2f M pairs  |  loaded %.2f M (%.2f a pair)  |  walked %.2f M (%.1f a px, %.1f a loaded)  |  blended %.2f M (%.1f a px, %.0f%% of walked)  |  opaque %.1f%% of px",
-			RASTER_SHAPES[tl.variant].name, "folded" if tl.bin == .Folded else "count", tl.w, tl.h, f64(pairs) / 1e6,
+			render.RASTER_SHAPES[tl.variant].name, "folded" if tl.bin == .Folded else "count", tl.w, tl.h, f64(pairs) / 1e6,
 			f64(n.loaded) / 1e6, f64(n.loaded) / max(f64(pairs), 1),
 			f64(n.walked) / 1e6, f64(n.walked) / px, f64(n.walked) / max(f64(n.loaded), 1),
 			f64(n.blended) / 1e6, f64(n.blended) / px, 100 * f64(n.blended) / max(f64(n.walked), 1),
@@ -1369,13 +1363,13 @@ print_stats :: proc(g: ^Gpu, tl: ^Tiles, mode: Draw_Mode, phases: []Sweep_Phase,
 		return
 	}
 	// --sweep: counts per variant (binning does not change them), times per phase
-	counted: [Raster_Variant]Maybe(cpu.Raster_Counts)
+	counted: [render.Raster_Variant]Maybe(cpu.Raster_Counts)
 	pairs: u32
 	fmt.printfln("stats: %dx%d px, the last frame's pairs; counts per variant, the raster time of each sweep phase", tl.w, tl.h)
 	fmt.println("stats raster    bin      loaded M  walked/px  blended/px  raster ms  ns/loaded  ns/walked  ns/blended")
 	for ph, k in phases {
 		if counted[ph.variant] == nil {
-			n, p, ok := tiles_count(g, tl, ph.variant)
+			n, p, ok := render.tiles_count(g, tl, ph.variant)
 			if !ok do return
 			counted[ph.variant], pairs = n, p
 		}
@@ -1388,7 +1382,7 @@ print_stats :: proc(g: ^Gpu, tl: ^Tiles, mode: Draw_Mode, phases: []Sweep_Phase,
 		ms := sum / f64(cnt) if cnt > 0 else 0
 		fmt.printfln(
 			"stats %-9s %-7s %9.2f  %9.1f  %10.1f  %9.2f  %9.2f  %9.3f  %10.3f",
-			RASTER_SHAPES[ph.variant].name, "folded" if ph.bin == .Folded else "count",
+			render.RASTER_SHAPES[ph.variant].name, "folded" if ph.bin == .Folded else "count",
 			f64(n.loaded) / 1e6, f64(n.walked) / px, f64(n.blended) / px, ms, ns(ms, n.loaded), ns(ms, n.walked), ns(ms, n.blended),
 		)
 	}
@@ -1429,7 +1423,7 @@ Frame :: struct {
 	resort:    bool, // game camera: project and sort; otherwise reproject the cached splats
 }
 
-render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, sorter: ^Sort, tiles: ^Tiles, draw: ^Draw, depth: ^Depth, art: ^Art_Target, upscale: ^Upscale, timer: ^Gpu_Timer, f: Frame, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
+render_frame :: proc(g: ^gpu.Device, scene: ^render.Grid, splats: ^render.Splats, project: ^render.Project, sorter: ^render.Sort, tiles: ^render.Tiles, draw: ^render.Draw, depth: ^render.Depth, art: ^render.Art_Target, upscale: ^render.Upscale, timer: ^render.Gpu_Timer, f: Frame, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
 	mode, crisp := f.mode, f.crisp
 	st := wgpu.SurfaceGetCurrentTexture(g.surface)
 	switch st.status {
@@ -1438,7 +1432,7 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 		// The surface changed under us (resize, display switch): reconfigure,
 		// skip this frame.
 		if st.texture != nil do wgpu.TextureRelease(st.texture)
-		gpu_resize(g, surface_size(window, hidpi))
+		gpu.resize(g, surface_size(window, hidpi))
 		return .Reconfigured
 	case .Occluded:
 		return .Occluded
@@ -1458,20 +1452,20 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 
 	project_all := !f.game || f.resort
 	if project.pipeline != nil {
-		if project_all do project_encode(project, enc, timer)
-		else do reproject_encode(project, enc, timer)
+		if project_all do render.project_encode(project, enc, timer)
+		else do render.reproject_encode(project, enc, timer)
 	}
 	// back to front for the blend; points draw every splat and need no order
-	if project_all && sorter.scatter != nil && (mode == .Gaussians || mode == .Tiles) do sort_encode(sorter, enc, timer)
-	if mode == .Tiles && tiles.raster != nil do tiles_encode(tiles, enc, timer)
+	if project_all && sorter.scatter != nil && (mode == .Gaussians || mode == .Tiles) do render.sort_encode(sorter, enc, timer)
+	if mode == .Tiles && tiles.raster != nil do render.tiles_encode(tiles, enc, timer)
 
 	// the orbit camera draws on the surface; the game camera into the art
 	// target, which a second pass lays over the window
 	color_view, depth_view := target, depth.view
 	if f.game do color_view, depth_view = art.color_view, art.depth.view
-	bg := BACKGROUND
+	bg := render.BACKGROUND
 	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
-		timestampWrites = timer_writes(timer, .Draw),
+		timestampWrites = render.timer_writes(timer, .Draw),
 		depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{
 			view = depth_view,
 			depthLoadOp = .Clear,
@@ -1488,12 +1482,12 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 		},
 	})
 	// the tiles' image first, then the grid over it
-	if mode == .Tiles && tiles.blit != nil do tiles_blit(tiles, pass)
-	if input.grid do grid_draw(scene, pass)
+	if mode == .Tiles && tiles.blit != nil do render.tiles_blit(tiles, pass)
+	if input.grid do render.grid_draw(scene, pass)
 	switch mode {
 	case .Tiles:
-	case .Gaussians: draw_encode(draw, pass, crisp)
-	case .Points:    splats_draw(splats, pass)
+	case .Gaussians: render.draw_encode(draw, pass, crisp)
+	case .Points:    render.splats_draw(splats, pass)
 	case .None:
 	}
 	wgpu.RenderPassEncoderEnd(pass)
@@ -1509,44 +1503,18 @@ render_frame :: proc(g: ^Gpu, scene: ^Grid, splats: ^Splats, project: ^Project, 
 				clearValue = {f64(bg.r) / 255, f64(bg.g) / 255, f64(bg.b) / 255, 1},
 			},
 		})
-		upscale_draw(upscale, up)
+		render.upscale_draw(upscale, up)
 		wgpu.RenderPassEncoderEnd(up)
 		wgpu.RenderPassEncoderRelease(up)
 	}
-	timer_encode(timer, enc, project.args, tiles.pair_args if mode == .Tiles else nil)
+	render.timer_encode(timer, enc, project.args, tiles.pair_args if mode == .Tiles else nil)
 
 	cmd := wgpu.CommandEncoderFinish(enc, nil)
 	defer wgpu.CommandBufferRelease(cmd)
 	wgpu.QueueSubmit(g.queue, {cmd})
-	timer_after_submit(timer)
+	render.timer_after_submit(timer)
 	wgpu.SurfacePresent(g.surface)
 	return .Presented
-}
-
-// --train with --export: the trained splats as a 3DGS .ply (SH degree 0);
-// for a .spz, that .ply beside it converted by ospz.
-export_trained :: proc(trained: []Train_Splat_32, dst: string) -> bool {
-	lower := strings.to_lower(dst, context.temp_allocator)
-	want_spz := strings.has_suffix(lower, ".spz")
-	ply := dst
-	if want_spz do ply = fmt.tprintf("%s.ply", strings.trim_suffix(strings.trim_suffix(dst, ".spz"), ".SPZ"))
-	s64 := make([]cpu.Train_Splat, len(trained))
-	defer delete(s64)
-	for p, i in trained do s64[i] = train_splat_64(p)
-	if err := cpu.write_train_ply(ply, s64); err != "" {
-		fmt.eprintfln("export: %s: %s", ply, err)
-		return false
-	}
-	fmt.printfln("export: %d trained splats -> %s", len(trained), os.get_absolute_path(ply, context.temp_allocator) or_else ply)
-	if want_spz {
-		n, serr := spz.ply_to_spz(ply, dst)
-		if serr != "" {
-			fmt.eprintfln("export: %s", serr)
-			return false
-		}
-		fmt.printfln("export: %d points -> %s", n, os.get_absolute_path(dst, context.temp_allocator) or_else dst)
-	}
-	return true
 }
 
 // Writes what the viewer keeps of the source (cut, crop, keep, the live cut)

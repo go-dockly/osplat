@@ -1,4 +1,4 @@
-package main
+package render
 
 // The project pass (plan step 3): one compute thread per splat does what
 // sandtable's vertex shader does per instance (app/splat.odin; the CPU
@@ -8,7 +8,7 @@ package main
 //   keys[slot]       back-to-front 16-bit depth key (cpu.depth_key)
 //   values[slot]     slot, the payload the sort will permute
 //   src[slot]        the splat's index, with --check and for the game camera
-// The sort (step 4) orders keys/values; the draw (draw.odin) reads projected
+// The sort (step 4) orders keys/values; the draw (render/draw.odin) reads projected
 // through them. The count of survivors is the instance count of the draw's
 // indirect arguments (`args`), so the CPU never needs to know it.
 //
@@ -28,7 +28,9 @@ import "core:math"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
 
 PROJECT_WGSL :: SPLAT_WGSL + `
 struct Params {
@@ -81,7 +83,7 @@ struct Draw_Args {
 // the reproject kernel's dispatchWorkgroupsIndirect arguments
 @group(0) @binding(7) var<storage, read_write> dispatch: array<u32, 4>;
 // per slot, the 16 x 16 tiles its box of kept pixels touches, for binning
-// (tiles.odin, Bin_Variant.Folded): x0 | y0 << 16, x1 | y1 << 16; empty
+// (render/tiles.odin, Bin_Variant.Folded): x0 | y0 << 16, x1 | y1 << 16; empty
 // when x1 < x0
 @group(0) @binding(8) var<storage, read_write> rects: array<vec2<u32>>;
 
@@ -211,7 +213,7 @@ fn project_one(s: Splat, cull_screen: bool) -> Result {
 	return r;
 }
 
-// cpu.splat_extent and cpu.tile_rect, as tiles.odin has them, on this
+// cpu.splat_extent and cpu.tile_rect, as render/tiles.odin has them, on this
 // pass's screen: the tile grid is the image's, 16 pixels a tile.
 fn tile_rect_of(p: Projected) -> vec2<u32> {
 	let none = vec2<u32>(1u, 0u);
@@ -330,7 +332,7 @@ Project :: struct {
 	count:     u32,
 }
 
-project_init :: proc(g: ^Gpu, s: ^Splats) -> (p: Project, ok: bool) {
+project_init :: proc(g: ^gpu.Device, s: ^Splats) -> (p: Project, ok: bool) {
 	p.count = s.count
 	n := u64(s.count)
 	if n * size_of(cpu.Projected) > g.limits.maxStorageBufferBindingSize {
@@ -366,7 +368,7 @@ project_init :: proc(g: ^Gpu, s: ^Splats) -> (p: Project, ok: bool) {
 	args_entries := [2]wgpu.BindGroupLayoutEntry{storage(6), storage(7)}
 	p.args_layout = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "reproject args", entryCount = len(args_entries), entries = &args_entries[0]})
 	p.args_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "reproject args", bindGroupLayoutCount = 1, bindGroupLayouts = &p.args_layout})
-	compute :: proc(g: ^Gpu, pl: wgpu.PipelineLayout, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
+	compute :: proc(g: ^gpu.Device, pl: wgpu.PipelineLayout, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
 		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = pl, compute = {module = module, entryPoint = entry}})
 	}
 	p.pipeline = compute(g, p.pl, p.module, "project")
@@ -398,7 +400,7 @@ project_init :: proc(g: ^Gpu, s: ^Splats) -> (p: Project, ok: bool) {
 // The camera for the next pass. reset: zero the count for a project pass;
 // a reproject keeps it. write_src: record each slot's splat (--check, and
 // the game camera, whose reproject reads it).
-project_set_camera :: proc(g: ^Gpu, p: ^Project, cam: cpu.Project_Camera, write_src: bool, reset := true) {
+project_set_camera :: proc(g: ^gpu.Device, p: ^Project, cam: cpu.Project_Camera, write_src: bool, reset := true) {
 	params := Project_Params{
 		view      = cam.view,
 		proj      = cam.proj,
@@ -435,7 +437,7 @@ project_encode :: proc(p: ^Project, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer)
 	pass := wgpu.CommandEncoderBeginComputePass(enc, &desc)
 	wgpu.ComputePassEncoderSetPipeline(pass, p.pipeline)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, p.group)
-	x, y := dispatch_2d(p.count, PROJECT_WG)
+	x, y := gpu.dispatch_2d(p.count, PROJECT_WG)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, x, y, 1)
 	wgpu.ComputePassEncoderEnd(pass)
 	wgpu.ComputePassEncoderRelease(pass)
@@ -458,14 +460,6 @@ reproject_encode :: proc(p: ^Project, enc: wgpu.CommandEncoder, timer: ^Gpu_Time
 	wgpu.ComputePassEncoderRelease(pass)
 }
 
-// Workgroups for n threads, folded into y past the 65,535 a dimension allows.
-dispatch_2d :: proc(n: u32, wg: u32) -> (x, y: u32) {
-	groups := (n + wg - 1) / wg
-	x = min(groups, 65535)
-	y = (groups + x - 1) / x if x > 0 else 0
-	return
-}
-
 project_destroy :: proc(p: ^Project) {
 	if p.group != nil do wgpu.BindGroupRelease(p.group)
 	if p.args_group != nil do wgpu.BindGroupRelease(p.args_group)
@@ -485,166 +479,6 @@ project_destroy :: proc(p: ^Project) {
 }
 
 // ---------------------------------------------------------------------------
-// GPU timing: a pair of timestamp queries around each pass, resolved and
-// copied into one of a few small readback buffers with the visible count and
-// the tile pairs wanted, mapped a frame or two later. A frame never waits for
-// its own times; when every buffer is still in flight, that frame is simply
-// not timed. Only passes that ran in a frame are read from it, so a pass a
-// mode skips cannot leave a stale time behind.
-// ---------------------------------------------------------------------------
-
-Timed :: enum {
-	Project,
-	Reproject, // the game camera between re-sorts
-	Sort,      // depth sort
-	Bin,       // tiles: count, scan, emit
-	Tile_Sort, // tiles: the pairs by tile
-	Raster,    // tiles: ranges and the per-tile blend
-	Draw,      // the render pass (hardware splats or the blit, and the grid)
-}
-
-TIMED_NAMES := [Timed]string {
-	.Project   = "project",
-	.Reproject = "reproject",
-	.Sort      = "sort",
-	.Bin       = "bin",
-	.Tile_Sort = "tile sort",
-	.Raster    = "raster",
-	.Draw      = "draw",
-}
-
-TIMER_QUERIES :: 2 * len(Timed)
-TIMER_RING :: 4
-READBACK_BYTES :: (TIMER_QUERIES * 8 + 8 + 15) / 16 * 16 // ticks, visible count, pairs wanted
-
-Timer_Slot :: struct {
-	buffer:  wgpu.Buffer,
-	pending: bool,
-	ran:     bit_set[Timed],
-	tag:     int, // the timer's tag when this frame was encoded
-	timer:   ^Gpu_Timer,
-}
-
-// A time recorded under a tag (--sweep: the phase), so a readback arriving
-// a frame or two late still counts for the phase that ran it.
-Tagged_Time :: struct {
-	tag:   int,
-	which: Timed,
-	ms:    f64,
-}
-
-Gpu_Timer :: struct {
-	queries:   wgpu.QuerySet,
-	resolve:   wgpu.Buffer,
-	slots:     [TIMER_RING]Timer_Slot,
-	period_ns: f32,
-	use_slot:  int, // -1: this frame is not timed
-	ran:       bit_set[Timed], // passes encoded this frame
-	writes:    [Timed]wgpu.PassTimestampWrites,
-	record:    bool, // past the warm-up
-	ms:        [Timed]f64,
-	all:       [Timed][dynamic]f64,
-	recent:    [Timed]cpu.Rolling,
-	invalid:   [Timed]int, // samples whose end was not after their begin
-	visible:   u32,
-	pairs:     u32, // tile pairs wanted in the last timed frame
-	tag:       int, // set per frame; < 0: not tagged
-	tagged:    [dynamic]Tagged_Time,
-}
-
-timer_init :: proc(g: ^Gpu, t: ^Gpu_Timer) {
-	t.use_slot = -1
-	t.tag = -1
-	if !g.has_timestamps do return
-	t.queries = wgpu.DeviceCreateQuerySet(g.device, &{label = "pass times", type = .Timestamp, count = TIMER_QUERIES})
-	t.resolve = wgpu.DeviceCreateBuffer(g.device, &{label = "timestamp resolve", usage = {.QueryResolve, .CopySrc}, size = TIMER_QUERIES * 8})
-	for &s in t.slots {
-		s.buffer = wgpu.DeviceCreateBuffer(g.device, &{label = "timestamp readback", usage = {.MapRead, .CopyDst}, size = READBACK_BYTES})
-		s.timer = t
-	}
-	t.period_ns = wgpu.QueueGetTimestampPeriod(g.queue)
-}
-
-// The timestampWrites for a pass about to be encoded, or nil without
-// timestamps. Marks the pass as run this frame.
-timer_writes :: proc(t: ^Gpu_Timer, which: Timed) -> ^wgpu.PassTimestampWrites {
-	if t == nil || t.queries == nil do return nil
-	t.ran += {which}
-	t.writes[which] = {querySet = t.queries, beginningOfPassWriteIndex = u32(2 * int(which)), endOfPassWriteIndex = u32(2 * int(which) + 1)}
-	return &t.writes[which]
-}
-
-timer_begin_frame :: proc(t: ^Gpu_Timer) {
-	t.ran = {}
-}
-
-// After the passes: resolve the queries and copy them, with the counts, to
-// a free readback buffer.
-timer_encode :: proc(t: ^Gpu_Timer, enc: wgpu.CommandEncoder, args: wgpu.Buffer, pair_args: wgpu.Buffer = nil) {
-	t.use_slot = -1
-	if t.queries == nil do return
-	for s, i in t.slots do if !s.pending {
-		t.use_slot = i
-		break
-	}
-	if t.use_slot < 0 do return
-	wgpu.CommandEncoderResolveQuerySet(enc, t.queries, 0, TIMER_QUERIES, t.resolve, 0)
-	dst := t.slots[t.use_slot].buffer
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, t.resolve, 0, dst, 0, TIMER_QUERIES * 8)
-	if args != nil do wgpu.CommandEncoderCopyBufferToBuffer(enc, args, VISIBLE_OFFSET, dst, TIMER_QUERIES * 8, 4)
-	if pair_args != nil do wgpu.CommandEncoderCopyBufferToBuffer(enc, pair_args, 8, dst, TIMER_QUERIES * 8 + 4, 4)
-	t.slots[t.use_slot].ran = t.ran
-	t.slots[t.use_slot].tag = t.tag
-}
-
-// After the submit: ask for the buffer; the callback fills in the times.
-timer_after_submit :: proc(t: ^Gpu_Timer) {
-	if t.use_slot < 0 do return
-	s := &t.slots[t.use_slot]
-	s.pending = true
-	wgpu.BufferMapAsync(s.buffer, {.Read}, 0, READBACK_BYTES, {mode = .AllowProcessEvents, callback = on_timer_mapped, userdata1 = s})
-}
-
-@(private = "file")
-on_timer_mapped :: proc "c" (status: wgpu.MapAsyncStatus, message: string, ud1, ud2: rawptr) {
-	s := (^Timer_Slot)(ud1)
-	t := s.timer
-	defer s.pending = false
-	if status != .Success do return
-	context = g_main_ctx
-	data := wgpu.BufferGetConstMappedRangeSlice(s.buffer, 0, READBACK_BYTES / 4, u32)
-	ticks: [TIMER_QUERIES]u64
-	for k in 0 ..< TIMER_QUERIES do ticks[k] = u64(data[2 * k]) | u64(data[2 * k + 1]) << 32
-	t.visible = data[2 * TIMER_QUERIES]
-	if .Bin in s.ran do t.pairs = data[2 * TIMER_QUERIES + 1]
-	wgpu.BufferUnmap(s.buffer)
-
-	// On the M4 Pro the render pass's pair came back with end <= begin in
-	// most frames; such a pair is not a time. It is counted, not recorded
-	// as 0, which is what once made the draw read p50 0.00 ms.
-	for which in s.ran {
-		a, b := ticks[2 * int(which)], ticks[2 * int(which) + 1]
-		if b > a {
-			t.ms[which] = f64(b - a) * f64(t.period_ns) / 1e6
-			cpu.rolling_push(&t.recent[which], t.ms[which])
-			if t.record do append(&t.all[which], t.ms[which])
-			if s.tag >= 0 do append(&t.tagged, Tagged_Time{s.tag, which, t.ms[which]})
-		} else if t.record {
-			t.invalid[which] += 1
-		}
-	}
-}
-
-timer_destroy :: proc(t: ^Gpu_Timer) {
-	for &s in t.slots do release_buffer(s.buffer)
-	release_buffer(t.resolve)
-	if t.queries != nil do wgpu.QuerySetRelease(t.queries)
-	for &a in t.all do delete(a)
-	delete(t.tagged)
-	t^ = {}
-}
-
-// ---------------------------------------------------------------------------
 // --check: run the pass for a few cameras, read back what it wrote and
 // compare it with cpu.project_splat on the same splats. The shader is a port
 // of sandtable's; this is how the port is known to be faithful on the Mac.
@@ -652,7 +486,7 @@ timer_destroy :: proc(t: ^Gpu_Timer) {
 
 CHECK_SAMPLE :: 65536 // projected splats compared per camera
 
-project_check :: proc(g: ^Gpu, p: ^Project, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string) -> (all_ok: bool) {
+project_check :: proc(g: ^gpu.Device, p: ^Project, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string) -> (all_ok: bool) {
 	all_ok = true
 	k := u64(min(CHECK_SAMPLE, int(p.count)))
 	size := 16 + k * size_of(cpu.Projected) + k * 4 + k * 4
@@ -729,7 +563,7 @@ project_check :: proc(g: ^Gpu, p: ^Project, cloud: []cpu.Packed_Splat, cams: []c
 		count_diff := abs(int(gpu_visible) - cpu_visible)
 		ok := count_diff <= max(10, cpu_visible / 100_000) && e.rgba == 0 && e.bad_src == 0 && e.over <= int(n) / 10_000 && e.key <= int(n) / 10_000 && e.ndc < 1e-4 && e.depth < 1e-4
 		all_ok &&= ok
-		check_line(
+		check.line(
 			"check %-8s visible gpu %d cpu %d (%+d)  |  %d compared: ndc %.1e  depth %.1e  radius %.1e  conic %.1e (max errors; radius and conic relative)  over 1e-3: %d  colour %d  key %d  culled on cpu %d  |  %s",
 			names[ci], gpu_visible, cpu_visible, int(gpu_visible) - cpu_visible, n,
 			e.ndc, e.depth, e.radius, e.conic, e.over, e.rgba, e.key, e.culled, "ok" if ok else "MISMATCH",

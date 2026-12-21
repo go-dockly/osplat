@@ -1,4 +1,4 @@
-package main
+package train
 
 // --colmap with --train 0: the capture judged against the photos (next step
 // 2, stage 6). Every held-out photo's camera (cpu/colmap.odin) renders the
@@ -36,7 +36,10 @@ import "core:time"
 import stbi "vendor:stb/image"
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
+import "../render"
 
 PHOTO_SIZE_DEFAULT :: 1920
 PHOTO_HOLD_OUT :: 8
@@ -144,7 +147,7 @@ photo_load :: proc(ps: ^Photo_Set, i: int) -> (px: [][4]f32, ok: bool) {
 	return px, true
 }
 
-// Photo i at the set's size as 8-bit RGB (photos_train.odin keeps these).
+// Photo i at the set's size as 8-bit RGB (train/photos_train.odin keeps these).
 // Safe to call from several threads. The caller deletes it.
 photo_load_rgb8 :: proc(ps: ^Photo_Set, i: int) -> (rgb: []u8, ok: bool) {
 	path := fmt.ctprintf("%s/%s", ps.images, ps.model.images[i].name)
@@ -200,7 +203,7 @@ black: bool
 
 // --photo-renders: the render st.tb.image holds as DIR/<photo's stem><tag>.png
 @(private = "file")
-write_render :: proc(g: ^Gpu, st: ^Train_Step_Gpu, ps: ^Photo_Set, dir, name, tag: string) {
+write_render :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, dir, name, tag: string) {
 	rgb, ok := render_rgb8(g, st)
 	if !ok do return
 	defer delete(rgb)
@@ -210,16 +213,16 @@ write_render :: proc(g: ^Gpu, st: ^Train_Step_Gpu, ps: ^Photo_Set, dir, name, ta
 	}
 }
 
-// The render st.tb.image holds (after train_eval), as 8-bit RGB.
+// The render st.tb.image holds (after eval), as 8-bit RGB.
 @(private = "file")
-render_rgb8 :: proc(g: ^Gpu, st: ^Train_Step_Gpu) -> (rgb: []u8, ok: bool) {
+render_rgb8 :: proc(g: ^gpu.Device, st: ^Step) -> (rgb: []u8, ok: bool) {
 	px := u64(st.w * st.h)
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo render readback", usage = {.MapRead, .CopyDst}, size = px * 16})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, rb, 0, px * 16)
-	submit_wait(g, enc)
-	if !map_wait(g, rb, px * 16) do return nil, false
+	gpu.submit_wait(g, enc)
+	if !gpu.map_wait(g, rb, px * 16) do return nil, false
 	img := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(px), [4]f32)
 	rgb = make([]u8, px * 3)
 	for p, i in img do for c in 0 ..< 3 do rgb[3 * i + c] = u8(clamp(math.round(p[c] * 255), 0, 255))
@@ -253,11 +256,11 @@ clipped_one :: #force_inline proc(pos: [3]f32, cam: cpu.Project_Camera, beyond_f
 // is Brush's 0.01 m only for an extent up to 2 m. How many of the trained
 // splats the planes cull in view of the held-out photos, a photo, and the
 // deepest in view: a far count over 0 on a mission says to drop the far cull.
-photo_clip_line :: proc(g: ^Gpu, st: ^Train_Step_Gpu, ps: ^Photo_Set, idx: []int, extent: f32) -> bool {
+photo_clip_line :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, idx: []int, extent: f32) -> bool {
 	live := int(st.tp.live)
-	params := make([]Train_Splat_32, live)
+	params := make([]Splat_32, live)
 	defer delete(params)
-	read_rows(g, st.tp.params, params) or_return
+	gpu.read_rows(g, st.tp.params, params) or_return
 	far_total, near_total: int
 	deepest: f32
 	for i in idx {
@@ -281,7 +284,7 @@ photo_clip_line :: proc(g: ^Gpu, st: ^Train_Step_Gpu, ps: ^Photo_Set, idx: []int
 // (cpu.sh_bake_range), the .ply at path read again for its SH, in threads.
 PHOTO_BAKE_CAMERAS :: 64
 
-photo_bake_sh :: proc(ps: ^Photo_Set, path: string, extent: f32, params: []Train_Splat_32) -> bool {
+photo_bake_sh :: proc(ps: ^Photo_Set, path: string, extent: f32, params: []Splat_32) -> bool {
 	t0 := time.tick_now()
 	sh, err := cpu.load_ply_sh(path)
 	if err != "" {
@@ -343,7 +346,7 @@ photo_bake_sh :: proc(ps: ^Photo_Set, path: string, extent: f32, params: []Train
 	return true
 }
 
-photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, sh_path := "", dump_dir := "", bake_path := "", renders_dir := "", ply_path := "") -> bool {
+photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, sh_path := "", dump_dir := "", bake_path := "", renders_dir := "", ply_path := "") -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -362,9 +365,9 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		fmt.eprintfln("photos: %d splats need %d MiB in one binding; the adapter binds %d MiB", n, n * 64 >> 20, g.limits.maxStorageBufferBindingSize >> 20)
 		return false
 	}
-	params := make([]Train_Splat_32, n)
+	params := make([]Splat_32, n)
 	defer delete(params)
-	for s, i in splats do params[i] = train_splat_32(cpu.train_splat_from_packed(s))
+	for s, i in splats do params[i] = splat_32(cpu.train_splat_from_packed(s))
 	// --photo-renders: the .ply's own f32 fields (0073's loader), not the
 	// viewer's packing (8-bit colour clamped to [0, 1], 16-bit scale and
 	// rotation), so the renders are the file's and can be set beside Brush's
@@ -376,7 +379,7 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			fmt.eprintfln("photos: --photo-renders: %s holds %d splats, %d loaded; judging the packed copy", ply_path, len(c.splats), n)
 			cpu.train_capture_destroy(&c)
 		} else {
-			for s, i in c.splats do params[i] = train_splat_32(s)
+			for s, i in c.splats do params[i] = splat_32(s)
 			cpu.train_capture_destroy(&c)
 			fmt.println("photos: --photo-renders: judging the .ply's f32 fields, on black as Brush's eval")
 		}
@@ -384,7 +387,7 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	if bake_path != "" && !photo_bake_sh(&ps, bake_path, extent, params) do return false
 
 	sh: cpu.Sh_Set
-	sh_params: []Train_Splat_32
+	sh_params: []Splat_32
 	sh_rgb: [][3]f32
 	if sh_path != "" {
 		tl := time.tick_now()
@@ -399,7 +402,7 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			cpu.sh_destroy(sh)
 			return false
 		}
-		sh_params = make([]Train_Splat_32, n)
+		sh_params = make([]Splat_32, n)
 		sh_rgb = make([][3]f32, n)
 		copy(sh_params, params)
 		fmt.printfln("photos: SH degree %d for %d splats read in %.1f s", sh.degree, n, time.duration_seconds(time.tick_since(tl)))
@@ -411,35 +414,35 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	}
 	// The SH render of photo i: its colours from its camera, into the step.
 	// The step's parameters hold the base colours again after dc_params.
-	sh_upload :: proc(g: ^Gpu, st: ^Train_Step_Gpu, ps: ^Photo_Set, i: int, sh: cpu.Sh_Set, sh_params: []Train_Splat_32, sh_rgb: [][3]f32) {
+	sh_upload :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, i: int, sh: cpu.Sh_Set, sh_params: []Splat_32, sh_rgb: [][3]f32) {
 		c := cpu.colmap_camera_position(ps.model.images[i]) // RUB
 		cpu.sh_colours(sh, {f32(c.x), f32(-c.y), f32(-c.z)}, sh_rgb)
 		for &p, k in sh_params do p.colour = sh_rgb[k]
 		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(sh_params), uint(len(sh_params) * 64))
 	}
-	dc_upload :: proc(g: ^Gpu, st: ^Train_Step_Gpu, params: []Train_Splat_32) {
+	dc_upload :: proc(g: ^gpu.Device, st: ^Step, params: []Splat_32) {
 		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(params), uint(len(params) * 64))
 	}
 	// The step's tile pairs grow to the most a photo wants: a low drone
-	// photo of a dense capture wants more than train_step_capacity's share
+	// photo of a dense capture wants more than step_capacity's share
 	// per splat, and a clipped render would be judged.
-	step_init :: proc(g: ^Gpu, ps: ^Photo_Set, params: []Train_Splat_32, pairs: u32) -> (st: Train_Step_Gpu, ok: bool) {
-		st = train_step_init(g, u32(len(params)), u32(ps.w), u32(ps.h), pairs) or_return
+	photo_step_init :: proc(g: ^gpu.Device, ps: ^Photo_Set, params: []Splat_32, pairs: u32) -> (st: Step, ok: bool) {
+		st = step_init(g, u32(len(params)), u32(ps.w), u32(ps.h), pairs) or_return
 		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(params), uint(len(params) * 64))
-		bg8 := BACKGROUND
+		bg8 := render.BACKGROUND
 		bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
 		if black do bg = {} // --photo-renders: Brush's eval draws on black
-		train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+		blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 		return st, true
 	}
 	black = renders_dir != ""
 	if renders_dir != "" do os.make_directory_all(renders_dir)
-	st := step_init(g, &ps, params, 0) or_return
-	defer train_step_destroy(&st)
+	st := photo_step_init(g, &ps, params, 0) or_return
+	defer step_destroy(&st)
 	grown := 0
 	px := u64(ps.w * ps.h)
 	target := wgpu.DeviceCreateBuffer(g.device, &{label = "photo target", usage = {.Storage, .CopySrc, .CopyDst}, size = px * 16})
-	defer release_buffer(target)
+	defer gpu.release_buffer(target)
 
 	Judged :: struct {
 		i:              int,
@@ -461,20 +464,20 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		load_s += time.duration_seconds(time.tick_since(tl))
 		tj := time.tick_now()
 		cam := photo_camera(&ps, i, extent)
-		e := train_eval(g, &st, target, {cam}, {0}, true)
+		e := eval(g, &st, target, {cam}, {0}, true)
 		if e.pairs > int(st.capacity) && st.capacity < u32(g.limits.maxStorageBufferBindingSize / 4) {
 			// a quarter more than this photo wants, for the photos still to come
 			want := u32(min(u64(e.pairs) * 5 / 4, u64(max(u32))))
-			train_step_destroy(&st)
-			st = step_init(g, &ps, params, want) or_return
+			step_destroy(&st)
+			st = photo_step_init(g, &ps, params, want) or_return
 			grown += 1
-			e = train_eval(g, &st, target, {cam}, {0}, true)
+			e = eval(g, &st, target, {cam}, {0}, true)
 		}
 		j := Judged{i = i, psnr = e.psnr, ssim = e.ssim}
 		if renders_dir != "" do write_render(g, &st, &ps, renders_dir, m.images[i].name, "")
 		if sh_path != "" {
 			sh_upload(g, &st, &ps, i, sh, sh_params, sh_rgb)
-			es := train_eval(g, &st, target, {cam}, {0}, true)
+			es := eval(g, &st, target, {cam}, {0}, true)
 			j.sh_psnr, j.sh_ssim = es.psnr, es.ssim
 			if renders_dir != "" do write_render(g, &st, &ps, renders_dir, m.images[i].name, "_sh")
 			pairs = max(pairs, es.pairs)
@@ -488,7 +491,7 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		deepest = max(deepest, deep)
 		in_view_photos += 1
 		if e.views == 1 do append(&judged, j)
-		if check_verbose {
+		if check.verbose {
 			if sh_path != "" {
 				fmt.printfln("photos: %s  PSNR %.2f dB, SSIM %.4f  |  with SH %.2f dB, %.4f  |  %d beyond far", m.images[i].name, e.psnr, e.ssim, j.sh_psnr, j.sh_ssim, far)
 			} else {
@@ -540,11 +543,11 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			wgpu.QueueWriteBuffer(g.queue, target, 0, raw_data(photo), uint(px * 16))
 			cam := photo_camera(&ps, pk.i, extent)
 			panels := make([dynamic][]u8, context.temp_allocator)
-			train_eval(g, &st, target, {cam}, {0}, false)
+			eval(g, &st, target, {cam}, {0}, false)
 			if rgb, rok := render_rgb8(g, &st); rok do append(&panels, rgb)
 			if sh_path != "" {
 				sh_upload(g, &st, &ps, pk.i, sh, sh_params, sh_rgb)
-				train_eval(g, &st, target, {cam}, {0}, false)
+				eval(g, &st, target, {cam}, {0}, false)
 				if rgb, rok := render_rgb8(g, &st); rok do append(&panels, rgb)
 				dc_upload(g, &st, params)
 			}

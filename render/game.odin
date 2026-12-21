@@ -1,4 +1,4 @@
-package main
+package render
 
 // The game camera's GPU side (the camera itself is cpu/game.odin):
 //   Art_Target  where a game frame is drawn: art pixels times the
@@ -15,7 +15,9 @@ import "core:math"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
 
 Art_Target :: struct {
 	color:      wgpu.Texture,
@@ -24,7 +26,7 @@ Art_Target :: struct {
 	w, h:       u32,
 }
 
-art_ensure :: proc(g: ^Gpu, a: ^Art_Target, w, h: u32) {
+art_ensure :: proc(g: ^gpu.Device, a: ^Art_Target, w, h: u32) {
 	if a.color != nil && a.w == w && a.h == h do return
 	art_destroy(a)
 	a.w, a.h = w, h
@@ -213,7 +215,7 @@ Upscale :: struct {
 	source:   wgpu.TextureView, // what `group` was made for
 }
 
-upscale_init :: proc(g: ^Gpu) -> (u: Upscale, ok: bool) {
+upscale_init :: proc(g: ^gpu.Device) -> (u: Upscale, ok: bool) {
 	u.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "upscale.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = UPSCALE_WGSL}})
 	u.pipeline = wgpu.DeviceCreateRenderPipeline(g.device, &{
 		label = "upscale",
@@ -235,7 +237,7 @@ upscale_init :: proc(g: ^Gpu) -> (u: Upscale, ok: bool) {
 }
 
 // Lays `source` (w x h) over a window of `win` pixels for this frame.
-upscale_set :: proc(g: ^Gpu, u: ^Upscale, source: wgpu.TextureView, w, h: u32, win: [2]f32, overlay: Cut_Overlay = {}) {
+upscale_set :: proc(g: ^gpu.Device, u: ^Upscale, source: wgpu.TextureView, w, h: u32, win: [2]f32, overlay: Cut_Overlay = {}) {
 	if u.source != source {
 		if u.group != nil do wgpu.BindGroupRelease(u.group)
 		e := [2]wgpu.BindGroupEntry{
@@ -270,7 +272,7 @@ upscale_destroy :: proc(u: ^Upscale) {
 	if u.bgl != nil do wgpu.BindGroupLayoutRelease(u.bgl)
 	if u.pipeline != nil do wgpu.RenderPipelineRelease(u.pipeline)
 	if u.module != nil do wgpu.ShaderModuleRelease(u.module)
-	release_buffer(u.params)
+	gpu.release_buffer(u.params)
 	u^ = {}
 }
 
@@ -286,13 +288,13 @@ upscale_destroy :: proc(u: ^Upscale) {
 // with reproject = true then draws from this state.
 // ---------------------------------------------------------------------------
 
-game_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cloud: []cpu.Packed_Splat, at, now: cpu.Project_Camera) -> bool {
+game_check :: proc(g: ^gpu.Device, p: ^Project, s: ^Sort, cloud: []cpu.Packed_Splat, at, now: cpu.Project_Camera) -> bool {
 	k := u64(min(CHECK_SAMPLE, int(p.count)))
 	off_proj := u64(32)
 	off_src := off_proj + k * size_of(cpu.Projected)
 	size := off_src + k * 4
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "game check readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 
 	// the re-sort frame: its own submit, so the reproject's params are not
 	// written over by the next queue write before it runs
@@ -374,10 +376,17 @@ game_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, cloud: []cpu.Packed_Splat, at
 	count_diff := abs(int(sorted) - cpu_sorted)
 	ok := count_diff <= max(10, cpu_sorted / 100_000) && after == sorted && e.bad_src == 0 && e.not_zeroed == 0 &&
 	      e.rgba == 0 && e.over <= int(n) / 10_000 && e.ndc < 1e-4 && moved > int(n) / 2
-	check_line(
+	check.line(
 		"check reproject  sorted with the margin gpu %d cpu %d (%+d), %d in the exact view  |  count after %d  |  %d compared, %d moved: ndc %.1e  radius %.1e  conic %.1e  over 1e-3: %d  colour %d  not zeroed %d  |  %s",
 		sorted, cpu_sorted, int(sorted) - cpu_sorted, cpu_in_view, after, n, moved, e.ndc, e.radius, e.conic, e.over, e.rgba, e.not_zeroed,
 		"ok" if ok else "MISMATCH",
 	)
 	return ok
+}
+
+// sandtable's level.json "view": { "target": [x, y, z], "azimuth": a, "viewHeight": h }
+Stored_View :: struct {
+	target:      cpu.Vec3,
+	azimuth:     f32,
+	view_height: f32,
 }

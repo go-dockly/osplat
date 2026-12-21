@@ -1,9 +1,9 @@
-package main
+package train
 
 // --train N: prune and repair. Targets are rendered from the capture before
 // --keep (after --cut and --crop) for cpu.train_views' 96 views at the game
 // camera's art size, round sandtable's --view or the capture's middle; the kept splats are then trained against them for N
-// steps (train_step_encode with a Train_Fit: loss and Adam), each step one
+// steps (step_encode with a Fit: loss and Adam), each step one
 // training view, the views shuffled every round. The position's rate falls
 // from 3DGS's 1.6e-4 to 1.6e-6 times the extent, log-linearly over the run,
 // as 3DGS's schedule does over its 30,000. Every 8th view is held out: PSNR
@@ -21,46 +21,40 @@ import "core:time"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../gpu"
+import "../render"
 
-TRAIN_LR_FINAL :: 1.6e-6 // the position's last rate, times the extent
+LR_FINAL :: 1.6e-6 // the position's last rate, times the extent
 
-Train_Eval :: struct {
+Eval :: struct {
 	psnr:  f64, // mean over the views, dB
 	ssim:  f64, // mean over the views; 0 if not asked for
 	views: int,
 	pairs: int, // the most tile pairs a view wanted
 }
 
-submit_wait :: proc(g: ^Gpu, enc: wgpu.CommandEncoder, wait := false) {
-	c := wgpu.CommandEncoderFinish(enc, nil)
-	wgpu.QueueSubmit(g.queue, {c})
-	wgpu.CommandBufferRelease(c)
-	wgpu.CommandEncoderRelease(enc)
-	if wait do wgpu.DevicePoll(g.device, true)
-}
-
 // The step's splats for each view in idx against their targets: PSNR (and
-// SSIM, from cpu.loss_l1_ssim) per view, averaged. Also photos.odin's, one
+// SSIM, from cpu.loss_l1_ssim) per view, averaged. Also train/photos.odin's, one
 // photo at a time.
-train_eval :: proc(g: ^Gpu, st: ^Train_Step_Gpu, targets: wgpu.Buffer, views: []cpu.Project_Camera, idx: []int, ssim: bool) -> (e: Train_Eval) {
+eval :: proc(g: ^gpu.Device, st: ^Step, targets: wgpu.Buffer, views: []cpu.Project_Camera, idx: []int, ssim: bool) -> (e: Eval) {
 	px := int(st.w * st.h)
 	size := u64(px) * 32 + 16
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "train eval readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	img := make([][3]f64, px)
 	tgt := make([][3]f64, px)
 	defer delete(img)
 	defer delete(tgt)
 	for k in idx {
-		train_project_set_camera(g, &st.tp, views[k])
+		project_set_camera(g, &st.tp, views[k])
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_step_encode(st, enc, nil, true)
+		step_encode(st, enc, nil, true)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, rb, 0, u64(px) * 16)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, targets, u64(k) * u64(px) * 16, rb, u64(px) * 16, u64(px) * 16)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.pair_args, 0, rb, u64(px) * 32, 16)
-		submit_wait(g, enc)
-		if !map_wait(g, rb, size) do continue
+		gpu.submit_wait(g, enc)
+		if !gpu.map_wait(g, rb, size) do continue
 		bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
 		a := ([^][4]f32)(&bytes[0])[:px]
 		b := ([^][4]f32)(&bytes[px * 16])[:px]
@@ -89,7 +83,7 @@ train_eval :: proc(g: ^Gpu, st: ^Train_Step_Gpu, targets: wgpu.Buffer, views: []
 
 // full: what the targets are drawn from; pruned: what is trained. Returns
 // the trained parameters.
-train_run :: proc(g: ^Gpu, full, pruned: []cpu.Packed_Splat, screen: [2]f32, steps: int, view: Maybe(Stored_View)) -> (trained: []Train_Splat_32, ok: bool) {
+repair :: proc(g: ^gpu.Device, full, pruned: []cpu.Packed_Splat, screen: [2]f32, steps: int, view: Maybe(render.Stored_View)) -> (trained: []Splat_32, ok: bool) {
 	if !g.has_float_atomics {
 		fmt.eprintln("train: the adapter has no f32 atomics")
 		return nil, false
@@ -127,37 +121,37 @@ train_run :: proc(g: ^Gpu, full, pruned: []cpu.Packed_Splat, screen: [2]f32, ste
 		"train: %d splats against %d, %d views at %d x %d (%d to train, %d held out), %d steps",
 		len(pruned), len(full), K, w, h, len(used), len(held), steps,
 	)
-	bg8 := BACKGROUND
+	bg8 := render.BACKGROUND
 	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
-	to_params :: proc(src: []cpu.Packed_Splat) -> []Train_Splat_32 {
-		p := make([]Train_Splat_32, len(src))
-		for s, i in src do p[i] = train_splat_32(cpu.train_splat_from_packed(s))
+	to_params :: proc(src: []cpu.Packed_Splat) -> []Splat_32 {
+		p := make([]Splat_32, len(src))
+		for s, i in src do p[i] = splat_32(cpu.train_splat_from_packed(s))
 		return p
 	}
 
 	// the targets, from the full capture
 	t0 := time.tick_now()
 	targets := wgpu.DeviceCreateBuffer(g.device, &{label = "train targets", usage = {.Storage, .CopySrc, .CopyDst}, size = u64(K) * px * 16})
-	defer release_buffer(targets)
+	defer gpu.release_buffer(targets)
 	target_pairs := 0
 	{
-		sf := train_step_init(g, u32(len(full)), w, h) or_return
-		defer train_step_destroy(&sf)
+		sf := step_init(g, u32(len(full)), w, h) or_return
+		defer step_destroy(&sf)
 		p := to_params(full)
 		wgpu.QueueWriteBuffer(g.queue, sf.tp.params, 0, raw_data(p), uint(len(p) * 64))
 		delete(p)
-		train_blend_set(g, &sf.tb, bg, cpu.ALPHA_MAX_TRAIN)
+		blend_set(g, &sf.tb, bg, cpu.ALPHA_MAX_TRAIN)
 		pairs_rb := wgpu.DeviceCreateBuffer(g.device, &{label = "train target pairs", usage = {.MapRead, .CopyDst}, size = u64(K) * 16})
-		defer release_buffer(pairs_rb)
+		defer gpu.release_buffer(pairs_rb)
 		for v, k in views {
-			train_project_set_camera(g, &sf.tp, v)
+			project_set_camera(g, &sf.tp, v)
 			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-			train_step_encode(&sf, enc, nil, true)
+			step_encode(&sf, enc, nil, true)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, sf.tb.image, 0, targets, u64(k) * px * 16, px * 16)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, sf.pair_args, 0, pairs_rb, u64(k) * 16, 16)
-			submit_wait(g, enc)
+			gpu.submit_wait(g, enc)
 		}
-		if map_wait(g, pairs_rb, u64(K) * 16) {
+		if gpu.map_wait(g, pairs_rb, u64(K) * 16) {
 			pa := wgpu.BufferGetConstMappedRangeSlice(pairs_rb, 0, uint(K) * 4, u32)
 			for k in 0 ..< K do target_pairs = max(target_pairs, int(pa[k * 4 + 2]))
 			wgpu.BufferUnmap(pairs_rb)
@@ -171,26 +165,26 @@ train_run :: proc(g: ^Gpu, full, pruned: []cpu.Packed_Splat, screen: [2]f32, ste
 
 	// the pruned splats, trained
 	n := len(pruned)
-	st := train_step_init(g, u32(n), w, h) or_return
-	defer train_step_destroy(&st)
+	st := step_init(g, u32(n), w, h) or_return
+	defer step_destroy(&st)
 	adam := cpu.adam_default(f64(extent))
 	lr0 := adam.lr_position
-	lr1 := TRAIN_LR_FINAL * f64(extent)
-	f := train_fit_init(g, &st, adam) or_return
-	defer train_fit_destroy(&f)
+	lr1 := LR_FINAL * f64(extent)
+	f := fit_init(g, &st, adam) or_return
+	defer fit_destroy(&f)
 	{
 		p := to_params(pruned)
 		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(p), uint(n * 64))
 		delete(p)
 	}
-	train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+	blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 	{
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_fit_reset(enc, &f)
-		submit_wait(g, enc)
+		fit_reset(enc, &f)
+		gpu.submit_wait(g, enc)
 	}
 
-	report :: proc(when_: string, held, used: Train_Eval, before: ^[2]Train_Eval) {
+	report :: proc(when_: string, held, used: Eval, before: ^[2]Eval) {
 		if before == nil {
 			fmt.printfln(
 				"train: %s held out (%d views) PSNR %.2f dB, SSIM %.4f  |  training views (%d) PSNR %.2f dB",
@@ -203,7 +197,7 @@ train_run :: proc(g: ^Gpu, full, pruned: []cpu.Packed_Splat, screen: [2]f32, ste
 			)
 		}
 	}
-	before := [2]Train_Eval{train_eval(g, &st, targets, views, held[:], true), train_eval(g, &st, targets, views, used[:], false)}
+	before := [2]Eval{eval(g, &st, targets, views, held[:], true), eval(g, &st, targets, views, used[:], false)}
 	report("before", before[0], before[1], nil)
 	if max(before[0].pairs, before[1].pairs) > int(st.capacity) {
 		fmt.eprintfln("train: a view wants %d tile pairs, over the capacity %d", max(before[0].pairs, before[1].pairs), st.capacity)
@@ -213,7 +207,7 @@ train_run :: proc(g: ^Gpu, full, pruned: []cpu.Packed_Splat, screen: [2]f32, ste
 	if steps > 0 {
 		log_every := max(50, steps / 15)
 		lrb := wgpu.DeviceCreateBuffer(g.device, &{label = "train losses", usage = {.MapRead, .CopyDst}, size = u64(log_every) * 4})
-		defer release_buffer(lrb)
+		defer gpu.release_buffer(lrb)
 		rng := rand.create(11)
 		context.random_generator = rand.default_random_generator(&rng)
 		order := slice.clone(used[:])
@@ -225,16 +219,16 @@ train_run :: proc(g: ^Gpu, full, pruned: []cpu.Packed_Splat, screen: [2]f32, ste
 			k := order[s % len(order)]
 			t := f64(s) / f64(max(steps - 1, 1))
 			f.adam_cfg.lr_position = math.exp((1 - t) * math.ln(lr0) + t * math.ln(lr1))
-			train_project_set_camera(g, &st.tp, views[k])
-			train_fit_set_step(g, &f, s + 1)
+			project_set_camera(g, &st.tp, views[k])
+			fit_set_step(g, &f, s + 1)
 			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-			train_fit_target(enc, targets, &f, k)
-			train_step_encode(&st, enc, &f)
+			fit_target(enc, targets, &f, k)
+			step_encode(&st, enc, &f)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, f.loss_out, 0, lrb, u64(s % log_every) * 4, 4)
-			submit_wait(g, enc)
+			gpu.submit_wait(g, enc)
 			if (s + 1) % log_every == 0 || s == steps - 1 {
 				m := s % log_every + 1
-				if map_wait(g, lrb, u64(log_every) * 4) {
+				if gpu.map_wait(g, lrb, u64(log_every) * 4) {
 					ls := wgpu.BufferGetConstMappedRangeSlice(lrb, 0, uint(log_every), f32)
 					sum: f64
 					for i in 0 ..< m do sum += f64(ls[i])
@@ -247,7 +241,7 @@ train_run :: proc(g: ^Gpu, full, pruned: []cpu.Packed_Splat, screen: [2]f32, ste
 			}
 		}
 		secs := time.duration_seconds(time.tick_since(t1))
-		after := [2]Train_Eval{train_eval(g, &st, targets, views, held[:], true), train_eval(g, &st, targets, views, used[:], false)}
+		after := [2]Eval{eval(g, &st, targets, views, held[:], true), eval(g, &st, targets, views, used[:], false)}
 		report("after ", after[0], after[1], &before)
 		fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, readbacks for the log included)", steps, secs, 1000 * secs / f64(steps))
 	}
@@ -255,14 +249,14 @@ train_run :: proc(g: ^Gpu, full, pruned: []cpu.Packed_Splat, screen: [2]f32, ste
 	// the parameters, back
 	size := u64(n) * 64
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "train params readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	{
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, 0, size)
-		submit_wait(g, enc)
+		gpu.submit_wait(g, enc)
 	}
-	if !map_wait(g, rb, size) do return nil, false
-	trained = slice.clone(wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(n), Train_Splat_32))
+	if !gpu.map_wait(g, rb, size) do return nil, false
+	trained = slice.clone(wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(n), Splat_32))
 	wgpu.BufferUnmap(rb)
 	return trained, true
 }

@@ -3,7 +3,7 @@ package cpu
 // Training a capture from COLMAP's points alone (stage 6b): the starting
 // cloud, and 3DGS-MCMC's densification (Kheradmand et al. 2024, "3D Gaussian
 // Splatting as Markov Chain Monte Carlo"), with gsplat's MCMC settings. The
-// GPU's side (train_fit.odin's Adam: the noise and the regularisers) is
+// GPU's side (train/fit.odin's Adam: the noise and the regularisers) is
 // checked against mcmc_adam_step; the refine (relocate and add) runs here on
 // the parameters read back every MCMC_REFINE_EVERY steps.
 //
@@ -214,7 +214,7 @@ points_subset :: proc(n, max_n: int, seed: u64) -> []int {
 }
 
 // ---------------------------------------------------------------------------
-// the noise and the regularisers: the GPU's Adam (train_fit.odin) step for step
+// the noise and the regularisers: the GPU's Adam (train/fit.odin) step for step
 
 // PCG's output hash, as the shader's
 pcg :: #force_inline proc "contextless" (v: u32) -> u32 {

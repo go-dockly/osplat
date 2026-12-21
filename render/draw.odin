@@ -1,4 +1,4 @@
-package main
+package render
 
 // The splat draw (plan step 5): one quad per visible splat, drawIndirect on
 // the count the project pass wrote. The vertex shader places the quad from
@@ -17,7 +17,8 @@ import "core:fmt"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../gpu"
 
 DRAW_WGSL :: `
 struct Projected {
@@ -106,7 +107,7 @@ Draw :: struct {
 	args:   wgpu.Buffer, // the project pass's, not owned
 }
 
-draw_init :: proc(g: ^Gpu, p: ^Project) -> (d: Draw, ok: bool) {
+draw_init :: proc(g: ^gpu.Device, p: ^Project) -> (d: Draw, ok: bool) {
 	d.args = p.args
 	d.params = wgpu.DeviceCreateBuffer(g.device, &{label = "draw params", usage = {.Uniform, .CopyDst}, size = size_of(Draw_Params)})
 	d.module = wgpu.DeviceCreateShaderModule(g.device, &{
@@ -127,7 +128,7 @@ draw_init :: proc(g: ^Gpu, p: ^Project) -> (d: Draw, ok: bool) {
 		color = {operation = .Add, srcFactor = .One, dstFactor = .OneMinusSrcAlpha},
 		alpha = {operation = .Add, srcFactor = .One, dstFactor = .OneMinusSrcAlpha},
 	}
-	make_pipeline :: proc(g: ^Gpu, d: ^Draw, entry: string, blend: ^wgpu.BlendState, depth_write: bool) -> wgpu.RenderPipeline {
+	make_pipeline :: proc(g: ^gpu.Device, d: ^Draw, entry: string, blend: ^wgpu.BlendState, depth_write: bool) -> wgpu.RenderPipeline {
 		return wgpu.DeviceCreateRenderPipeline(g.device, &{
 			label = entry,
 			layout = d.pl,
@@ -167,7 +168,7 @@ draw_init :: proc(g: ^Gpu, p: ^Project) -> (d: Draw, ok: bool) {
 	return d, true
 }
 
-draw_set_frame :: proc(g: ^Gpu, d: ^Draw, screen: [2]f32) {
+draw_set_frame :: proc(g: ^gpu.Device, d: ^Draw, screen: [2]f32) {
 	params := Draw_Params{screen = screen, crisp_alpha = CRISP_ALPHA}
 	wgpu.QueueWriteBuffer(g.queue, d.params, 0, &params, size_of(params))
 }
@@ -202,7 +203,7 @@ Depth :: struct {
 	w, h:    u32,
 }
 
-depth_ensure :: proc(g: ^Gpu, d: ^Depth, w, h: u32) {
+depth_ensure :: proc(g: ^gpu.Device, d: ^Depth, w, h: u32) {
 	if d.texture != nil && d.w == w && d.h == h do return
 	depth_destroy(d)
 	d.w, d.h = w, h
@@ -226,3 +227,6 @@ depth_destroy :: proc(d: ^Depth) {
 	}
 	d^ = {}
 }
+
+// sandtable's clear colour (app/main.odin BACKGROUND), so screenshots match.
+BACKGROUND :: [4]u8{16, 14, 20, 255}

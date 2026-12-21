@@ -1,7 +1,7 @@
 package cpu
 
 // A whole training step on the CPU: the reference stage 3c runs on the GPU
-// (train_step.odin), every stage the GPU has, in the GPU's order:
+// (train/step.odin), every stage the GPU has, in the GPU's order:
 //   project      project_train per splat, culls as there
 //   compact      the visible splats in index order, each with its 16-bit
 //                depth key (depth_key of the view depth in f32, as the GPU

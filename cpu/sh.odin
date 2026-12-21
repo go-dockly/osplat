@@ -2,7 +2,7 @@ package cpu
 
 // View-dependent colour (spherical harmonics, degrees 1 to 3) as 3DGS and
 // Brush write and draw it, for judging a capture against photos the way its
-// trainer saw it (photos.odin's --photo-sh). sandtable and the viewer draw
+// trainer saw it (train/photos.odin's --photo-sh). sandtable and the viewer draw
 // the base colour only; this is not for drawing.
 //
 // A 3DGS .ply holds the higher degrees as f_rest_0 .. f_rest_{3k-1}, k = 3, 8

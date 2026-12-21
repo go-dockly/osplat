@@ -1,4 +1,4 @@
-package main
+package render
 
 // The compute tile rasteriser: the soft splat draw without the hardware's
 // triangles, after Brush's approach. Per frame, after the project pass and
@@ -28,7 +28,9 @@ import "core:strings"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
 
 // Pairs the buffers hold per projected splat. Splats in the orbit view are
 // mostly a few pixels across and touch 1 to 4 tiles; an overflow is counted
@@ -566,7 +568,7 @@ Tiles :: struct {
 	blit_group:       wgpu.BindGroup,
 }
 
-tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, variants: bit_set[Raster_Variant] = {.B256_S4}, stats := false) -> (tl: Tiles, ok: bool) {
+tiles_init :: proc(g: ^gpu.Device, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, variants: bit_set[Raster_Variant] = {.B256_S4}, stats := false) -> (tl: Tiles, ok: bool) {
 	tl.w, tl.h = w, h
 	tl.project = p
 	tl.tiles_x = (w + cpu.TILE - 1) / cpu.TILE
@@ -623,7 +625,7 @@ tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, v
 	}
 	tl.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "tiles", entryCount = len(entries), entries = &entries[0]})
 	tl.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "tiles", bindGroupLayoutCount = 1, bindGroupLayouts = &tl.bgl})
-	compute :: proc(g: ^Gpu, tl: ^Tiles, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
+	compute :: proc(g: ^gpu.Device, tl: ^Tiles, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
 		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = tl.pl, compute = {module = module, entryPoint = entry}})
 	}
 	tl.count_tiles = compute(g, &tl, tl.module, "count_tiles")
@@ -660,7 +662,7 @@ tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, v
 			return tl, false
 		}
 	}
-	group :: proc(g: ^Gpu, tl: ^Tiles, p: ^Project, order, keys, vals: wgpu.Buffer) -> wgpu.BindGroup {
+	group :: proc(g: ^gpu.Device, tl: ^Tiles, p: ^Project, order, keys, vals: wgpu.Buffer) -> wgpu.BindGroup {
 		n := u64(tl.n_max)
 		c := u64(tl.capacity)
 		e := [13]wgpu.BindGroupEntry{
@@ -711,7 +713,7 @@ tiles_init :: proc(g: ^Gpu, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, v
 // variants: the raster variants to have compiled; the choice in use
 // (variant, bin) survives a rebuild.
 // stats: also compile the counting build of each variant (tiles_count).
-tiles_ensure :: proc(g: ^Gpu, tl: ^Tiles, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, variants: bit_set[Raster_Variant] = {.B256_S4}, stats := false) -> bool {
+tiles_ensure :: proc(g: ^gpu.Device, tl: ^Tiles, p: ^Project, depth_sorted: wgpu.Buffer, w, h: u32, variants: bit_set[Raster_Variant] = {.B256_S4}, stats := false) -> bool {
 	if tl.raster != nil && tl.w == w && tl.h == h && variants <= tl.variants && (tl.stats || !stats) do return true
 	variant, bin := tl.variant, tl.bin
 	tiles_destroy(tl)
@@ -758,7 +760,7 @@ tiles_encode :: proc(tl: ^Tiles, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
 
 	wgpu.CommandEncoderClearBuffer(enc, tl.ranges, 0, u64(tl.tiles_x * tl.tiles_y) * 8)
 	ra := wgpu.CommandEncoderBeginComputePass(enc, &{label = "raster", timestampWrites = timer_writes(timer, .Raster)})
-	px, py := dispatch_2d(tl.capacity, 256)
+	px, py := gpu.dispatch_2d(tl.capacity, 256)
 	wgpu.ComputePassEncoderSetBindGroup(ra, 0, tl.group_sorted)
 	wgpu.ComputePassEncoderSetPipeline(ra, tl.find_ranges)
 	wgpu.ComputePassEncoderDispatchWorkgroups(ra, px, py, 1)
@@ -782,10 +784,10 @@ COUNTS_TOLERANCE :: 1e-4
 // once over the pairs the last tiles_encode left (binned, sorted, ranged),
 // read back with the pair count. It draws the same image again; nothing is
 // timed. Counts are per frame: what the raster of that frame did.
-tiles_count :: proc(g: ^Gpu, tl: ^Tiles, variant: Raster_Variant) -> (n: cpu.Raster_Counts, pairs: u32, ok: bool) {
+tiles_count :: proc(g: ^gpu.Device, tl: ^Tiles, variant: Raster_Variant) -> (n: cpu.Raster_Counts, pairs: u32, ok: bool) {
 	assert(tl.stats && variant in tl.variants, "the counting raster was not compiled")
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "counts readback", usage = {.MapRead, .CopyDst}, size = COUNTS_BYTES + 16})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	wgpu.CommandEncoderClearBuffer(enc, tl.counts, 0, COUNTS_BYTES)
 	ra := wgpu.CommandEncoderBeginComputePass(enc, &{label = "raster (counting)"})
@@ -822,11 +824,11 @@ tiles_count :: proc(g: ^Gpu, tl: ^Tiles, variant: Raster_Variant) -> (n: cpu.Ras
 
 // --stats: every tile's list length in the last frame, from `ranges` (an
 // empty tile's range is 0, 0). In `allocator`.
-tiles_lengths :: proc(g: ^Gpu, tl: ^Tiles, allocator := context.allocator) -> (lengths: []u32, ok: bool) {
+tiles_lengths :: proc(g: ^gpu.Device, tl: ^Tiles, allocator := context.allocator) -> (lengths: []u32, ok: bool) {
 	n_tiles := int(tl.tiles_x * tl.tiles_y)
 	size := u64(n_tiles) * 8
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "ranges readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, tl.ranges, 0, rb, 0, size)
 	cmd := wgpu.CommandEncoderFinish(enc, nil)
@@ -872,7 +874,7 @@ tiles_destroy :: proc(tl: ^Tiles) {
 		wgpu.TextureDestroy(tl.image)
 		wgpu.TextureRelease(tl.image)
 	}
-	for b in ([]wgpu.Buffer{tl.params, tl.offsets, tl.pair_args, tl.pair_keys, tl.pair_vals, tl.ranges, tl.counts}) do release_buffer(b)
+	for b in ([]wgpu.Buffer{tl.params, tl.offsets, tl.pair_args, tl.pair_keys, tl.pair_vals, tl.ranges, tl.counts}) do gpu.release_buffer(b)
 	tl^ = {}
 }
 
@@ -890,7 +892,7 @@ tiles_destroy :: proc(tl: ^Tiles) {
 // With the counting build compiled (tl.stats), each one's fragment counts
 // are compared with cpu.raster_counts for its batch and sub-tiles, the same
 // way: a line for the variant in use, one for the rest.
-tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project_Camera, name := "tiles", reproject := false) -> bool {
+tiles_check :: proc(g: ^gpu.Device, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project_Camera, name := "tiles", reproject := false) -> bool {
 	n := u64(p.count)
 	row := (u64(tl.w) * 4 + 255) / 256 * 256 // bytesPerRow must be a multiple of 256
 	img_bytes := row * u64(tl.h)
@@ -900,7 +902,7 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 	off_pairs := off_img + img_bytes
 	size := off_pairs + 16
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "tiles check readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 
 	Combo :: struct {
 		variant: Raster_Variant,
@@ -1004,7 +1006,7 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 		ok := pairs_wanted <= pairs_fit && over2 <= px / 1000 && max_diff <= 24
 		all_ok &&= ok
 		if ci == 0 {
-			check_line(
+			check.line(
 				"check %-8s %-8s %-6s %d splats, %d pairs (%.2f a splat, capacity %d)%s  |  image vs CPU reference: max %d/255, mean %.3f, %.3f%% of channels over 2/255  |  %s",
 				name, RASTER_SHAPES[combo.variant].name, "folded" if combo.bin == .Folded else "count", count, pairs_wanted, f64(pairs_wanted) / max(f64(count), 1), tl.capacity,
 				"  OVERFLOW" if pairs_wanted > pairs_fit else "",
@@ -1032,7 +1034,7 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 		all_ok &&= c_ok
 		if ci == 0 {
 			px := f64(tl.w * tl.h)
-			check_line(
+			check.line(
 				"check %-8s %-8s counts  loaded %d (cpu %+d), walked %d (%+d), blended %d (%+d), opaque px %d (%+d)  |  %.1f walked, %.1f blended a px  |  worst %.1e  |  %s",
 				name, sh.name, got.loaded, i64(got.loaded) - i64(ref.loaded), got.walked, i64(got.walked) - i64(ref.walked),
 				got.blended, i64(got.blended) - i64(ref.blended), got.opaque, i64(got.opaque) - i64(ref.opaque),
@@ -1045,14 +1047,14 @@ tiles_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, cam: cpu.Project
 		}
 	}
 	if rest_n > 0 {
-		check_line(
+		check.line(
 			"check %-8s %d more variants on the same splats  |  worst max %d/255, worst %.3f%% of channels over 2/255  |  %s%s",
 			name, rest_n, rest_worst, 100 * f64(rest_over) / f64(int(tl.w * tl.h) * 3),
 			"ok" if len(rest_bad) == 0 else "MISMATCH: ", strings.join(rest_bad[:], " ", context.temp_allocator),
 		)
 	}
 	if counts_n > 0 {
-		check_line(
+		check.line(
 			"check %-8s counts of %d more variants vs cpu.raster_counts  |  worst %.1e  |  %s%s",
 			name, counts_n, counts_worst, "ok" if len(counts_bad) == 0 else "MISMATCH: ", strings.join(counts_bad[:], " ", context.temp_allocator),
 		)

@@ -3,7 +3,7 @@ package cpu
 // Training's blend and its gradients, on the CPU: the reference for the GPU
 // backward (next step 2, stage 1).
 //
-// The forward is the tile raster's blend (tiles.odin, blend_one) per pixel,
+// The forward is the tile raster's blend (render/tiles.odin, blend_one) per pixel,
 // near to far, with one change: alpha is clamped to alpha_max. Everything
 // else is the viewer's rule:
 //   a fragment is dropped outside the quad (|d| > radius on either axis),
@@ -42,8 +42,8 @@ package cpu
 import "core:math"
 
 ALPHA_MAX_TRAIN :: 0.999
-BLEND_ALPHA_MIN :: 1.0 / 255.0 // tiles.odin's fragment cut
-BLEND_T_STOP :: 1e-4 // tiles.odin's opaque test
+BLEND_ALPHA_MIN :: 1.0 / 255.0 // render/tiles.odin's fragment cut
+BLEND_T_STOP :: 1e-4 // render/tiles.odin's opaque test
 
 // A projected splat as training sees it: floats, no packing.
 Blend_Splat :: struct {

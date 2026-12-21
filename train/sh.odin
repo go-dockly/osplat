@@ -1,4 +1,4 @@
-package main
+package train
 
 // SH trained with the splats (0059, --sh-degree N; cpu/sh_train.odin has the
 // maths and the CPU reference). Four kernels beside the training step:
@@ -25,9 +25,11 @@ import "core:thread"
 import "core:os"
 import "core:time"
 import "vendor:wgpu"
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
 
-TRAIN_SH_WGSL :: `
+SH_WGSL :: `
 struct Train_Splat {
 	pos: vec3<f32>,
 	opacity_logit: f32,
@@ -114,7 +116,7 @@ fn finite(x: f32) -> bool {
 }
 `
 
-TRAIN_SH_STEP_WGSL :: `
+SH_STEP_WGSL :: `
 @group(0) @binding(1) var<uniform> C: Camera;
 @group(0) @binding(2) var<storage, read> params: array<Train_Splat>;
 @group(0) @binding(3) var<storage, read_write> splats: array<Splat>;
@@ -177,7 +179,7 @@ fn sh_back(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 }
 `
 
-TRAIN_SH_ADAM_WGSL :: `
+SH_ADAM_WGSL :: `
 @group(0) @binding(1) var<storage, read> culls: array<u32>;
 @group(0) @binding(2) var<storage, read_write> sh: array<f32>;
 @group(0) @binding(3) var<storage, read> sh_grads: array<f32>;
@@ -264,7 +266,7 @@ Sh_Params :: struct {
 }
 #assert(size_of(Sh_Params) == 64)
 
-Train_Sh :: struct {
+Sh :: struct {
 	n:                       u32,
 	degree:                  int, // the asked degree; the step's is in u
 	u:                       Sh_Params,
@@ -276,21 +278,21 @@ Train_Sh :: struct {
 	step_bgl, adam_bgl:      wgpu.BindGroupLayout,
 	step_pl, adam_pl:        wgpu.PipelineLayout,
 	forward, back, adam, move, adam_mini: wgpu.ComputePipeline,
-	mini:                    bool, // 0065: Adam-mini (train_sh_set_mini)
+	mini:                    bool, // 0065: Adam-mini (sh_set_mini)
 	lr_base:                 f64,
 	step_group, adam_group:  wgpu.BindGroup,
-	tp:                      ^Train_Project,
+	tp:                      ^Project,
 }
 
-train_sh_bytes :: proc(n: u32) -> u64 {
+sh_bytes :: proc(n: u32) -> u64 {
 	return u64(n) * cpu.SH_TRAIN_FLOATS * 4
 }
 
-train_sh_init :: proc(g: ^Gpu, tp: ^Train_Project, degree: int) -> (s: Train_Sh, ok: bool) {
+sh_init :: proc(g: ^gpu.Device, tp: ^Project, degree: int) -> (s: Sh, ok: bool) {
 	s.n = tp.n
 	s.degree = degree
 	s.tp = tp
-	size := train_sh_bytes(s.n)
+	size := sh_bytes(s.n)
 	if size > u64(g.limits.maxStorageBufferBindingSize) {
 		fmt.eprintfln("sh: %d splats need %d MiB of SH in one binding; the adapter binds %d MiB", s.n, size >> 20, g.limits.maxStorageBufferBindingSize >> 20)
 		return s, false
@@ -301,9 +303,9 @@ train_sh_init :: proc(g: ^Gpu, tp: ^Train_Project, degree: int) -> (s: Train_Sh,
 	s.grads = wgpu.DeviceCreateBuffer(g.device, &{label = "sh grads", usage = {.Storage, .CopyDst, .CopySrc}, size = size})
 	s.m = wgpu.DeviceCreateBuffer(g.device, &{label = "sh m", usage = {.Storage, .CopyDst, .CopySrc}, size = size})
 	s.v = wgpu.DeviceCreateBuffer(g.device, &{label = "sh v", usage = {.Storage, .CopyDst, .CopySrc}, size = size})
-	train_sh_moves_reserve(g, &s, 1024)
-	src_step := fmt.tprintf("%s%s", TRAIN_SH_WGSL, TRAIN_SH_STEP_WGSL)
-	src_adam := fmt.tprintf("%s%s", TRAIN_SH_WGSL, TRAIN_SH_ADAM_WGSL)
+	sh_moves_reserve(g, &s, 1024)
+	src_step := fmt.tprintf("%s%s", SH_WGSL, SH_STEP_WGSL)
+	src_adam := fmt.tprintf("%s%s", SH_WGSL, SH_ADAM_WGSL)
 	s.step_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_sh step", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = src_step}})
 	s.adam_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_sh adam", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = src_adam}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
@@ -327,9 +329,9 @@ train_sh_init :: proc(g: ^Gpu, tp: ^Train_Project, degree: int) -> (s: Train_Sh,
 	nn := u64(s.n)
 	sg := [9]wgpu.BindGroupEntry{
 		{binding = 0, buffer = s.uniform, size = size_of(Sh_Params)},
-		{binding = 1, buffer = tp.camera, size = size_of(Train_Camera)},
+		{binding = 1, buffer = tp.camera, size = size_of(Camera)},
 		{binding = 2, buffer = tp.params, size = nn * 64},
-		{binding = 3, buffer = tp.splats, size = nn * TRAIN_SPLAT_BYTES},
+		{binding = 3, buffer = tp.splats, size = nn * SPLAT_BYTES},
 		{binding = 4, buffer = tp.culls, size = nn * 4},
 		{binding = 5, buffer = tp.grads, size = nn * 64},
 		{binding = 6, buffer = s.sh, size = size},
@@ -337,15 +339,15 @@ train_sh_init :: proc(g: ^Gpu, tp: ^Train_Project, degree: int) -> (s: Train_Sh,
 		{binding = 9, buffer = tp.blend_grads, size = nn * GRAD_FLOATS * 4},
 	}
 	s.step_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "sh step", layout = s.step_bgl, entryCount = len(sg), entries = &sg[0]})
-	train_sh_adam_group(g, &s)
-	train_sh_set_step(g, &s, tp.live, 0, 0, cpu.adam_default(1), 1, false)
+	sh_adam_group(g, &s)
+	sh_set_step(g, &s, tp.live, 0, 0, cpu.adam_default(1), 1, false)
 	return s, true
 }
 
 @(private = "file")
-train_sh_adam_group :: proc(g: ^Gpu, s: ^Train_Sh) {
+sh_adam_group :: proc(g: ^gpu.Device, s: ^Sh) {
 	if s.adam_group != nil do wgpu.BindGroupRelease(s.adam_group)
-	size := train_sh_bytes(s.n)
+	size := sh_bytes(s.n)
 	nn := u64(s.n)
 	ag := [9]wgpu.BindGroupEntry{
 		{binding = 0, buffer = s.uniform, size = size_of(Sh_Params)},
@@ -362,16 +364,16 @@ train_sh_adam_group :: proc(g: ^Gpu, s: ^Train_Sh) {
 }
 
 @(private = "file")
-train_sh_moves_reserve :: proc(g: ^Gpu, s: ^Train_Sh, k: u32) -> (grew: bool) {
+sh_moves_reserve :: proc(g: ^gpu.Device, s: ^Sh, k: u32) -> (grew: bool) {
 	if s.moves != nil && k <= s.moves_cap do return false
-	if s.moves != nil do release_buffer(s.moves)
+	if s.moves != nil do gpu.release_buffer(s.moves)
 	s.moves_cap = max(k, 2 * s.moves_cap)
 	s.moves = wgpu.DeviceCreateBuffer(g.device, &{label = "sh moves", usage = {.Storage, .CopyDst}, size = u64(s.moves_cap) * 8})
 	return true
 }
 
 // Each step: the live count, the step's degree, the rate and Adam's step t (from 1).
-train_sh_set_step :: proc(g: ^Gpu, s: ^Train_Sh, live: u32, degree: int, lr: f64, a: cpu.Adam, t: int, visible_only: bool) {
+sh_set_step :: proc(g: ^gpu.Device, s: ^Sh, live: u32, degree: int, lr: f64, a: cpu.Adam, t: int, visible_only: bool) {
 	s.u = {
 		n = live, degree = u32(degree), visible_only = 1 if visible_only else 0,
 		lr = f32(lr), beta1 = f32(a.beta1), beta2 = f32(a.beta2), eps = f32(a.eps),
@@ -382,32 +384,32 @@ train_sh_set_step :: proc(g: ^Gpu, s: ^Train_Sh, live: u32, degree: int, lr: f64
 	wgpu.QueueWriteBuffer(g.queue, s.uniform, 0, &s.u, size_of(Sh_Params))
 }
 
-// 0065: Brush's Adam-mini from now on: lr in train_sh_set_step is then the
+// 0065: Brush's Adam-mini from now on: lr in sh_set_step is then the
 // bands' rate, lr_dc Brush's DC rate (in SH units); the main Adam must leave
 // the colour alone (its lr_colour 0)
-train_sh_set_mini :: proc(s: ^Train_Sh, lr_dc: f64) {
+sh_set_mini :: proc(s: ^Sh, lr_dc: f64) {
 	s.mini = true
 	s.lr_base = f64(cpu.SH_C0) * f64(cpu.SH_C0) * lr_dc
 }
 
-train_sh_encode_forward :: proc(s: ^Train_Sh, pass: wgpu.ComputePassEncoder) {
-	nx, ny := dispatch_2d(max(s.u.n, 1), 256)
+sh_encode_forward :: proc(s: ^Sh, pass: wgpu.ComputePassEncoder) {
+	nx, ny := gpu.dispatch_2d(max(s.u.n, 1), 256)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, s.step_group)
 	wgpu.ComputePassEncoderSetPipeline(pass, s.forward)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
 }
 
-train_sh_encode_back :: proc(s: ^Train_Sh, pass: wgpu.ComputePassEncoder) {
-	nx, ny := dispatch_2d(max(s.u.n, 1), 256)
+sh_encode_back :: proc(s: ^Sh, pass: wgpu.ComputePassEncoder) {
+	nx, ny := gpu.dispatch_2d(max(s.u.n, 1), 256)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, s.step_group)
 	wgpu.ComputePassEncoderSetPipeline(pass, s.back)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
 }
 
-train_sh_encode_adam :: proc(s: ^Train_Sh, enc: wgpu.CommandEncoder) {
+sh_encode_adam :: proc(s: ^Sh, enc: wgpu.CommandEncoder) {
 	if s.mini {
 		pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "sh adam mini"})
-		nx, ny := dispatch_2d(max(s.u.n, 1), 256)
+		nx, ny := gpu.dispatch_2d(max(s.u.n, 1), 256)
 		wgpu.ComputePassEncoderSetBindGroup(pass, 0, s.adam_group)
 		wgpu.ComputePassEncoderSetPipeline(pass, s.adam_mini)
 		wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
@@ -417,7 +419,7 @@ train_sh_encode_adam :: proc(s: ^Train_Sh, enc: wgpu.CommandEncoder) {
 	}
 	if s.u.degree == 0 do return
 	pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "sh adam"})
-	nx, ny := dispatch_2d(max(s.u.n * cpu.SH_TRAIN_FLOATS, 1), 256)
+	nx, ny := gpu.dispatch_2d(max(s.u.n * cpu.SH_TRAIN_FLOATS, 1), 256)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, s.adam_group)
 	wgpu.ComputePassEncoderSetPipeline(pass, s.adam)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
@@ -427,25 +429,25 @@ train_sh_encode_adam :: proc(s: ^Train_Sh, enc: wgpu.CommandEncoder) {
 
 // A refine's copies, phase by phase (each its own submit: the uniform and
 // the list are written before it). live: the count after the refine.
-train_sh_apply_moves :: proc(g: ^Gpu, s: ^Train_Sh, rm: ^cpu.Refine_Moves, live: u32) {
+sh_apply_moves :: proc(g: ^gpu.Device, s: ^Sh, rm: ^cpu.Refine_Moves, live: u32) {
 	keep := s.u
 	for ph in rm.phase {
 		k := u32(len(ph))
 		if k == 0 do continue
-		if train_sh_moves_reserve(g, s, k) do train_sh_adam_group(g, s)
+		if sh_moves_reserve(g, s, k) do sh_adam_group(g, s)
 		wgpu.QueueWriteBuffer(g.queue, s.moves, 0, raw_data(ph), uint(k * 8))
 		u := keep
 		u.n_moves = k
 		wgpu.QueueWriteBuffer(g.queue, s.uniform, 0, &u, size_of(Sh_Params))
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "sh move"})
-		nx, ny := dispatch_2d(k, 256)
+		nx, ny := gpu.dispatch_2d(k, 256)
 		wgpu.ComputePassEncoderSetBindGroup(pass, 0, s.adam_group)
 		wgpu.ComputePassEncoderSetPipeline(pass, s.move)
 		wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
 		wgpu.ComputePassEncoderEnd(pass)
 		wgpu.ComputePassEncoderRelease(pass)
-		submit_wait(g, enc)
+		gpu.submit_wait(g, enc)
 	}
 	keep.n = live
 	s.u = keep
@@ -453,15 +455,15 @@ train_sh_apply_moves :: proc(g: ^Gpu, s: ^Train_Sh, rm: ^cpu.Refine_Moves, live:
 }
 
 // A buffer's first n splats' 45 floats, read back.
-train_sh_read :: proc(g: ^Gpu, buffer: wgpu.Buffer, n: u32, allocator := context.allocator) -> (out: []f32, ok: bool) {
-	size := train_sh_bytes(n)
+sh_read :: proc(g: ^gpu.Device, buffer: wgpu.Buffer, n: u32, allocator := context.allocator) -> (out: []f32, ok: bool) {
+	size := sh_bytes(n)
 	if size == 0 do return make([]f32, 0, allocator), true
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "sh readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, buffer, 0, rb, 0, size)
-	submit_wait(g, enc)
-	if !map_wait(g, rb, size) do return nil, false
+	gpu.submit_wait(g, enc)
+	if !gpu.map_wait(g, rb, size) do return nil, false
 	out = slice.clone(wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(n) * cpu.SH_TRAIN_FLOATS, f32), allocator)
 	wgpu.BufferUnmap(rb)
 	return out, true
@@ -470,10 +472,10 @@ train_sh_read :: proc(g: ^Gpu, buffer: wgpu.Buffer, n: u32, allocator := context
 // The bake at export: each live splat's SH colour averaged over the
 // training cameras that see it becomes its base colour (params, in place);
 // the SH is then off (degree 0) so the image is what sandtable draws.
-train_sh_bake :: proc(g: ^Gpu, s: ^Train_Sh, params: []Train_Splat_32, cams: []cpu.Project_Camera, degree: int) -> bool {
+sh_bake :: proc(g: ^gpu.Device, s: ^Sh, params: []Splat_32, cams: []cpu.Project_Camera, degree: int) -> bool {
 	t0 := time.tick_now()
 	n := len(params)
-	rest, ok := train_sh_read(g, s.sh, u32(n))
+	rest, ok := sh_read(g, s.sh, u32(n))
 	if !ok do return false
 	defer delete(rest)
 	pos := make([][3]f32, n)
@@ -524,13 +526,13 @@ train_sh_bake :: proc(g: ^Gpu, s: ^Train_Sh, params: []Train_Splat_32, cams: []c
 	return true
 }
 
-train_sh_destroy :: proc(s: ^Train_Sh) {
+sh_destroy :: proc(s: ^Sh) {
 	for gr in ([]wgpu.BindGroup{s.step_group, s.adam_group}) do if gr != nil do wgpu.BindGroupRelease(gr)
 	for p in ([]wgpu.ComputePipeline{s.forward, s.back, s.adam, s.move, s.adam_mini}) do if p != nil do wgpu.ComputePipelineRelease(p)
 	for pl in ([]wgpu.PipelineLayout{s.step_pl, s.adam_pl}) do if pl != nil do wgpu.PipelineLayoutRelease(pl)
 	for l in ([]wgpu.BindGroupLayout{s.step_bgl, s.adam_bgl}) do if l != nil do wgpu.BindGroupLayoutRelease(l)
 	for m in ([]wgpu.ShaderModule{s.step_module, s.adam_module}) do if m != nil do wgpu.ShaderModuleRelease(m)
-	for b in ([]wgpu.Buffer{s.uniform, s.sh, s.grads, s.m, s.v, s.moves}) do if b != nil do release_buffer(b)
+	for b in ([]wgpu.Buffer{s.uniform, s.sh, s.grads, s.m, s.v, s.moves}) do if b != nil do gpu.release_buffer(b)
 }
 
 // check sh (0059): the SH kernels against cpu/sh_train.odin on the capture's
@@ -538,24 +540,24 @@ train_sh_destroy :: proc(s: ^Train_Sh) {
 // gradients in f64; Adam at degree 2 (the coefficients above it unchanged,
 // the culled unchanged, the rest one step as cpu's); a refine's copies (the
 // coefficients copied, the moments cleared at both ends).
-train_sh_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Camera) -> bool {
+sh_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cam: cpu.Project_Camera) -> bool {
 	N :: 20000
 	n := min(N, len(cloud))
-	tp, okp := train_project_init(g, u32(n))
+	tp, okp := project_init(g, u32(n))
 	if !okp do return false
-	defer train_project_destroy(&tp)
-	params := make([]Train_Splat_32, n)
+	defer project_destroy(&tp)
+	params := make([]Splat_32, n)
 	defer delete(params)
-	for i in 0 ..< n do params[i] = train_splat_32(cpu.train_splat_from_packed(cloud[i]))
+	for i in 0 ..< n do params[i] = splat_32(cpu.train_splat_from_packed(cloud[i]))
 	// 0072: Brush's colour is free: every fifth base colour a little under
 	// 0, where the projection's draw clamp stops its gradient but base + SH
 	// can still be over 0 and pass it
 	for i := 0; i < n; i += 5 do params[i].colour = {-0.05, -0.05, -0.05}
 	wgpu.QueueWriteBuffer(g.queue, tp.params, 0, raw_data(params), uint(n * 64))
-	train_project_set_camera(g, &tp, cam)
-	s, oks := train_sh_init(g, &tp, 3)
+	project_set_camera(g, &tp, cam)
+	s, oks := sh_init(g, &tp, 3)
 	if !oks do return false
-	defer train_sh_destroy(&s)
+	defer sh_destroy(&s)
 	FL :: cpu.SH_TRAIN_FLOATS
 	rest := make([]f32, n * FL)
 	defer delete(rest)
@@ -572,30 +574,30 @@ train_sh_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Came
 	wgpu.QueueWriteBuffer(g.queue, tp.blend_grads, 0, raw_data(bl), uint(len(bl) * 4))
 	adam := cpu.adam_default(1)
 	LR :: 1e-3
-	train_sh_set_step(g, &s, u32(n), 3, LR, adam, 1, true)
+	sh_set_step(g, &s, u32(n), 3, LR, adam, 1, true)
 
 	// project + forward, back + sh back
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	nx, ny := dispatch_2d(u32(n), 256)
+	nx, ny := gpu.dispatch_2d(u32(n), 256)
 	pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "check sh"})
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, tp.group)
 	wgpu.ComputePassEncoderSetPipeline(pass, tp.project)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
-	train_sh_encode_forward(&s, pass)
+	sh_encode_forward(&s, pass)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, tp.group)
 	wgpu.ComputePassEncoderSetPipeline(pass, tp.back)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
-	train_sh_encode_back(&s, pass)
+	sh_encode_back(&s, pass)
 	wgpu.ComputePassEncoderEnd(pass)
 	wgpu.ComputePassEncoderRelease(pass)
-	submit_wait(g, enc)
-	read :: proc(g: ^Gpu, b: wgpu.Buffer, size: u64, $T: typeid, count: int) -> []T {
+	gpu.submit_wait(g, enc)
+	read :: proc(g: ^gpu.Device, b: wgpu.Buffer, size: u64, $T: typeid, count: int) -> []T {
 		rb := wgpu.DeviceCreateBuffer(g.device, &{label = "check sh readback", usage = {.MapRead, .CopyDst}, size = size})
-		defer release_buffer(rb)
+		defer gpu.release_buffer(rb)
 		e := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		wgpu.CommandEncoderCopyBufferToBuffer(e, b, 0, rb, 0, size)
-		submit_wait(g, e)
-		if !map_wait(g, rb, size) do return nil
+		gpu.submit_wait(g, e)
+		if !gpu.map_wait(g, rb, size) do return nil
 		out := slice.clone(wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(count), T))
 		wgpu.BufferUnmap(rb)
 		return out
@@ -605,11 +607,11 @@ train_sh_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Came
 		opacity, radius: f32,
 		conic, colour:   [4]f32,
 	}
-	#assert(size_of(Splat_Out) == TRAIN_SPLAT_BYTES)
-	splats := read(g, tp.splats, u64(n) * TRAIN_SPLAT_BYTES, Splat_Out, n)
+	#assert(size_of(Splat_Out) == SPLAT_BYTES)
+	splats := read(g, tp.splats, u64(n) * SPLAT_BYTES, Splat_Out, n)
 	culls := read(g, tp.culls, u64(n) * 4, u32, n)
-	grads := read(g, tp.grads, u64(n) * 64, Train_Splat_32, n)
-	sh_grads := read(g, s.grads, train_sh_bytes(u32(n)), f32, n * FL)
+	grads := read(g, tp.grads, u64(n) * 64, Splat_32, n)
+	sh_grads := read(g, s.grads, sh_bytes(u32(n)), f32, n * FL)
 	defer {delete(splats); delete(culls); delete(grads); delete(sh_grads)}
 	if splats == nil || culls == nil || grads == nil || sh_grads == nil do return false
 
@@ -644,11 +646,11 @@ train_sh_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Came
 	fwd_ok := visible > n / 20 && visible < n && col_err < 2e-5 && gb_err < 1e-6 && gr_err < 1e-5 * max(gr_most, 1) && culled_bad == 0
 
 	// Adam at degree 2 (8 coefficients a channel), one step
-	train_sh_set_step(g, &s, u32(n), 2, LR, adam, 1, true)
+	sh_set_step(g, &s, u32(n), 2, LR, adam, 1, true)
 	enc = wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	train_sh_encode_adam(&s, enc)
-	submit_wait(g, enc)
-	after := read(g, s.sh, train_sh_bytes(u32(n)), f32, n * FL)
+	sh_encode_adam(&s, enc)
+	gpu.submit_wait(g, enc)
+	after := read(g, s.sh, sh_bytes(u32(n)), f32, n * FL)
 	defer delete(after)
 	if after == nil do return false
 	adam_err: f64
@@ -676,9 +678,9 @@ train_sh_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Came
 	defer cpu.refine_moves_destroy(&rm)
 	for k in 0 ..< 8 do append(&rm.phase[0], [2]i32{i32(k), i32(n / 2 + k)})
 	for k in 0 ..< 4 do append(&rm.phase[1], [2]i32{i32(n / 2 + k), i32(n - 1 - k)})
-	train_sh_apply_moves(g, &s, &rm, u32(n))
-	sh2 := read(g, s.sh, train_sh_bytes(u32(n)), f32, n * FL)
-	m2 := read(g, s.m, train_sh_bytes(u32(n)), f32, n * FL)
+	sh_apply_moves(g, &s, &rm, u32(n))
+	sh2 := read(g, s.sh, sh_bytes(u32(n)), f32, n * FL)
+	m2 := read(g, s.m, sh_bytes(u32(n)), f32, n * FL)
 	defer {delete(sh2); delete(m2)}
 	if sh2 == nil || m2 == nil do return false
 	move_bad := 0
@@ -698,25 +700,25 @@ train_sh_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Came
 	{
 		MLR_DC :: 1e-2
 		MLR_REST :: 1e-3
-		size := train_sh_bytes(u32(n))
+		size := sh_bytes(u32(n))
 		enc2 := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		wgpu.CommandEncoderClearBuffer(enc2, s.m, 0, size)
 		wgpu.CommandEncoderClearBuffer(enc2, s.v, 0, size)
-		submit_wait(g, enc2)
+		gpu.submit_wait(g, enc2)
 		sh0 := read(g, s.sh, size, f32, n * FL)
-		p0 := read(g, tp.params, u64(n) * 64, Train_Splat_32, n)
+		p0 := read(g, tp.params, u64(n) * 64, Splat_32, n)
 		defer {delete(sh0); delete(p0)}
 		if sh0 == nil || p0 == nil do return false
-		train_sh_set_mini(&s, MLR_DC)
+		sh_set_mini(&s, MLR_DC)
 		for t in 1 ..= 2 {
-			train_sh_set_step(g, &s, u32(n), 2, MLR_REST, adam, t, false)
+			sh_set_step(g, &s, u32(n), 2, MLR_REST, adam, t, false)
 			enc2 = wgpu.DeviceCreateCommandEncoder(g.device, nil)
-			train_sh_encode_adam(&s, enc2)
-			submit_wait(g, enc2)
+			sh_encode_adam(&s, enc2)
+			gpu.submit_wait(g, enc2)
 		}
 		s.mini = false
 		sh1 := read(g, s.sh, size, f32, n * FL)
-		p1 := read(g, tp.params, u64(n) * 64, Train_Splat_32, n)
+		p1 := read(g, tp.params, u64(n) * 64, Splat_32, n)
 		v1 := read(g, s.v, size, f32, n * FL)
 		defer {delete(sh1); delete(p1); delete(v1)}
 		if sh1 == nil || p1 == nil || v1 == nil do return false
@@ -742,7 +744,7 @@ train_sh_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, cam: cpu.Project_Came
 	mini_ok := mini_err < 2e-6 && mini_v_err < 1e-4 && mini_above == 0 && mini_moved > 0
 
 	all := fwd_ok && adam_ok && moves_ok && mini_ok
-	check_headline(
+	check.headline(
 		"check sh       %s  |  %d of %d splats visible, %d clamped  |  colour max %.1e, d base %.1e, d SH %.1e (of %.1e), culled with a gradient %d  |  adam (degree 2) %.1e, above the degree moved %d, culled moved %d, moved %d  |  moves %s  |  adam-mini (degree 2, 2 steps) %.1e, v %.1e, above the degree moved %d, base colours moved %d",
 		"ok" if all else "MISMATCH", visible, n, clamped, col_err, gb_err, gr_err, gr_most, culled_bad, adam_err, above_moved, culled_moved, moved, "ok" if moves_ok else fmt.tprintf("%d off", move_bad),
 		mini_err, mini_v_err, mini_above, mini_moved,

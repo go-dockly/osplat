@@ -1,4 +1,4 @@
-package main
+package train
 
 // Brush's refine record on the GPU (0062, --recipe brush; cpu/brush.odin has
 // the definitions and cpu.brush_record_gather the reference). Each step the
@@ -11,13 +11,14 @@ package main
 //      (tb.drawn; Brush's vis_weight, from its rasteriser's visible)
 //   z  the most of its on-screen extent over the image's (max_screen_size)
 // for the live splats the view sees. A refine reads it and clears it
-// (train_refine_reset).
+// (refine_reset).
 
 import "core:fmt"
 
 import "vendor:wgpu"
+import "../gpu"
 
-TRAIN_REFINE_WGSL :: `
+REFINE_WGSL :: `
 struct Camera {
 	view: mat4x4<f32>,
 	proj: mat4x4<f32>,
@@ -69,7 +70,7 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
 }
 `
 
-Train_Refine :: struct {
+Refine :: struct {
 	n:       u32,
 	record:  wgpu.Buffer, // vec4 per splat
 	module:  wgpu.ShaderModule,
@@ -80,11 +81,11 @@ Train_Refine :: struct {
 }
 
 // On the step's buffers; turns the blend's refine weight on.
-train_refine_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu) -> (r: Train_Refine, ok: bool) {
+refine_init :: proc(g: ^gpu.Device, st: ^Step) -> (r: Refine, ok: bool) {
 	r.n = st.n
 	nn := u64(st.n)
 	r.record = wgpu.DeviceCreateBuffer(g.device, &{label = "refine record", usage = {.Storage, .CopyDst, .CopySrc}, size = max(nn, 1) * 16})
-	r.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_refine.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_REFINE_WGSL}})
+	r.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train_refine.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = REFINE_WGSL}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
 	}
@@ -97,9 +98,9 @@ train_refine_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu) -> (r: Train_Refine, ok:
 		return r, false
 	}
 	e := [6]wgpu.BindGroupEntry{
-		{binding = 0, buffer = st.tp.camera, size = size_of(Train_Camera)},
+		{binding = 0, buffer = st.tp.camera, size = size_of(Camera)},
 		{binding = 1, buffer = st.tp.culls, size = nn * 4},
-		{binding = 2, buffer = st.tp.splats, size = nn * TRAIN_SPLAT_BYTES},
+		{binding = 2, buffer = st.tp.splats, size = nn * SPLAT_BYTES},
 		{binding = 3, buffer = st.tb.refine_step, size = max(nn, 1) * 4},
 		{binding = 4, buffer = r.record, size = max(nn, 1) * 16},
 		{binding = 5, buffer = st.tb.drawn, size = max(nn, 1) * 4},
@@ -108,32 +109,32 @@ train_refine_init :: proc(g: ^Gpu, st: ^Train_Step_Gpu) -> (r: Train_Refine, ok:
 	r.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "refine", layout = r.bgl, entryCount = len(e), entries = &e[0]})
 	st.tb.refine_on = true
 	on := u32(1)
-	wgpu.QueueWriteBuffer(g.queue, st.tb.params, u64(offset_of(Train_Params, refine_on)), &on, 4)
+	wgpu.QueueWriteBuffer(g.queue, st.tb.params, u64(offset_of(Blend_Params, refine_on)), &on, 4)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	train_refine_reset(&r, enc)
-	submit_wait(g, enc)
+	refine_reset(&r, enc)
+	gpu.submit_wait(g, enc)
 	return r, true
 }
 
 // the record cleared: a refine took it
-train_refine_reset :: proc(r: ^Train_Refine, enc: wgpu.CommandEncoder) {
+refine_reset :: proc(r: ^Refine, enc: wgpu.CommandEncoder) {
 	wgpu.CommandEncoderClearBuffer(enc, r.record, 0, max(u64(r.n), 1) * 16)
 }
 
 // in the step's pass after the projection's backward
-train_refine_encode_gather :: proc(r: ^Train_Refine, pass: wgpu.ComputePassEncoder) {
-	nx, ny := dispatch_2d(r.n, 256)
+refine_encode_gather :: proc(r: ^Refine, pass: wgpu.ComputePassEncoder) {
+	nx, ny := gpu.dispatch_2d(r.n, 256)
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, r.group)
 	wgpu.ComputePassEncoderSetPipeline(pass, r.gather)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, nx, ny, 1)
 }
 
-train_refine_destroy :: proc(r: ^Train_Refine) {
+refine_destroy :: proc(r: ^Refine) {
 	if r.group != nil do wgpu.BindGroupRelease(r.group)
 	if r.gather != nil do wgpu.ComputePipelineRelease(r.gather)
 	if r.pl != nil do wgpu.PipelineLayoutRelease(r.pl)
 	if r.bgl != nil do wgpu.BindGroupLayoutRelease(r.bgl)
 	if r.module != nil do wgpu.ShaderModuleRelease(r.module)
-	release_buffer(r.record)
+	gpu.release_buffer(r.record)
 	r^ = {}
 }

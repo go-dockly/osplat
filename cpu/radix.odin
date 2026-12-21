@@ -1,6 +1,6 @@
 package cpu
 
-// CPU reference of the GPU radix sort (sort.odin): least significant digit
+// CPU reference of the GPU radix sort (render/sort.odin): least significant digit
 // first, 8 bits a pass, stable. Stable LSD radix sort has exactly one answer
 // for a given input, so the GPU's result can be compared with this one entry
 // for entry, not just checked for order.

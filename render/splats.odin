@@ -1,4 +1,4 @@
-package main
+package render
 
 // The splats on the GPU: one storage buffer of cpu.Packed_Splat (32 bytes
 // each), uploaded once. Until the project and draw passes exist (steps 3-5)
@@ -11,7 +11,9 @@ import "core:time"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
 
 // The WGSL view of cpu.Packed_Splat. pos is three f32 rather than a vec3,
 // whose 16-byte alignment would not match the packed 12 bytes.
@@ -62,7 +64,7 @@ Splats :: struct {
 }
 
 // `uniforms` is the frame's view_proj buffer (the grid's).
-splats_init :: proc(g: ^Gpu, data: []cpu.Packed_Splat, uniforms: wgpu.Buffer) -> (s: Splats, ok: bool) {
+splats_init :: proc(g: ^gpu.Device, data: []cpu.Packed_Splat, uniforms: wgpu.Buffer) -> (s: Splats, ok: bool) {
 	if len(data) == 0 do return s, false
 	s.count = u32(len(data))
 	s.bytes = u64(len(data) * size_of(cpu.Packed_Splat))
@@ -84,7 +86,7 @@ splats_init :: proc(g: ^Gpu, data: []cpu.Packed_Splat, uniforms: wgpu.Buffer) ->
 	// Wait for the copies so the time printed is the upload, not the queueing.
 	wgpu.QueueSubmit(g.queue, {})
 	wgpu.DevicePoll(g.device, true)
-	if print_setup do fmt.printfln("upload: %v MiB in %.0f ms", s.bytes >> 20, time.duration_milliseconds(time.tick_since(t0)))
+	if check.print_setup do fmt.printfln("upload: %v MiB in %.0f ms", s.bytes >> 20, time.duration_milliseconds(time.tick_since(t0)))
 
 	s.module = wgpu.DeviceCreateShaderModule(g.device, &{
 		label = "points.wgsl",

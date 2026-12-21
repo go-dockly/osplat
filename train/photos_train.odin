@@ -1,14 +1,14 @@
-package main
+package train
 
 // --colmap DIR --train N (N > 0) --export OUT: the capture trained on the
 // photos (stage 6, next step 3). Every splat of the file draws; those inside
-// --cut train and the rest stay frozen (train_fit_freeze: Adam skips them),
+// --cut train and the rest stay frozen (fit_freeze: Adam skips them),
 // so the neighbours the photos see still cover and colour them. Only the
 // splats inside the cut are written, with base colour only (sandtable draws
 // no SH). Which splats train is fixed at the start: one that moves out of
 // the cut still trains and is still written.
 //
-// The photos are photos.odin's: every 8th by name held out, the badly posed
+// The photos are train/photos.odin's: every 8th by name held out, the badly posed
 // left out, the rest trained on, one a step, shuffled every round. All of
 // them are decoded once, in threads, at the training size as 8-bit RGB (a
 // 4K JPEG takes about as long to decode and scale as a step); a step turns
@@ -31,7 +31,7 @@ package main
 // whether training fits the scene or each photo.
 //
 // --photo-exposure: each training photo's gain and offset per channel,
-// fitted every step it is drawn to the render (train_fit_set_exposure) and
+// fitted every step it is drawn to the render (fit_set_exposure) and
 // used relative to the photos' mean, so the splats need not bend to one
 // photo's brightness but still carry what the photos share. The held-out and
 // training-photo scores use none: sandtable draws without one. The log gives
@@ -61,7 +61,9 @@ import "core:time"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../gpu"
+import "../render"
 
 PHOTO_LR_POSITION_START :: 1.6e-5 // times the cameras' radius
 PHOTO_LR_POSITION_END :: 1.6e-6
@@ -135,23 +137,23 @@ photo_cache_load :: proc(ps: ^Photo_Set, list: []int, rgb: [][]u8) -> bool {
 // The step's splats against the photos in idx. masks (per image, nil for
 // none): the cut's pixels.
 @(private = "file")
-photo_score :: proc(g: ^Gpu, st: ^Train_Step_Gpu, ps: ^Photo_Set, idx: []int, rgb: [][]u8, masks: [][]u8, extent: f32) -> (sc: Photo_Score) {
+photo_score :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, idx: []int, rgb: [][]u8, masks: [][]u8, extent: f32) -> (sc: Photo_Score) {
 	px := int(st.w * st.h)
 	size := u64(px) * 16 + 16
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo score readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	img := make([][3]f64, px)
 	tgt := make([][3]f64, px)
 	defer delete(img)
 	defer delete(tgt)
 	for i in idx {
-		train_project_set_camera(g, &st.tp, photo_camera(ps, i, extent))
+		project_set_camera(g, &st.tp, photo_camera(ps, i, extent))
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_step_encode(st, enc, nil, true)
+		step_encode(st, enc, nil, true)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, rb, 0, u64(px) * 16)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.pair_args, 0, rb, u64(px) * 16, 16)
-		submit_wait(g, enc)
-		if !map_wait(g, rb, size) do continue
+		gpu.submit_wait(g, enc)
+		if !gpu.map_wait(g, rb, size) do continue
 		bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
 		a := ([^][4]f32)(&bytes[0])[:px]
 		sc.pairs = max(sc.pairs, int(([^]u32)(&bytes[px * 16])[2]))
@@ -197,7 +199,7 @@ checkpoint_path :: proc(export: string, s: int) -> string {
 	return fmt.tprintf("%s_%d%s", export[:len(export) - len(ext)], s, ext)
 }
 
-photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1, sh_degree := 0, recipe := cpu.Recipe.Mcmc, min_scale_factor: f64 = 0, bake_repair := 0, all_photos := false, capture := "", lod := Lod_Options{}) -> bool {
+photo_train :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, steps: int, cut: cpu.Cut, export: string, lr_scale: f64 = 1, exposure := false, bake_path := "", max_splats := 0, opacity_reg: f64 = -1, noise_lr: f64 = -1, sh_degree := 0, recipe := cpu.Recipe.Mcmc, min_scale_factor: f64 = 0, bake_repair := 0, all_photos := false, capture := "", lod := Lod_Options{}) -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -287,9 +289,9 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		fmt.printfln("photos: --all-photos: all %d good photos train; the %d \"held out\" below train too, so their scores are not held out", len(used), len(held))
 	}
 
-	params := make([]Train_Splat_32, n)
+	params := make([]Splat_32, n)
 	defer delete(params)
-	for s, i in splats do params[i] = train_splat_32(cpu.train_splat_from_packed(s))
+	for s, i in splats do params[i] = splat_32(cpu.train_splat_from_packed(s))
 	// 0073: a capture from a .ply trains from its f32 fields and its SH, not
 	// from the viewer's 32-byte packing (8-bit colour and opacity, 16-bit
 	// scale and rotation, no SH)
@@ -305,7 +307,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			fmt.eprintfln("photos: %s holds %d splats, %d loaded: training from the packed copy", capture, len(c.splats), live)
 			cpu.train_capture_destroy(&c)
 		} else {
-			for s, i in c.splats do params[i] = train_splat_32(s)
+			for s, i in c.splats do params[i] = splat_32(s)
 			cap_sh, cap_degree = c.rest, c.degree
 			delete(c.splats)
 			fmt.printfln(
@@ -318,7 +320,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	// the slots past the live: never drawn, until a refine copies a splat there
 	for i in live ..< n do params[i] = {rot = {0, 0, 0, 1}, opacity_logit = PHOTO_FROZEN_LOGIT}
 	if bake_path != "" && !photo_bake_sh(&ps, bake_path, extent, params) do return false
-	bg8 := BACKGROUND
+	bg8 := render.BACKGROUND
 	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
 	w, h := u32(ps.w), u32(ps.h)
 	px := int(w * h)
@@ -333,21 +335,21 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		fmt.printfln("photos: tile pairs: capacity %d (%d per splat of the cap, binding limit %d)", capacity, PHOTO_MCMC_PAIRS_PER_SPLAT, limit)
 	} else {
 		t0 := time.tick_now()
-		st0 := train_step_init(g, u32(n), w, h) or_return
-		defer train_step_destroy(&st0)
+		st0 := step_init(g, u32(n), w, h) or_return
+		defer step_destroy(&st0)
 		wgpu.QueueWriteBuffer(g.queue, st0.tp.params, 0, raw_data(params), uint(n * 64))
-		train_blend_set(g, &st0.tb, bg, cpu.ALPHA_MAX_TRAIN)
+		blend_set(g, &st0.tb, bg, cpu.ALPHA_MAX_TRAIN)
 		prb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo pairs", usage = {.MapRead, .CopyDst}, size = u64(len(all)) * 16})
-		defer release_buffer(prb)
+		defer gpu.release_buffer(prb)
 		for i, k in all {
-			train_project_set_camera(g, &st0.tp, photo_camera(&ps, i, extent))
+			project_set_camera(g, &st0.tp, photo_camera(&ps, i, extent))
 			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-			train_step_encode(&st0, enc, nil, true)
+			step_encode(&st0, enc, nil, true)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, st0.pair_args, 0, prb, u64(k) * 16, 16)
-			submit_wait(g, enc, true)
+			gpu.submit_wait(g, enc, true)
 		}
 		most := 0
-		if !map_wait(g, prb, u64(len(all)) * 16) do return false
+		if !gpu.map_wait(g, prb, u64(len(all)) * 16) do return false
 		pa := wgpu.BufferGetConstMappedRangeSlice(prb, 0, uint(len(all)) * 4, u32)
 		for k in 0 ..< len(all) do most = max(most, int(pa[k * 4 + 2]))
 		wgpu.BufferUnmap(prb)
@@ -356,14 +358,14 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		fmt.printfln("photos: at most %d tile pairs a photo; capacity %d (%.2fx, binding limit %d); %.1f s", most, capacity, PHOTO_PAIRS_HEADROOM, limit, time.duration_seconds(time.tick_since(t0)))
 	}
 
-	st := train_step_init(g, u32(n), w, h, capacity) or_return
-	defer train_step_destroy(&st)
+	st := step_init(g, u32(n), w, h, capacity) or_return
+	defer step_destroy(&st)
 	st.tp.live = u32(live)
-	train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+	blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 	// 0059: SH beside the colour, baked into it at the end
-	shs: Train_Sh
+	shs: Sh
 	if sh_degree > 0 {
-		shs = train_sh_init(g, &st.tp, sh_degree) or_return
+		shs = sh_init(g, &st.tp, sh_degree) or_return
 		st.sh = &shs
 		if cap_sh != nil {
 			// 0073: the capture's SH as the start, up to --sh-degree
@@ -372,15 +374,15 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			wgpu.QueueWriteBuffer(g.queue, shs.sh, 0, raw_data(cap_sh), uint(len(cap_sh) * 4))
 		}
 	}
-	defer if sh_degree > 0 do train_sh_destroy(&shs) // 0068: st.sh is nil during the bake repair
+	defer if sh_degree > 0 do sh_destroy(&shs) // 0068: st.sh is nil during the bake repair
 	// 0062, --recipe brush: Brush's refine record, logged at the refine lines
 	// (its refine, which acts on it, is 0063)
-	rfr: Train_Refine
+	rfr: Refine
 	if mcmc && recipe == .Brush {
-		rfr = train_refine_init(g, &st) or_return
+		rfr = refine_init(g, &st) or_return
 		st.refine = &rfr
 	}
-	defer if st.refine != nil do train_refine_destroy(&rfr)
+	defer if st.refine != nil do refine_destroy(&rfr)
 
 	// the cut's pixels in each held-out photo: frozen splats transparent
 	masks: [][]u8
@@ -395,15 +397,15 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(mp), uint(n * 64))
 		masks = make([][]u8, len(m.images))
 		rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo cover readback", usage = {.MapRead, .CopyDst}, size = u64(px) * 16})
-		defer release_buffer(rb)
+		defer gpu.release_buffer(rb)
 		cover: f64
 		for i in held {
-			train_project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
+			project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
 			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-			train_step_encode(&st, enc, nil, true)
+			step_encode(&st, enc, nil, true)
 			wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tb.image, 0, rb, 0, u64(px) * 16)
-			submit_wait(g, enc)
-			if !map_wait(g, rb, u64(px) * 16) do return false
+			gpu.submit_wait(g, enc)
+			if !gpu.map_wait(g, rb, u64(px) * 16) do return false
 			a := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(px), [4]f32)
 			mk := make([]u8, px)
 			c := 0
@@ -449,17 +451,17 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	}
 
 	// the parameters back; the cut's written to export
-	write :: proc(g: ^Gpu, st: ^Train_Step_Gpu, frozen: []bool, n_train: int, export: string) -> bool {
+	write :: proc(g: ^gpu.Device, st: ^Step, frozen: []bool, n_train: int, export: string) -> bool {
 		n := int(st.tp.live)
 		size := u64(n) * 64
 		rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo params readback", usage = {.MapRead, .CopyDst}, size = size})
-		defer release_buffer(rb)
+		defer gpu.release_buffer(rb)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, 0, size)
-		submit_wait(g, enc)
-		if !map_wait(g, rb, size) do return false
-		all := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(n), Train_Splat_32)
-		out := make([]Train_Splat_32, min(n_train, n))
+		gpu.submit_wait(g, enc)
+		if !gpu.map_wait(g, rb, size) do return false
+		all := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(n), Splat_32)
+		out := make([]Splat_32, min(n_train, n))
 		defer delete(out)
 		j := 0
 		for p, k in all do if !frozen[k] && p.opacity_logit > cpu.BRUSH_FREE_LOGIT + 1 { // 0063: not a free slot
@@ -511,7 +513,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	mini := brush && st.sh != nil
 	if mini {
 		adam.lr_colour = 0
-		train_sh_set_mini(st.sh, cpu.BRUSH_LR_COEFFS_DC * lr_scale)
+		sh_set_mini(st.sh, cpu.BRUSH_LR_COEFFS_DC * lr_scale)
 	}
 	adam.lr_log_scale *= lr_scale
 	adam.lr_rotation *= lr_scale
@@ -524,8 +526,8 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		lr1 = cpu.brush_lr_position(steps, steps, median_size) * lr_scale // at today's size; it follows the box
 	}
 	adam.lr_position = lr0
-	f := train_fit_init(g, &st, adam, len(m.images) if exposure else 0) or_return
-	defer train_fit_destroy(&f)
+	f := fit_init(g, &st, adam, len(m.images) if exposure else 0) or_return
+	defer fit_destroy(&f)
 	f.live = u32(live)
 	if mcmc {
 		f.mcmc = cpu.mcmc_default(radius, 17)
@@ -542,11 +544,11 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		if opacity_reg >= 0 do f.mcmc.opacity_reg = opacity_reg
 		if noise_lr >= 0 do f.mcmc.noise_lr = noise_lr
 	}
-	train_fit_freeze(g, &f, frozen)
+	fit_freeze(g, &f, frozen)
 	{
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_fit_reset(enc, &f)
-		submit_wait(g, enc)
+		fit_reset(enc, &f)
+		gpu.submit_wait(g, enc)
 	}
 	fmt.printfln(
 		"train: %d steps on %d photos, cameras' radius %.2f m, rates x%.3g: position %.2e to %.2e, log scale %.1e, rotation %.1e, opacity %.1e, colour %.1e; scores every %d steps, with %s written; %s at the end",
@@ -558,13 +560,13 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	defer delete(seen)
 	erb: wgpu.Buffer
 	if exposure do erb = wgpu.DeviceCreateBuffer(g.device, &{label = "photo exposure readback", usage = {.MapRead, .CopyDst}, size = u64(f.slots) * 32})
-	defer if erb != nil do release_buffer(erb)
+	defer if erb != nil do gpu.release_buffer(erb)
 	// the spread of the photos' exposures so far: mean gain and offset over the channels
-	exposure_line :: proc(g: ^Gpu, f: ^Train_Fit, erb: wgpu.Buffer, seen: []bool) {
+	exposure_line :: proc(g: ^gpu.Device, f: ^Fit, erb: wgpu.Buffer, seen: []bool) {
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.exposure, 0, erb, 0, u64(f.slots) * 32)
-		submit_wait(g, enc)
-		if !map_wait(g, erb, u64(f.slots) * 32) do return
+		gpu.submit_wait(g, enc)
+		if !gpu.map_wait(g, erb, u64(f.slots) * 32) do return
 		e := wgpu.BufferGetConstMappedRangeSlice(erb, 0, uint(f.slots), [2][4]f32)
 		gains, offs: [dynamic]f64
 		defer delete(gains)
@@ -593,7 +595,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	log_every := max(50, steps / 30)
 	lsize := u64(log_every) * 20
 	lrb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo train log", usage = {.MapRead, .CopyDst}, size = lsize})
-	defer release_buffer(lrb)
+	defer gpu.release_buffer(lrb)
 	rng := rand.create(11)
 	context.random_generator = rand.default_random_generator(&rng)
 	order := slice.clone(used[:])
@@ -631,8 +633,8 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	defer delete(step_photo)
 	nf_last: cpu.Nonfinite
 	nf_reported := false
-	nonfinite_log :: proc(g: ^Gpu, f: ^Train_Fit, ps: ^Photo_Set, step_photo: []i32, extent: f32, last: ^cpu.Nonfinite, reported: ^bool, final: bool) {
-		nf, ok := train_fit_nonfinite(g, f)
+	nonfinite_log :: proc(g: ^gpu.Device, f: ^Fit, ps: ^Photo_Set, step_photo: []i32, extent: f32, last: ^cpu.Nonfinite, reported: ^bool, final: bool) {
+		nf, ok := fit_nonfinite(g, f)
 		if !ok do return
 		if nf.skips != last.skips || nf.made != last.made {
 			parts := cpu.NONFINITE_PARTS
@@ -676,26 +678,26 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			f.mcmc.noise_clamp = median_size // the box after the last refine
 		}
 		wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
-		train_project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
-		if brush do train_blend_set(g, &st.tb, cpu.brush_background(bg_gen), cpu.ALPHA_MAX_TRAIN)
-		train_fit_set_step(g, &f, s + 1)
+		project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
+		if brush do blend_set(g, &st.tb, cpu.brush_background(bg_gen), cpu.ALPHA_MAX_TRAIN)
+		fit_set_step(g, &f, s + 1)
 		if st.sh != nil {
 			// Brush: every band from step 1, at its own rate
 			// a capture's own SH draws at its degree from step 1 (0073)
 			deg := sh_degree if brush else max(cpu.sh_train_degree_at(sh_degree, s + 1), min(sh_degree, cap_degree if cap_sh != nil else 0))
 			lr_sh := cpu.brush_lr_sh_rest() * lr_scale if brush else f.adam_cfg.lr_colour * cpu.SH_TRAIN_LR_SHARE
-			train_sh_set_step(g, st.sh, st.tp.live, deg, lr_sh, f.adam_cfg, s + 1, f.mcmc.visible_only)
+			sh_set_step(g, st.sh, st.tp.live, deg, lr_sh, f.adam_cfg, s + 1, f.mcmc.visible_only)
 		}
 		if exposure {
-			train_fit_set_exposure(g, &f, i + 1)
+			fit_set_exposure(g, &f, i + 1)
 			seen[i] = true
 		}
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_step_encode(&st, enc, &f)
+		step_encode(&st, enc, &f)
 		r := u64(s % log_every)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, f.loss_out, 0, lrb, r * 4, 4)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.pair_args, 0, lrb, u64(log_every) * 4 + r * 16, 16)
-		submit_wait(g, enc)
+		gpu.submit_wait(g, enc)
 		// the next photo while the GPU runs this step
 		if (s + 1) % len(order) == 0 do rand.shuffle(order)
 		if s + 1 < steps do photo_to_target(rgb[order[(s + 1) % len(order)]], tgt)
@@ -703,7 +705,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 
 		if (s + 1) % log_every == 0 || s == steps - 1 {
 			k := int(r) + 1
-			if map_wait(g, lrb, lsize) {
+			if gpu.map_wait(g, lrb, lsize) {
 				ls := wgpu.BufferGetConstMappedRangeSlice(lrb, 0, uint(log_every) * 5, u32)
 				sum: f64
 				most := 0
@@ -732,7 +734,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 				if floor_on && !fl.taken do fmt.printfln("train:   3D filter: at step %d the floor is folded in for good (from %.0f%% of the run it is not taken again)", s + 1, 100 * cpu.BRUSH_FLOOR_UNTIL)
 				floor_on = fl.taken
 			}
-			if st.sh != nil do train_sh_apply_moves(g, st.sh, &sh_moves, st.tp.live)
+			if st.sh != nil do sh_apply_moves(g, st.sh, &sh_moves, st.tp.live)
 			box_centre, box_extent, median_size = photo_brush_box(g, &st, &bref) or_return
 			bref_ms += 1000 * time.duration_seconds(time.tick_since(tr))
 			brefines += 1
@@ -766,11 +768,11 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 				// the record since the last refine, before the refine moves splats
 				if (refines + 1) % PHOTO_REFINE_LOG_EVERY == 0 do photo_record_line(g, st.refine, int(st.tp.live)) or_return
 				renc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-				train_refine_reset(st.refine, renc)
-				submit_wait(g, renc)
+				refine_reset(st.refine, renc)
+				gpu.submit_wait(g, renc)
 			}
 			rs := photo_refine(g, &st, &f, refine_gen, &sh_moves if st.sh != nil else nil, &median_size if brush else nil) or_return
-			if st.sh != nil do train_sh_apply_moves(g, st.sh, &sh_moves, st.tp.live)
+			if st.sh != nil do sh_apply_moves(g, st.sh, &sh_moves, st.tp.live)
 			refine_ms += 1000 * time.duration_seconds(time.tick_since(tr))
 			refines += 1
 			cpu.refine_stats_add(&rsum, rs)
@@ -800,7 +802,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		}
 		if exposure && ((s + 1) % PHOTO_SCORE_EVERY == 0 || s == steps - 1) do exposure_line(g, &f, erb, seen)
 		if (s + 1) % PHOTO_SCORE_EVERY == 0 && s + 1 < steps {
-			if brush do train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN) // scored on the viewer's background, as before
+			if brush do blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN) // scored on the viewer's background, as before
 			sc := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
 			tc := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
 			report(fmt.tprintf("step %d", s + 1), sc, tc, &before, &tbefore, masks != nil)
@@ -808,7 +810,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		}
 	}
 	secs := time.duration_seconds(time.tick_since(t1))
-	if brush do train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+	if brush do blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 	after := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
 	tafter := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
 	report("after ", after, tafter, &before, &tbefore, masks != nil)
@@ -853,7 +855,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			for k in bref.free do is_free[k] = true
 			recs := make([]cpu.Record, nl)
 			defer delete(recs)
-			read_rows(g, st.tp.params, recs) or_return
+			gpu.read_rows(g, st.tp.params, recs) or_return
 			slots := make([dynamic]int, 0, splats_now)
 			defer delete(slots)
 			for i in 0 ..< nl do if !is_free[i] do append(&slots, i)
@@ -887,7 +889,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			)
 			kept := photo_lod_cut(g, &st, &f, &bref, keep) or_return
 			box_centre, box_extent, median_size = photo_brush_box(g, &st, &bref) or_return
-			train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+			blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 			cs := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
 			tcs := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
 			report(fmt.tprintf("lod %d cut", level), cs, tcs, &full, &tfull, masks != nil)
@@ -902,22 +904,22 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 				i := order[s % len(order)]
 				photo_to_target(rgb[i], tgt)
 				wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
-				train_project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
-				train_blend_set(g, &st.tb, cpu.brush_background(bg_gen), cpu.ALPHA_MAX_TRAIN)
+				project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
+				blend_set(g, &st.tb, cpu.brush_background(bg_gen), cpu.ALPHA_MAX_TRAIN)
 				f.adam_cfg.lr_position = cpu.brush_lr_position(r + 1, steps, median_size) * lr_scale
 				f.mcmc.noise_clamp = median_size
-				train_fit_set_step(g, &f, r + 1)
-				if st.sh != nil do train_sh_set_step(g, st.sh, st.tp.live, sh_degree, cpu.brush_lr_sh_rest() * lr_scale, f.adam_cfg, r + 1, f.mcmc.visible_only)
-				if exposure do train_fit_set_exposure(g, &f, i + 1)
+				fit_set_step(g, &f, r + 1)
+				if st.sh != nil do sh_set_step(g, st.sh, st.tp.live, sh_degree, cpu.brush_lr_sh_rest() * lr_scale, f.adam_cfg, r + 1, f.mcmc.visible_only)
+				if exposure do fit_set_exposure(g, &f, i + 1)
 				re := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-				train_step_encode(&st, re, &f)
+				step_encode(&st, re, &f)
 				lr := u64(r % log_every)
 				wgpu.CommandEncoderCopyBufferToBuffer(re, f.loss_out, 0, lrb, lr * 4, 4)
-				submit_wait(g, re)
+				gpu.submit_wait(g, re)
 				if (s + 1) % len(order) == 0 do rand.shuffle(order)
 				if (r + 1) % log_every == 0 || r == lod.refine_steps - 1 {
 					nk := int(lr) + 1
-					if map_wait(g, lrb, lsize) {
+					if gpu.map_wait(g, lrb, lsize) {
 						ls := wgpu.BufferGetConstMappedRangeSlice(lrb, 0, uint(nk), f32)
 						sum: f64
 						for x in ls do sum += f64(x)
@@ -930,7 +932,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 					cpu.refine_moves_clear(&sh_moves)
 					fl: Floor_Stats
 					bs := photo_brush_refine(g, &st, &f, &bref, s, steps, box_centre, box_extent, refine_gen, &sh_moves if st.sh != nil else nil, &floors, floor_factor, &fl, cap) or_return
-					if st.sh != nil do train_sh_apply_moves(g, st.sh, &sh_moves, st.tp.live)
+					if st.sh != nil do sh_apply_moves(g, st.sh, &sh_moves, st.tp.live)
 					box_centre, box_extent, median_size = photo_brush_box(g, &st, &bref) or_return
 					rr_n += 1
 					rr_sum.pruned += bs.pruned
@@ -944,7 +946,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 				"train: lod %d repair: %d refines: pruned %d, replaced %d, oversized split %d, grown %d (none: growth stops with the run)  |  %d splats now (cut to %d%s)",
 				level, rr_n, rr_sum.pruned, rr_sum.replaced, rr_sum.oversized, rr_sum.grown, rr_sum.splats, kept, ", held there" if cap > 0 else "",
 			)
-			train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+			blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 			after = photo_score(g, &st, &ps, held[:], rgb, masks, extent)
 			tafter = photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
 			report(fmt.tprintf("lod %d repaired", level), after, tafter, &full, &tfull, masks != nil)
@@ -957,12 +959,12 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		nl := int(st.tp.live)
 		size := u64(nl) * 64
 		prb := wgpu.DeviceCreateBuffer(g.device, &{label = "bake params readback", usage = {.MapRead, .CopyDst}, size = size})
-		defer release_buffer(prb)
+		defer gpu.release_buffer(prb)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, prb, 0, size)
-		submit_wait(g, enc)
-		if !map_wait(g, prb, size) do return false
-		pr := slice.clone(wgpu.BufferGetConstMappedRangeSlice(prb, 0, uint(nl), Train_Splat_32))
+		gpu.submit_wait(g, enc)
+		if !gpu.map_wait(g, prb, size) do return false
+		pr := slice.clone(wgpu.BufferGetConstMappedRangeSlice(prb, 0, uint(nl), Splat_32))
 		defer delete(pr)
 		wgpu.BufferUnmap(prb)
 		cams: [dynamic]cpu.Project_Camera
@@ -974,9 +976,9 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			if k % every == 0 do append(&cams, photo_camera(&ps, i, extent))
 			k += 1
 		}
-		if !train_sh_bake(g, st.sh, pr, cams[:], sh_degree) do return false
+		if !sh_bake(g, st.sh, pr, cams[:], sh_degree) do return false
 		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(pr), uint(size))
-		train_sh_set_step(g, st.sh, st.tp.live, 0, 0, f.adam_cfg, steps, false)
+		sh_set_step(g, st.sh, st.tp.live, 0, 0, f.adam_cfg, steps, false)
 		baked := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
 		tbaked := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
 		report("baked ", baked, tbaked, &before, &tbefore, masks != nil)
@@ -1001,19 +1003,19 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 				i := order[s % len(order)]
 				photo_to_target(rgb[i], tgt)
 				wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
-				train_project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
-				if brush do train_blend_set(g, &st.tb, cpu.brush_background(bg_gen), cpu.ALPHA_MAX_TRAIN)
-				train_fit_set_step(g, &f, s + 1)
-				if exposure do train_fit_set_exposure(g, &f, i + 1)
+				project_set_camera(g, &st.tp, photo_camera(&ps, i, extent))
+				if brush do blend_set(g, &st.tb, cpu.brush_background(bg_gen), cpu.ALPHA_MAX_TRAIN)
+				fit_set_step(g, &f, s + 1)
+				if exposure do fit_set_exposure(g, &f, i + 1)
 				re := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-				train_step_encode(&st, re, &f)
+				step_encode(&st, re, &f)
 				r := u64(rr % log_every)
 				wgpu.CommandEncoderCopyBufferToBuffer(re, f.loss_out, 0, lrb, r * 4, 4)
-				submit_wait(g, re)
+				gpu.submit_wait(g, re)
 				if (s + 1) % len(order) == 0 do rand.shuffle(order)
 				if (rr + 1) % log_every == 0 || rr == bake_repair - 1 {
 					nk := int(r) + 1
-					if map_wait(g, lrb, lsize) {
+					if gpu.map_wait(g, lrb, lsize) {
 						ls := wgpu.BufferGetConstMappedRangeSlice(lrb, 0, uint(nk), f32)
 						sum: f64
 						for x in ls do sum += f64(x)
@@ -1023,7 +1025,7 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 					}
 				}
 			}
-			if brush do train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+			if brush do blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 			rep := photo_score(g, &st, &ps, held[:], rgb, masks, extent)
 			trep := photo_score(g, &st, &ps, probe[:], rgb, nil, extent)
 			report("repair", rep, trep, &before, &tbefore, masks != nil)
@@ -1041,14 +1043,14 @@ photo_train :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 // share of the live seen since the last refine, the weight's quantiles over
 // those, how many pass Brush's growth threshold (and the quarter of them it
 // would grow), and how many are wider than half the image
-photo_record_line :: proc(g: ^Gpu, r: ^Train_Refine, live: int) -> bool {
+photo_record_line :: proc(g: ^gpu.Device, r: ^Refine, live: int) -> bool {
 	size := u64(max(live, 1)) * 16
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "record readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, r.record, 0, rb, 0, size)
-	submit_wait(g, enc)
-	if !map_wait(g, rb, size) do return false
+	gpu.submit_wait(g, enc)
+	if !gpu.map_wait(g, rb, size) do return false
 	rec := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(live), [4]f32)
 	w := make([dynamic]f32, 0, live)
 	defer delete(w)
@@ -1073,7 +1075,7 @@ photo_record_line :: proc(g: ^Gpu, r: ^Train_Refine, live: int) -> bool {
 // room for a child per splat (at most the cap), written back; the record
 // cleared. The live count follows.
 @(private = "file")
-photo_brush_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, br: ^cpu.Brush_Refine, iter, steps: int, box_centre, box_extent: [3]f64, gen: rand.Generator, moves: ^cpu.Refine_Moves, floors: ^cpu.Floor_Cameras, floor_factor: f64, fl: ^Floor_Stats, cap := 0) -> (bs: cpu.Brush_Refine_Stats, ok: bool) {
+photo_brush_refine :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, br: ^cpu.Brush_Refine, iter, steps: int, box_centre, box_extent: [3]f64, gen: rand.Generator, moves: ^cpu.Refine_Moves, floors: ^cpu.Floor_Cameras, floor_factor: f64, fl: ^Floor_Stats, cap := 0) -> (bs: cpu.Brush_Refine_Stats, ok: bool) {
 	live := int(st.tp.live)
 	n := int(st.n)
 	if cap > 0 do n = min(n, max(cap, live)) // 0075, --lod-splats: the count held
@@ -1085,14 +1087,14 @@ photo_brush_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, br: ^cpu
 	srcs := [3]wgpu.Buffer{st.tp.params, f.m, f.v}
 	for b, k in srcs {
 		into := ([][]cpu.Record{p, m, v})[k]
-		read_rows(g, b, into[:live]) or_return
+		gpu.read_rows(g, b, into[:live]) or_return
 	}
 	rec := make([][4]f32, live)
 	defer delete(rec)
-	read_rows(g, st.refine.record, rec) or_return
+	gpu.read_rows(g, st.refine.record, rec) or_return
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	train_refine_reset(st.refine, enc)
-	submit_wait(g, enc)
+	refine_reset(st.refine, enc)
+	gpu.submit_wait(g, enc)
 	// 0067: Brush refines the splats with the floor folded in, then takes it
 	// again from where they are now (to 90% of the run)
 	for &r in p[:live] do cpu.brush_floor_fold(&r)
@@ -1174,33 +1176,18 @@ photo_floors :: proc(fc: ^cpu.Floor_Cameras, p: []cpu.Record, free: []int, facto
 	return {taken = true, q10 = q(fv[:], 0.1), q50 = q(fv[:], 0.5), q90 = q(fv[:], 0.9), widened = f64(widened) / f64(max(len(fv), 1)), thinned = f64(thinned) / f64(max(len(fv), 1)), ms = 1000 * time.duration_seconds(time.tick_since(t0))}
 }
 
-// the first len(into) rows of a buffer, read back
-read_rows :: proc(g: ^Gpu, b: wgpu.Buffer, into: $T/[]$E) -> bool {
-	size := u64(len(into) * size_of(E))
-	if size == 0 do return true
-	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "rows readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
-	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, b, 0, rb, 0, size)
-	submit_wait(g, enc)
-	if !map_wait(g, rb, size) do return false
-	copy(into, wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(len(into)), E))
-	wgpu.BufferUnmap(rb)
-	return true
-}
-
 // 0063: Brush's box again after a refine, over the splats (not the free
 // slots): centre, half sides and the median size
 @(private = "file")
-photo_brush_box :: proc(g: ^Gpu, st: ^Train_Step_Gpu, br: ^cpu.Brush_Refine) -> (centre, extent: [3]f64, median: f64, ok: bool) {
+photo_brush_box :: proc(g: ^gpu.Device, st: ^Step, br: ^cpu.Brush_Refine) -> (centre, extent: [3]f64, median: f64, ok: bool) {
 	live := int(st.tp.live)
 	size := u64(live) * 64
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "brush box readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, 0, size)
-	submit_wait(g, enc)
-	if !map_wait(g, rb, size) do return
+	gpu.submit_wait(g, enc)
+	if !gpu.map_wait(g, rb, size) do return
 	ps := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(live), cpu.Record)
 	free := make([]bool, live)
 	defer delete(free)
@@ -1217,19 +1204,19 @@ photo_brush_box :: proc(g: ^Gpu, st: ^Train_Step_Gpu, br: ^cpu.Brush_Refine) -> 
 // and Adam's moments read back, with room for the 5% it adds, refined and
 // written back; the live count follows.
 @(private = "file")
-photo_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, gen: rand.Generator, moves: ^cpu.Refine_Moves = nil, median_size: ^f64 = nil) -> (rs: cpu.Refine_Stats, ok: bool) {
+photo_refine :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, gen: rand.Generator, moves: ^cpu.Refine_Moves = nil, median_size: ^f64 = nil) -> (rs: cpu.Refine_Stats, ok: bool) {
 	live := int(st.tp.live)
 	n := int(st.n)
 	k := min(n, live + live / 20 + 2) // the live and all a refine adds
 	size := u64(k) * 64
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "refine readback", usage = {.MapRead, .CopyDst}, size = 3 * size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, 0, size)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, f.m, 0, rb, size, size)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, f.v, 0, rb, 2 * size, size)
-	submit_wait(g, enc)
-	if !map_wait(g, rb, 3 * size) do return rs, false
+	gpu.submit_wait(g, enc)
+	if !gpu.map_wait(g, rb, 3 * size) do return rs, false
 	all := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(3 * k), cpu.Record)
 	recs := slice.clone(all)
 	defer delete(recs)
@@ -1253,13 +1240,13 @@ photo_refine :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, gen: rand.Gene
 	return rs, true
 }
 
-// 0075: Brush's sensitivity score of the live splats (train_lod.odin): one
+// 0075: Brush's sensitivity score of the live splats (train/lod.odin): one
 // step a training photo, plain L1 (the loss's lambda 0), no exposure, the
 // background black, no Adam, the refine record left alone
 @(private = "file")
-photo_lod_scores :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, ps: ^Photo_Set, used: []int, rgb: [][]u8, extent: f32, tgt: [][4]f32) -> (scores: []f32, ok: bool) {
-	l := train_lod_init(g, st, st.tp.live) or_return
-	defer train_lod_destroy(&l)
+photo_lod_scores :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, ps: ^Photo_Set, used: []int, rgb: [][]u8, extent: f32, tgt: [][4]f32) -> (scores: []f32, ok: bool) {
+	l := lod_init(g, st, st.tp.live) or_return
+	defer lod_destroy(&l)
 	lambda, slot := f.lp.lambda, f.lp.exp_slot
 	refine := st.refine
 	f.lp.lambda, f.lp.exp_slot = 0, 0
@@ -1270,30 +1257,30 @@ photo_lod_scores :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, ps: ^Photo
 		wgpu.QueueWriteBuffer(g.queue, f.loss_params, 0, &f.lp, size_of(f.lp))
 		st.refine = refine
 	}
-	train_blend_set(g, &st.tb, {0, 0, 0}, cpu.ALPHA_MAX_TRAIN)
+	blend_set(g, &st.tb, {0, 0, 0}, cpu.ALPHA_MAX_TRAIN)
 	px := int(st.w * st.h)
 	for i in used {
 		photo_to_target(rgb[i], tgt)
 		wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
-		train_project_set_camera(g, &st.tp, photo_camera(ps, i, extent))
+		project_set_camera(g, &st.tp, photo_camera(ps, i, extent))
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_step_encode(st, enc, f, adam = false)
-		train_lod_encode_accumulate(&l, enc)
-		submit_wait(g, enc)
+		step_encode(st, enc, f, adam = false)
+		lod_encode_accumulate(&l, enc)
+		gpu.submit_wait(g, enc)
 	}
-	return train_lod_read_scores(g, &l)
+	return lod_read_scores(g, &l)
 }
 
 // 0075: the live splats compacted to those keep marks, in their order, with
 // their SH; Adam's moments (and the SH's) cleared, the refine record cleared,
 // no free slot left: a new trainer on the kept, as Brush's after its cut
 @(private = "file")
-photo_lod_cut :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, br: ^cpu.Brush_Refine, keep: []bool) -> (kept: int, ok: bool) {
+photo_lod_cut :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, br: ^cpu.Brush_Refine, keep: []bool) -> (kept: int, ok: bool) {
 	live := int(st.tp.live)
 	assert(len(keep) == live)
-	p := make([]Train_Splat_32, live)
+	p := make([]Splat_32, live)
 	defer delete(p)
-	read_rows(g, st.tp.params, p) or_return
+	gpu.read_rows(g, st.tp.params, p) or_return
 	for i in 0 ..< live do if keep[i] {
 		p[kept] = p[i]
 		kept += 1
@@ -1303,7 +1290,7 @@ photo_lod_cut :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, br: ^cpu.Brus
 	if st.sh != nil {
 		sh := make([]f32, live * FL)
 		defer delete(sh)
-		read_rows(g, st.sh.sh, sh) or_return
+		gpu.read_rows(g, st.sh.sh, sh) or_return
 		k := 0
 		for i in 0 ..< live do if keep[i] {
 			copy(sh[k * FL:][:FL], sh[i * FL:][:FL])
@@ -1312,14 +1299,14 @@ photo_lod_cut :: proc(g: ^Gpu, st: ^Train_Step_Gpu, f: ^Train_Fit, br: ^cpu.Brus
 		if kept > 0 do wgpu.QueueWriteBuffer(g.queue, st.sh.sh, 0, raw_data(sh), uint(kept * FL * 4))
 	}
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	train_fit_reset(enc, f)
+	fit_reset(enc, f)
 	if st.sh != nil {
-		size := train_sh_bytes(st.sh.n)
+		size := sh_bytes(st.sh.n)
 		wgpu.CommandEncoderClearBuffer(enc, st.sh.m, 0, size)
 		wgpu.CommandEncoderClearBuffer(enc, st.sh.v, 0, size)
 	}
-	if st.refine != nil do train_refine_reset(st.refine, enc)
-	submit_wait(g, enc)
+	if st.refine != nil do refine_reset(st.refine, enc)
+	gpu.submit_wait(g, enc)
 	clear(&br.free)
 	st.tp.live = u32(kept)
 	f.live = u32(kept)

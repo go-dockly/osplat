@@ -1,7 +1,7 @@
 package cpu
 
 // Adam per parameter, as torch.optim.Adam (no weight decay): the reference
-// for the GPU's (train_fit.odin). Parameters, gradients and both moments are
+// for the GPU's (train/fit.odin). Parameters, gradients and both moments are
 // flat, TRAIN_PARAMS per splat in Train_Splat's order; the learning rate is
 // per parameter group.
 

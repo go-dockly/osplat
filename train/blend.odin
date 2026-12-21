@@ -1,8 +1,8 @@
-package main
+package train
 
 // Training's blend on the GPU: next step 2, stage 3a. The forward and the
 // backward of cpu/blend.odin per tile, on the tile lists the viewer's
-// binning leaves (tiles.odin: the sorted pair values and each tile's range).
+// binning leaves (render/tiles.odin: the sorted pair values and each tile's range).
 //
 //   from_projected  the viewer's Projected (packed colour, NDC) to training's
 //                   float splat; stage 3b's projection will write it directly
@@ -21,11 +21,11 @@ package main
 //                   splat's nine floats with f32 atomicAdd
 //
 // f32 atomics on storage buffers are a native feature (ShaderFloat32Atomic,
-// gpu.odin); without them nothing here is built. Every pixel adds straight
+// gpu/device.odin); without them nothing here is built. Every pixel adds straight
 // to its splat's sums (3DGS's way, option A): simple and checkable; a sum
 // per tile first is the step after, if this is slow.
 //
-// --check (train_check) compares both with cpu.blend_forward and
+// --check (blend_check) compares both with cpu.blend_forward and
 // cpu.blend_backward on the frame the tiles check just drew.
 
 import "core:fmt"
@@ -34,9 +34,12 @@ import "core:time"
 
 import "vendor:wgpu"
 
-import "cpu"
+import "../cpu"
+import "../check"
+import "../gpu"
+import "../render"
 
-TRAIN_WGSL :: `
+BLEND_WGSL :: `
 struct Projected {
 	ndc: vec2<f32>,
 	conic_a: f32,
@@ -273,7 +276,7 @@ fn backward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocat
 }
 `
 
-Train_Params :: struct {
+Blend_Params :: struct {
 	screen:     [2]f32,
 	tiles_x:    u32,
 	n:          u32,
@@ -281,12 +284,12 @@ Train_Params :: struct {
 	refine_on:  u32,
 	_r:         [3]u32,
 }
-#assert(size_of(Train_Params) == 48)
+#assert(size_of(Blend_Params) == 48)
 
-TRAIN_SPLAT_BYTES :: 48
+SPLAT_BYTES :: 48
 GRAD_FLOATS :: cpu.BLEND_PARAMS // 9 a slot
 
-Train_Blend :: struct {
+Blend :: struct {
 	w, h, n:   u32,
 	tiles_x:   u32,
 	tiles_y:   u32,
@@ -304,16 +307,16 @@ Train_Blend :: struct {
 	bgl:       wgpu.BindGroupLayout,
 	pl:        wgpu.PipelineLayout,
 	group:     wgpu.BindGroup,
-	owns:      bool, // splats and grads are its own (train_blend_init), not borrowed (train_blend_init_on)
+	owns:      bool, // splats and grads are its own (blend_init), not borrowed (blend_init_on)
 }
 
 // On the tiles' image size and buffers; rebuilt with them.
-train_blend_init :: proc(g: ^Gpu, p: ^Project, tl: ^Tiles) -> (tb: Train_Blend, ok: bool) {
+blend_init :: proc(g: ^gpu.Device, p: ^render.Project, tl: ^render.Tiles) -> (tb: Blend, ok: bool) {
 	if !g.has_float_atomics do return tb, false
 	n := u64(p.count)
-	splats := wgpu.DeviceCreateBuffer(g.device, &{label = "train splats", usage = {.Storage, .CopySrc}, size = n * TRAIN_SPLAT_BYTES})
+	splats := wgpu.DeviceCreateBuffer(g.device, &{label = "train splats", usage = {.Storage, .CopySrc}, size = n * SPLAT_BYTES})
 	grads := wgpu.DeviceCreateBuffer(g.device, &{label = "train gradients", usage = {.Storage, .CopySrc, .CopyDst}, size = n * GRAD_FLOATS * 4})
-	tb, ok = train_blend_init_on(g, {
+	tb, ok = blend_init_on(g, {
 		w = tl.w, h = tl.h, n = p.count, tiles_x = tl.tiles_x, tiles_y = tl.tiles_y,
 		projected = p.projected, splats = splats, pair_vals = tl.sort.out_vals, capacity = tl.capacity, ranges = tl.ranges, grads = grads,
 	})
@@ -326,32 +329,32 @@ train_blend_init :: proc(g: ^Gpu, p: ^Project, tl: ^Tiles) -> (tb: Train_Blend, 
 // the nine gradient sums per splat. projected is read by from_projected only,
 // and must not be splats or grads (one buffer cannot be bound read-only and
 // writable in one group).
-Train_Blend_On :: struct {
+Blend_On :: struct {
 	w, h, n:           u32,
 	tiles_x, tiles_y:  u32,
 	projected:         wgpu.Buffer, // n cpu.Projected, or any buffer at least that long
-	splats:            wgpu.Buffer, // n x TRAIN_SPLAT_BYTES
+	splats:            wgpu.Buffer, // n x SPLAT_BYTES
 	pair_vals:         wgpu.Buffer, // capacity u32, sorted by tile
 	capacity:          u32,
 	ranges:            wgpu.Buffer, // 2 u32 per tile
 	grads:             wgpu.Buffer, // n x GRAD_FLOATS f32
 }
 
-train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok: bool) {
+blend_init_on :: proc(g: ^gpu.Device, on: Blend_On) -> (tb: Blend, ok: bool) {
 	if !g.has_float_atomics do return tb, false
 	tb.w, tb.h, tb.n = on.w, on.h, on.n
 	tb.tiles_x, tb.tiles_y = on.tiles_x, on.tiles_y
 	tb.splats, tb.grads = on.splats, on.grads
 	px := u64(tb.w * tb.h)
 	n := u64(tb.n)
-	tb.params = wgpu.DeviceCreateBuffer(g.device, &{label = "train params", usage = {.Uniform, .CopyDst}, size = size_of(Train_Params)})
+	tb.params = wgpu.DeviceCreateBuffer(g.device, &{label = "train params", usage = {.Uniform, .CopyDst}, size = size_of(Blend_Params)})
 	tb.pixels = wgpu.DeviceCreateBuffer(g.device, &{label = "train pixels", usage = {.Storage, .CopySrc}, size = px * 8})
 	tb.image = wgpu.DeviceCreateBuffer(g.device, &{label = "train image", usage = {.Storage, .CopySrc}, size = px * 16})
 	tb.dl_dc = wgpu.DeviceCreateBuffer(g.device, &{label = "train dL/dC", usage = {.Storage, .CopyDst, .CopySrc}, size = px * 16})
 	tb.refine_step = wgpu.DeviceCreateBuffer(g.device, &{label = "train refine weight", usage = {.Storage, .CopyDst, .CopySrc}, size = max(n, 1) * 4})
 	tb.drawn = wgpu.DeviceCreateBuffer(g.device, &{label = "train drawn", usage = {.Storage, .CopyDst, .CopySrc}, size = max(n, 1) * 4})
 
-	tb.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = TRAIN_WGSL}})
+	tb.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = BLEND_WGSL}})
 	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
 	}
@@ -361,7 +364,7 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 	}
 	tb.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "train", entryCount = len(entries), entries = &entries[0]})
 	tb.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "train", bindGroupLayoutCount = 1, bindGroupLayouts = &tb.bgl})
-	compute :: proc(g: ^Gpu, tb: ^Train_Blend, entry: string) -> wgpu.ComputePipeline {
+	compute :: proc(g: ^gpu.Device, tb: ^Blend, entry: string) -> wgpu.ComputePipeline {
 		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = tb.pl, compute = {module = tb.module, entryPoint = entry}})
 	}
 	tb.from_projected = compute(g, &tb, "from_projected")
@@ -372,9 +375,9 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 		return tb, false
 	}
 	e := [11]wgpu.BindGroupEntry{
-		{binding = 0, buffer = tb.params, size = size_of(Train_Params)},
+		{binding = 0, buffer = tb.params, size = size_of(Blend_Params)},
 		{binding = 1, buffer = on.projected, size = n * size_of(cpu.Projected)},
-		{binding = 2, buffer = on.splats, size = n * TRAIN_SPLAT_BYTES},
+		{binding = 2, buffer = on.splats, size = n * SPLAT_BYTES},
 		{binding = 3, buffer = on.pair_vals, size = u64(on.capacity) * 4},
 		{binding = 4, buffer = on.ranges, size = u64(on.tiles_x * on.tiles_y) * 8},
 		{binding = 5, buffer = tb.pixels, size = px * 8},
@@ -388,8 +391,8 @@ train_blend_init_on :: proc(g: ^Gpu, on: Train_Blend_On) -> (tb: Train_Blend, ok
 	return tb, true
 }
 
-train_blend_set :: proc(g: ^Gpu, tb: ^Train_Blend, background: [3]f32, alpha_max: f32) {
-	params := Train_Params{
+blend_set :: proc(g: ^gpu.Device, tb: ^Blend, background: [3]f32, alpha_max: f32) {
+	params := Blend_Params{
 		screen = {f32(tb.w), f32(tb.h)}, tiles_x = tb.tiles_x, n = tb.n,
 		background = {background.r, background.g, background.b, alpha_max},
 		refine_on = 1 if tb.refine_on else 0,
@@ -399,13 +402,13 @@ train_blend_set :: proc(g: ^Gpu, tb: ^Train_Blend, background: [3]f32, alpha_max
 
 // After the tiles: the float splats, the forward, the gradients cleared and
 // the backward, in one compute pass. dL/dC must be in tb.dl_dc.
-train_blend_encode :: proc(tb: ^Train_Blend, enc: wgpu.CommandEncoder) {
+blend_encode :: proc(tb: ^Blend, enc: wgpu.CommandEncoder) {
 	wgpu.CommandEncoderClearBuffer(enc, tb.grads, 0, u64(tb.n) * GRAD_FLOATS * 4)
 	wgpu.CommandEncoderClearBuffer(enc, tb.drawn, 0, max(u64(tb.n), 1) * 4)
 	pass := wgpu.CommandEncoderBeginComputePass(enc, &{label = "train blend"})
 	wgpu.ComputePassEncoderSetBindGroup(pass, 0, tb.group)
 	wgpu.ComputePassEncoderSetPipeline(pass, tb.from_projected)
-	x, y := dispatch_2d(tb.n, 256)
+	x, y := gpu.dispatch_2d(tb.n, 256)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, x, y, 1)
 	wgpu.ComputePassEncoderSetPipeline(pass, tb.forward)
 	wgpu.ComputePassEncoderDispatchWorkgroups(pass, tb.tiles_x, tb.tiles_y, 1)
@@ -415,28 +418,28 @@ train_blend_encode :: proc(tb: ^Train_Blend, enc: wgpu.CommandEncoder) {
 	wgpu.ComputePassEncoderRelease(pass)
 }
 
-train_blend_destroy :: proc(tb: ^Train_Blend) {
+blend_destroy :: proc(tb: ^Blend) {
 	if tb.group != nil do wgpu.BindGroupRelease(tb.group)
 	for pp in ([]wgpu.ComputePipeline{tb.from_projected, tb.forward, tb.backward}) do if pp != nil do wgpu.ComputePipelineRelease(pp)
 	if tb.pl != nil do wgpu.PipelineLayoutRelease(tb.pl)
 	if tb.bgl != nil do wgpu.BindGroupLayoutRelease(tb.bgl)
 	if tb.module != nil do wgpu.ShaderModuleRelease(tb.module)
-	for b in ([]wgpu.Buffer{tb.params, tb.pixels, tb.image, tb.dl_dc, tb.refine_step, tb.drawn}) do release_buffer(b)
-	if tb.owns do for b in ([]wgpu.Buffer{tb.splats, tb.grads}) do release_buffer(b)
+	for b in ([]wgpu.Buffer{tb.params, tb.pixels, tb.image, tb.dl_dc, tb.refine_step, tb.drawn}) do gpu.release_buffer(b)
+	if tb.owns do for b in ([]wgpu.Buffer{tb.splats, tb.grads}) do gpu.release_buffer(b)
 	tb^ = {}
 }
 
 // A smooth dL/dC of both signs, the same on the GPU and the CPU.
-train_check_weight :: proc(x, y: int) -> [3]f32 {
+check_weight :: proc(x, y: int) -> [3]f32 {
 	fx, fy := f32(x), f32(y)
 	return {math.sin(fx / 37), math.cos(fy / 23), math.sin((fx + fy) / 51)}
 }
 
 // Tolerances of the check. The GPU blends in f32, the CPU in f64; a pixel
 // near a hard decision (1/255, the clamp, the stop) can go either way.
-TRAIN_IMAGE_TOLERANCE :: 2e-3    // per channel, most pixels
-TRAIN_GRAD_TOLERANCE :: 1e-2     // per splat and group, relative
-TRAIN_BAD_SHARE :: 2e-3          // splats allowed over it
+BLEND_IMAGE_TOLERANCE :: 2e-3    // per channel, most pixels
+BLEND_GRAD_TOLERANCE :: 1e-2     // per splat and group, relative
+BLEND_BAD_SHARE :: 2e-3          // splats allowed over it
 
 // --check: the training blend on the frame the tiles check just drew (its
 // projected splats, depth order and tile lists), against cpu.blend_forward
@@ -448,21 +451,21 @@ TRAIN_BAD_SHARE :: 2e-3          // splats allowed over it
 //           1e-2 and each group's relative L2 error over all splats
 // alpha_max: training's 0.999 by default; the synthetic scene's splats stay
 // under it, so one view uses less to reach the clamp.
-train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, alpha_max := f32(cpu.ALPHA_MAX_TRAIN)) -> bool {
-	tb, ok := train_blend_init(g, p, tl)
-	defer train_blend_destroy(&tb)
+blend_check :: proc(g: ^gpu.Device, p: ^render.Project, s: ^render.Sort, tl: ^render.Tiles, name: string, alpha_max := f32(cpu.ALPHA_MAX_TRAIN)) -> bool {
+	tb, ok := blend_init(g, p, tl)
+	defer blend_destroy(&tb)
 	if !ok {
-		check_headline("check train    %-8s skipped: no f32 atomics on this adapter", name)
+		check.headline("check train    %-8s skipped: no f32 atomics on this adapter", name)
 		return true
 	}
-	bg8 := BACKGROUND
+	bg8 := render.BACKGROUND
 	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
-	train_blend_set(g, &tb, bg, alpha_max)
+	blend_set(g, &tb, bg, alpha_max)
 	w, h := int(tb.w), int(tb.h)
 	weights := make([][4]f32, w * h)
 	defer delete(weights)
 	for y in 0 ..< h do for x in 0 ..< w {
-		c := train_check_weight(x, y)
+		c := check_weight(x, y)
 		weights[y * w + x] = {c.r, c.g, c.b, 0}
 	}
 	wgpu.QueueWriteBuffer(g.queue, tb.dl_dc, 0, raw_data(weights), uint(len(weights) * 16))
@@ -474,9 +477,9 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 	off_grads := off_img + u64(w * h) * 16
 	size := off_grads + n * GRAD_FLOATS * 4
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "train check readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer release_buffer(rb)
+	defer gpu.release_buffer(rb)
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	train_blend_encode(&tb, enc)
+	blend_encode(&tb, enc)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.args, 0, rb, 0, 16)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, s.out_vals, 0, rb, off_order, n * 4)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, p.projected, 0, rb, off_proj, n * size_of(cpu.Projected))
@@ -498,7 +501,7 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 	}
 	defer wgpu.BufferUnmap(rb)
 	bytes := wgpu.BufferGetConstMappedRange(rb, 0, uint(size))
-	count := int((^u32)(&bytes[VISIBLE_OFFSET])^)
+	count := int((^u32)(&bytes[render.VISIBLE_OFFSET])^)
 	order := ([^]u32)(&bytes[off_order])[:count]
 	proj := ([^]cpu.Projected)(&bytes[off_proj])[:n]
 	gpu_img := ([^][4]f32)(&bytes[off_img])[:w * h]
@@ -525,7 +528,7 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 	for c, i in img do for k in 0 ..< 3 {
 		d := abs(f64(gpu_img[i][k]) - c[k])
 		img_max = max(img_max, d)
-		if d > TRAIN_IMAGE_TOLERANCE do img_over += 1
+		if d > BLEND_IMAGE_TOLERANCE do img_over += 1
 	}
 	// per group: centre 0..2, conic 2..5, colour 5..8, opacity 8
 	GROUPS :: [4][2]int{{0, 2}, {2, 5}, {5, 8}, {8, 9}}
@@ -551,7 +554,7 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 				ref2[gi] += v[j] * v[j]
 				rel := d / max(abs(v[j]), 1e-3 * big[gi], 1e-30)
 				worst = max(worst, rel)
-				if rel > TRAIN_GRAD_TOLERANCE do splat_bad = true
+				if rel > BLEND_GRAD_TOLERANCE do splat_bad = true
 			}
 		}
 		if splat_bad do bad += 1
@@ -578,14 +581,14 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 	}
 	channels := w * h * 3
 	img_ok := img_over * 1000 <= channels && img_max <= 0.05
-	grads_ok := f64(bad) <= TRAIN_BAD_SHARE * f64(max(count, 1)) && l2_worst <= 1e-3
-	check_line(
+	grads_ok := f64(bad) <= BLEND_BAD_SHARE * f64(max(count, 1)) && l2_worst <= 1e-3
+	check.line(
 		"check train    %-8s alpha_max %.2f, %d splats, %d px stopped, %d fragments clamped  |  image vs cpu.blend_forward: max %.1e, %.3f%% of channels over %.0e  |  %s",
-		name, alpha_max, count, stopped, clamped, img_max, 100 * f64(img_over) / f64(channels), TRAIN_IMAGE_TOLERANCE, "ok" if img_ok else "MISMATCH",
+		name, alpha_max, count, stopped, clamped, img_max, 100 * f64(img_over) / f64(channels), BLEND_IMAGE_TOLERANCE, "ok" if img_ok else "MISMATCH",
 	)
-	check_line(
+	check.line(
 		"check train    %-8s gradients vs cpu.blend_backward: %d splats (%.3f%%) over %.0e relative; L2 error %s %.1e, %s %.1e, %s %.1e, %s %.1e  |  %s",
-		name, bad, 100 * f64(bad) / f64(max(count, 1)), TRAIN_GRAD_TOLERANCE,
+		name, bad, 100 * f64(bad) / f64(max(count, 1)), BLEND_GRAD_TOLERANCE,
 		GROUP_NAMES[0], l2[0], GROUP_NAMES[1], l2[1], GROUP_NAMES[2], l2[2], GROUP_NAMES[3], l2[3], "ok" if grads_ok else "MISMATCH",
 	)
 	// How long the pass takes: wall time from submit to done, the best of
@@ -594,7 +597,7 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 	best := max(f64)
 	for _ in 0 ..< 5 {
 		e := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-		train_blend_encode(&tb, e)
+		blend_encode(&tb, e)
 		c := wgpu.CommandEncoderFinish(e, nil)
 		t0 := time.tick_now()
 		wgpu.QueueSubmit(g.queue, {c})
@@ -603,6 +606,6 @@ train_check :: proc(g: ^Gpu, p: ^Project, s: ^Sort, tl: ^Tiles, name: string, al
 		wgpu.CommandBufferRelease(c)
 		wgpu.CommandEncoderRelease(e)
 	}
-	check_line("check train    %-8s forward and backward: %.2f ms (wall, best of 5)", name, best)
+	check.line("check train    %-8s forward and backward: %.2f ms (wall, best of 5)", name, best)
 	return img_ok && grads_ok
 }
