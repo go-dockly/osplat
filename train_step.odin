@@ -445,7 +445,9 @@ train_step_set :: proc(g: ^Gpu, st: ^Train_Step_Gpu, cam: cpu.Project_Camera, ba
 // forward pass, and Adam updates the parameters after the projection's
 // backward.
 // forward_only: the image alone, up to the forward pass (no times resolved).
-train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^Train_Fit = nil, forward_only := false) {
+// adam false (0075): the loss and the gradients, the parameters left as they
+// are (the sensitivity score's pass, train_lod.odin).
+train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^Train_Fit = nil, forward_only := false, adam := true) {
 	writes: wgpu.PassTimestampWrites
 	begin :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, which: Step_Pass, writes: ^wgpu.PassTimestampWrites) -> wgpu.ComputePassEncoder {
 		desc := wgpu.ComputePassDescriptor{label = "train step"}
@@ -532,8 +534,8 @@ train_step_encode :: proc(st: ^Train_Step_Gpu, enc: wgpu.CommandEncoder, fit: ^T
 	if st.refine != nil do train_refine_encode_gather(st.refine, pass)
 	end(pass)
 
-	if fit != nil do train_adam_encode(fit, enc)
-	if fit != nil && st.sh != nil do train_sh_encode_adam(st.sh, enc)
+	if fit != nil && adam do train_adam_encode(fit, enc)
+	if fit != nil && adam && st.sh != nil do train_sh_encode_adam(st.sh, enc)
 
 	if st.queries != nil do wgpu.CommandEncoderResolveQuerySet(enc, st.queries, 0, 2 * len(Step_Pass), st.resolve, 0)
 }

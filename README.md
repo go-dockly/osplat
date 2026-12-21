@@ -32,7 +32,7 @@ On Linux (the development sandbox): build Odin at the same commit (it needs `llv
 
 ```
 odin build . -out:splatview -o:speed                 # after every change; -define:WGPU_DEBUG=true reports validation errors in full
-odin test cpu && odin test spz                       # 118 + 3 tests, no GPU
+odin test cpu && odin test spz                       # 123 + 3 tests, no GPU
 ./splatview cloud.ply                                # view a .ply or .spz
 ./splatview --help                                   # every flag
 ```
@@ -46,6 +46,7 @@ odin test cpu && odin test spz                       # 118 + 3 tests, no GPU
 | Judge a capture on the held-out photos | `./splatview --colmap DIR --train 0 FILE` |
 | Train a capture further on the photos | `./splatview --colmap DIR --cut "…" --photo-lr 0.1 --photo-bake-sh --train 5000 --export OUT.ply FILE` |
 | Train a mission from COLMAP's points | `./splatview --colmap DIR --from-points --sh-degree 3 --train 30000 --bake-repair 3000 --export OUT.ply` |
+| Train it, then cut it to the game's count by Brush's score and repair | `./splatview --colmap DIR --from-points --sh-degree 3 --train 30000 --lod-splats 3000000 --bake-repair 3000 --export OUT.ply` |
 | Check the GPU against the CPU | `./splatview --check FILE` |
 
 `DIR` is the collector's `recon/undistorted`: a text COLMAP model, aligned and undistorted to pinhole cameras, with its photos.
@@ -116,7 +117,8 @@ A step at 2.03 M splats takes 36 ms in the orbit view: forward 9.7, backward 18.
 | Colour | Adam-mini over the three channels at SH degree 0 too; the colour free, drawn clamped at 0, clamped to [0, 1] at export (to [0, 1] after every step before) | 0072 |
 | From a capture | a `.ply` capture trains from its f32 fields and, with `--sh-degree`, its SH (the 8-bit packing, no SH before) | 0073 |
 | Clip planes | not ported: training culls past the far plane, Brush does not. The log's `clip planes` line counts what it culls of the trained splats | 0074 |
-| Not ported | LPIPS (off by default in Brush); Brush drops the fragment that would take a pixel below T 1e-4, owgpu blends it | |
+| Splat-count reduction | `--lod-levels N`, `--lod-keep F`, `--lod-refine-steps N` as Brush's `--lod-*` (`lod.rs`, see below); `--lod-splats N` is owgpu's: one cut to N, held there | 0075 |
+| Not ported | LPIPS (off by default in Brush); Brush drops the fragment that would take a pixel below T 1e-4, owgpu blends it; `--lod-image-scale` (Brush halves the photos each level by default, owgpu repairs at the training size) | |
 
 **The 3D filter** (0067, `--min-scale-factor`, default 0.1). Each splat gets a floor in world units: √0.1 = 0.32 of a pixel at the nearest training camera, its distance over the focal at the photos' native size. The floor widens each axis to √(s² + f²) and thins the opacity by Π s / √(s² + f²) to keep the splat's energy, so a needle smaller than a pixel from every camera becomes a faint pixel-sized splat that does not alias. It is a constant to training and lives in the parameters' spare float after the log scale. There is none before the first refine. Each refine folds the floor into the scale and opacity, refines, and takes it again from the new positions, up to 90% of the run. From then on the last floor stays folded in. Folding and taking it again compounds the floor, as in Brush. The exported files and checkpoints have it folded in: plain splats that draw the same. The refine log prints the floor's quantiles and how many splats it widens by 10% or more, or thins to half their opacity.
 
@@ -135,6 +137,17 @@ The 3D filter is about neutral on home. Baking into base colour, which is what s
 
 **The bake repair** (0068, `--bake-repair N`, with `--sh-degree`). After the bake the SH is dropped and training goes on for N steps with only the base colour and the opacity moving (position, scale and rotation frozen, no noise, no refine), so the base colour fits the photos instead of being an average over cameras. The log scores it as `repair` beside `after` and `baked`. On the fixture with view-dependent light (`photo_scene.py OUT sh up`), 500 steps win back 0.17 dB of a 1.65 dB bake loss.
 
+**The splat-count reduction** (0075, `--lod-levels N` or `--lod-splats N`, `train_lod.odin`, `cpu/lod.odin`). After training, each level writes the splats as they are to `OUT_lodK.ply` (not baked) and scores every splat as Brush does after PUP 3D-GS: one forward and backward per training photo with plain L1 and a black background, no Adam; per splat the gradient J of position and log scale (6 floats), H = Σ J Jᵀ over the photos, the score log det H by Cholesky. A splat that no photo pins in all six directions scores -inf and goes first. The highest scores are kept: `--lod-keep` of them (Brush's 50%) or `--lod-splats` exactly. Then `--lod-refine-steps` of training repair the cut, as a new Brush trainer would: Adam's moments, its step and the position's schedule start again, the box comes from the kept, the refine runs every 200 steps to 95% of the level with growth, opacity decay and the 3D filter off. `--lod-splats` holds the count through the repair; Brush's oversized splits may add splats up to `--max-splats`. The SH bake and `--bake-repair` then run on the last level, and `OUT` is that level. The log prints the score's quantiles, how many scored -inf, and how much of the cut `--keep`'s score (opacity times footprint) would have shared; `--lod-score footprint` cuts by that score instead, for an A/B at the same count. H takes 96 bytes a splat on the GPU, while scoring only.
+
+On the photo fixture (`photo_scene.py OUT brush`, 13 training photos, 2 held out, 3,000 steps, cap 20,000, about 9,000 splats at the end), cut to 2,500 and repaired for 1,000 steps, the two scores trade places. Straight after the cut Brush's score is ahead, and after the repair `--keep`'s is. The two cuts share 36% of their splats. Two held-out photos are a small sample, and the fixture's round splats are not a capture's, so this shows the pipeline works and decides nothing for home. The exported files judged again score within 0.11 dB of the log.
+
+| Cut to 2,500 by | full | cut | repaired | judged from the file |
+|---|---|---|---|---|
+| sensitivity (Brush's) | 27.11 dB | 19.11 dB (−8.00) | 25.74 dB (−1.37) | 25.67 dB |
+| footprint (`--keep`'s) | 27.21 dB | 18.35 dB (−8.86) | 26.25 dB (−0.96) | 26.14 dB |
+
+Scoring takes one step a training photo without Adam: 6 s for 13 photos on lavapipe. With `--sh-degree 1`, two levels at 50% and a bake repair also run end to end on the SH fixture.
+
 On the photo fixture (`tools/photo_scene.py`, 16 photos at 480 x 270, 1,500 steps, cap 6,000) the recipe scores 25.49 dB with the 3D filter and 25.63 without. The fixture's splats are round and nothing there aliases. The exported file judged again scores 25.51 dB.
 
 The tile pair capacity is 6 a splat of the cap. Home's photos want about 3, but the fixture's small photos want about 14, so below a cap of 6,000 its steps clip (the run ends with a warning) and score about 9 dB lower.
@@ -149,6 +162,7 @@ The tile pair capacity is 6 a splat of the cap. Home's photos want about 3, but 
 | `fit` (default) | the loss, Adam (with MCMC's and Brush's terms, the frozen mask, the live count, the exposure) against the CPU's; a 30-step fit whose loss must fall |
 | `sh` (default) | SH colour, its gradients, Adam and Adam-mini against `cpu/sh_train.odin` |
 | `floor` (default) | the projection and its backward through the 3D filter, every splat with a floor |
+| `lod` | 0075: the sensitivity score over 16 views against `cpu/lod.odin`: H against an f64 sum of the same gradients, the GPU's Cholesky, the cut at half, dL/dC at L1 alone, no parameter moved |
 | `trainproj` | the projection and its backward, splat by splat, four cameras |
 | `train` | the blend on the viewer's tile frames |
 | `tiles` | every raster variant, both binnings and their counts against `cpu.raster_reference` |
@@ -168,6 +182,7 @@ Test data that may be shared: `samples/hornedlizard.spz` and `samples/racoonfami
 | `sort.odin`, `scan.odin`, `tiles.odin`, `draw.odin` | radix sort, prefix sum, binning and the tile raster, the hardware quads |
 | `train_proj.odin`, `train.odin`, `train_step.odin` | training's projection, blend and whole step on the GPU |
 | `train_fit.odin`, `train_sh.odin`, `train_refine.odin` | loss and Adam; SH; Brush's refine record |
+| `train_lod.odin` | Brush's sensitivity score (0075) and its check |
 | `train_run.odin` | `--train`: prune and repair against renders |
 | `photos.odin`, `photos_train.odin`, `colmap_check.odin` | the photos, judging, training on them and from points, the refines |
 | `check.odin` | `--check`'s groups and output |

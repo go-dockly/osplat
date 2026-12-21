@@ -80,6 +80,7 @@ Options :: struct {
 	min_scale:     f64,      // --min-scale-factor: Brush's 3D filter (0067); -1: Brush's 0.1
 	bake_repair:   int,      // --bake-repair: steps on the base colour after the SH bake (0068)
 	all_photos:    bool,     // --all-photos: the held-out photos train too (0069)
+	lod:           Lod_Options, // --lod-*: Brush's splat-count reduction after training (0075)
 	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
 	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
 	train:         int,      // --train: steps of repair against the capture before --keep (train_run.odin); -1: none
@@ -114,7 +115,7 @@ usage :: proc() {
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
   --seconds S    quit after S seconds and print the frame-time summary
   --check [G,..] compare GPU stages with their CPU references, print one line each, then quit (keep
-                 running with --seconds); groups: step, fit, sh and floor (the default), trainproj, train,
+                 running with --seconds); groups: step, fit, sh and floor (the default), trainproj, train, lod,
                  tiles, view, all; colmap (with --colmap, needs no cloud); a failing check prints its details
                  and the exit code is 1
   --verbose      every check's detail lines, and the set-up lines --check leaves out
@@ -163,6 +164,14 @@ usage :: proc() {
                  (their scores are then training scores)
   --bake-repair N  with --sh-degree: after the bake, N more steps on the base colour and opacity
                  alone against the photos (geometry frozen), to win back what the bake loses
+  --lod-levels N   with --from-points --recipe brush: after training, N times cut the splats by Brush's
+                 sensitivity score (lod.rs: log det of Σ J Jᵀ over the training photos, J the L1 loss's
+                 gradient of position and log scale) and repair, as Brush's --lod-levels (0075); each level
+                 before its cut is written to OUT_lodK.ply (not baked); OUT is the last
+  --lod-keep F     the share kept a level, default 0.5 (Brush's --lod-decimation-keep 50)
+  --lod-splats N   instead: one cut straight to N splats (the game's count), held at N through the repair
+  --lod-refine-steps N  repair steps a level, default 5000 (Brush's); growth off, refine on, as Brush
+  --lod-score S    sensitivity (default, Brush's) or footprint (--keep's opacity x footprint): the cut's score
   --sh-degree N  with --colmap --train: SH up to degree N (1 to 3) trained beside the colour (one degree
                  more every 1,000 steps), baked into base colour at --export; scored before and after the bake
   --mcmc-opacity-reg X  --from-points' opacity regulariser, default 0.01 (0: none)
@@ -357,6 +366,30 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.bake_repair = strconv.parse_int(v) or_return
 			if o.bake_repair < 0 do return o, false
+		case "--lod-levels":
+			v := next(args, &i) or_return
+			o.lod.levels = strconv.parse_int(v) or_return
+			if o.lod.levels < 0 do return o, false
+		case "--lod-keep":
+			v := next(args, &i) or_return
+			o.lod.keep = strconv.parse_f64(v) or_return
+			if !(o.lod.keep > 0 && o.lod.keep < 1) do return o, false
+		case "--lod-splats":
+			v := next(args, &i) or_return
+			o.lod.splats = strconv.parse_int(v) or_return
+			if o.lod.splats < 1 do return o, false
+		case "--lod-refine-steps":
+			v := next(args, &i) or_return
+			o.lod.refine_steps = strconv.parse_int(v) or_return
+			o.lod.refine_set = true
+			if o.lod.refine_steps < 0 do return o, false
+		case "--lod-score":
+			v := next(args, &i) or_return
+			switch v {
+			case "sensitivity": o.lod.score = .Sensitivity
+			case "footprint":   o.lod.score = .Footprint
+			case:               return o, false
+			}
 		case "--min-scale-factor":
 			v := next(args, &i) or_return
 			o.min_scale = strconv.parse_f64(v) or_return
@@ -428,6 +461,19 @@ main :: proc() {
 	if opts.all_photos && !photo_training {
 		fmt.eprintln("photos: --all-photos goes with --colmap DIR and --train N")
 		os.exit(2)
+	}
+	if opts.lod.splats > 0 && opts.lod.levels == 0 do opts.lod.levels = 1
+	if opts.lod.levels > 0 {
+		if !photo_training || !opts.from_points || (opts.recipe_set && opts.recipe != .Brush) { // brush is the default (0066, below)
+			fmt.eprintln("photos: --lod-levels and --lod-splats cut what Brush's recipe trained: they go with --colmap DIR --from-points --recipe brush --train N")
+			os.exit(2)
+		}
+		if opts.lod.splats > 0 && opts.lod.levels != 1 {
+			fmt.eprintln("photos: --lod-splats makes one cut: give it without --lod-levels, or --lod-levels 1")
+			os.exit(2)
+		}
+		if opts.lod.keep == 0 do opts.lod.keep = 0.5
+		if opts.lod.refine_steps == 0 && !opts.lod.refine_set do opts.lod.refine_steps = 5000
 	}
 	if opts.bake_repair > 0 && (!photo_training || opts.sh_degree == 0) {
 		fmt.eprintln("photos: --bake-repair repairs the SH bake: it goes with --colmap DIR, --train N and --sh-degree N")
@@ -703,7 +749,7 @@ main :: proc() {
 		}
 		bake := opts.path if opts.photo_bake_sh else ""
 		if opts.train > 0 {
-			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree, opts.recipe, max(opts.min_scale, 0), opts.bake_repair, opts.all_photos, opts.path if source_is_ply else "") else 1)
+			os.exit(0 if photo_train(&g, cloud, opts.colmap, size, info.extent, opts.train, opts.cut, opts.export, opts.photo_lr if opts.photo_lr > 0 else 1, opts.photo_exposure, bake, opts.max_splats, opts.mcmc_opacity_reg, opts.mcmc_noise_lr, opts.sh_degree, opts.recipe, max(opts.min_scale, 0), opts.bake_repair, opts.all_photos, opts.path if source_is_ply else "", opts.lod) else 1)
 		}
 		if opts.photo_sh && !source_is_ply {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")
@@ -857,6 +903,9 @@ main :: proc() {
 		if .Fit in C {
 			fit_cams, fit_names := check_cameras(info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})
 			check_done("fit", train_fit_check(&g, cloud, fit_cams[:], fit_names[:], info.extent))
+		}
+		if .Lod in C {
+			check_done("lod", train_lod_check(&g, cloud, info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)}))
 		}
 		if .Sh in C {
 			sh_cams, _ := check_cameras(info.center, info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})

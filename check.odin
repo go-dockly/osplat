@@ -21,6 +21,7 @@ Check_Group :: enum {
 	Fit,       // the loss and Adam against the CPU's, and a short fit whose loss must fall
 	Sh,        // the SH trained beside the colour (0059) against cpu/sh_train.odin
 	Floor,     // 0067: the projection and its backward through Brush's 3D filter (a floor per splat)
+	Lod,       // 0075: Brush's sensitivity score (H = Σ J Jᵀ, log det) against cpu/lod.odin
 	Colmap,    // --colmap's photos: COLMAP's points through our view and projection, against where COLMAP saw them (CPU only)
 }
 Check_Groups :: bit_set[Check_Group]
@@ -34,6 +35,7 @@ CHECK_GROUP_NAMES := [Check_Group]string {
 	.Fit       = "fit",
 	.Sh        = "sh",
 	.Floor     = "floor",
+	.Lod       = "lod",
 	.Colmap    = "colmap",
 }
 
