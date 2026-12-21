@@ -81,8 +81,15 @@ train_projection_is_project_splat :: proc(t: ^testing.T) {
 				continue
 			}
 			if wc != .Visible do continue
-			compared += 1
 			w := blend_splat_from_projected(want, cam.screen)
+			// 0076: past the Jacobian clamp's window training's covariance is
+			// Brush's, not the viewer's (sandtable's, unclamped)
+			if !cam.ortho {
+				m := JACOBIAN_CLAMP_MARGIN
+				W, H := f64(cam.screen.x), f64(cam.screen.y)
+				if w.centre.x < -m * W || w.centre.x > (1 + m) * W || w.centre.y < -m * H || w.centre.y > (1 + m) * H do continue
+			}
+			compared += 1
 			worst_centre = max(worst_centre, abs(got.centre.x - w.centre.x), abs(got.centre.y - w.centre.y))
 			// the covariance, the conic's inverse: a thin splat's conic is ill-conditioned
 			cg, cw := conic_to_cov(got.conic), conic_to_cov(w.conic)
@@ -423,4 +430,111 @@ train_projection_colour_clamp :: proc(t: ^testing.T) {
 	testing.expectf(t, b.colour == {0, 0, 1.4}, "drawn %v", b.colour)
 	g := project_train_backward(s, cam, {colour = {1, 2, 3}})
 	testing.expectf(t, g.colour == {0, 2, 3}, "gradient %v", g.colour)
+}
+
+// 0076: Brush's Jacobian clamp holds u = tx/tz and v = ty/tz where the centre
+// lands within 15% past each edge, with the principal point off the middle.
+@(test)
+jacobian_clamp_window :: proc(t: ^testing.T) {
+	W, H := 640.0, 480.0
+	cam := Colmap_Camera{width = 640, height = 480, fx = 500, fy = 520, cx = 300, cy = 260}
+	P := colmap_proj_f64(cam, 640, 480, 0.1, 100)
+	d := 7.0
+	// centre x = cx - fx u, y = cy + fy v (RUB, tz = -d): from a pixel back to t
+	at :: proc(px, py, d: f64, c: Colmap_Camera) -> [4]f64 {
+		u, v := (c.cx - px) / c.fx, (py - c.cy) / c.fy
+		return {u * -d, v * -d, -d, 1}
+	}
+	for f in ([]f64{-0.3, -0.16, -0.14, 0, 0.5, 1, 1.14, 1.16, 1.4}) {
+		u, v, uc, vc := jacobian_clamp(at(f * W, f * H, d, cam), P, {W, H}, cam.fx, cam.fy)
+		out := f < -0.15 || f > 1.15
+		testing.expectf(t, uc == out && vc == out, "at %.2f of the image: clamped %v %v", f, uc, vc)
+		edge := clamp(f, -0.15, 1.15)
+		testing.expectf(t, abs(cam.cx - cam.fx * u - edge * W) < 1e-9 && abs(cam.cy + cam.fy * v - edge * H) < 1e-9, "at %.2f: J's centre at %.4f, %.4f px", f, cam.cx - cam.fx * u, cam.cy + cam.fy * v)
+	}
+}
+
+// 0076: past the clamp's window the covariance stops following the centre
+// (a big splat slid sideways at one depth keeps its footprint), and the
+// backward still matches finite differences with u or v clamped.
+@(test)
+train_projection_gradients_clamped :: proc(t: ^testing.T) {
+	rng := rand.create(76)
+	context.random_generator = rand.default_random_generator(&rng)
+	cam := look_camera({0, 0, 10}, {0, 0, 0}, {640, 480})
+
+	big := random_train_splat(0, 2, 2, 2, 2)
+	big.rot = {0, 0, 0, 1}
+	conic_at :: proc(s: Train_Splat, x: f64, cam: Project_Camera) -> (conic: [3]f64, ok: bool) {
+		s := s
+		s.pos = {x, 0, 0}
+		b, c := project_train(s, cam)
+		return b.conic, c == .Visible
+	}
+	a, oka := conic_at(big, 7.5, cam)
+	b, okb := conic_at(big, 8.5, cam)
+	c, okc := conic_at(big, 2, cam)
+	e, oke := conic_at(big, 3, cam)
+	testing.expect(t, oka && okb && okc && oke, "all four visible")
+	for k in 0 ..< 3 do testing.expectf(t, abs(a[k] - b[k]) <= 1e-12 * abs(a[k]) + 1e-15, "clamped: conic %v at x 7.5, %v at 8.5", a, b)
+	testing.expectf(t, abs(c[0] - e[0]) > 1e-6 * abs(c[0]), "in the window the conic follows the centre: %v, %v", c, e)
+
+	checked, skipped, clamped := 0, 0, 0
+	worst: f64
+	for k in 0 ..< 80 {
+		s := random_train_splat(0, 1.5, 3, 0, 3)
+		side := 1.0 if k % 2 == 0 else -1.0
+		switch k % 4 {
+		case 0, 1: s.pos = {side * rand.float64_range(6.6, 9), rand.float64_range(-2, 2), rand.float64_range(-1, 1)}
+		case:      s.pos = {rand.float64_range(-3, 3), side * rand.float64_range(5, 7), rand.float64_range(-1, 1)}
+		}
+		if _, cl := project_train(s, cam); cl != .Visible do continue
+		{
+			V := matrix[4, 4]f64{}
+			P := matrix[4, 4]f64{}
+			for i in 0 ..< 4 do for j in 0 ..< 4 {
+				V[i, j] = f64(cam.view[i, j])
+				P[i, j] = f64(cam.proj[i, j])
+			}
+			tv := V * [4]f64{s.pos.x, s.pos.y, s.pos.z, 1}
+			fx := P[0, 0] * f64(cam.screen.x) * 0.5
+			fy := P[1, 1] * f64(cam.screen.y) * 0.5
+			_, _, uc, vc := jacobian_clamp(tv, P, {f64(cam.screen.x), f64(cam.screen.y)}, fx, fy)
+			if uc || vc do clamped += 1
+		}
+		g := Blend_Grad{}
+		for j in 0 ..< BLEND_PARAMS do ([^]f64)(&g)[j] = rand.float64_range(-1, 1)
+		loss :: proc(s: Train_Splat, cam: Project_Camera, g: Blend_Grad) -> (l: f64, cull: Cull) {
+			b: Blend_Splat
+			g := g
+			b, cull = project_train(s, cam)
+			for j in 0 ..< BLEND_PARAMS do l += ([^]f64)(&b)[j] * ([^]f64)(&g)[j]
+			return
+		}
+		grad := project_train_backward(s, cam, g)
+		scale: f64
+		for j in 0 ..< TRAIN_PARAMS do scale = max(scale, abs(([^]f64)(&grad)[j]))
+		for j in 0 ..< TRAIN_PARAMS {
+			p := &([^]f64)(&s)[j]
+			v := p^
+			step := 1e-6 * max(1, abs(v))
+			p^ = v + step
+			lp, cp := loss(s, cam, g)
+			p^ = v - step
+			lm, cm := loss(s, cam, g)
+			p^ = v
+			if cp != .Visible || cm != .Visible {
+				skipped += 1
+				continue
+			}
+			checked += 1
+			n := (lp - lm) / (2 * step)
+			a := ([^]f64)(&grad)[j]
+			err := fd_error(a, n, scale)
+			worst = max(worst, err)
+			testing.expectf(t, err <= FD_TOLERANCE, "clamped: %s: backward %.9g, finite difference %.9g", TRAIN_NAMES[j], a, n)
+		}
+	}
+	log.infof("projection past the clamp: %d parameters checked (%d splats clamped), %d skipped, worst relative error %.2g", checked, clamped, skipped, worst)
+	testing.expectf(t, checked > 300 && clamped >= 20 && skipped * 50 <= checked, "clamped: %d checked, %d clamped, %d skipped", checked, clamped, skipped)
 }

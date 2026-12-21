@@ -7,7 +7,9 @@ package cpu
 //   q̂ = q / |q|, R = quat_mat(q̂), S = diag(exp(log_scale))
 //   M = R S, Σ = M Mᵀ, Σv = W Σ Wᵀ (W the view's upper 3 x 3)
 //   t = V (pos, 1), clip = P t, centre = ((x/w + 1) / 2 · width, (1 - y/w) / 2 · height)
-//   J = [[fx/tz, 0, -fx tx/tz²], [0, fy/tz, -fy ty/tz²]], or [[fx, 0, 0], [0, fy, 0]] orthographic
+//   J = [[fx/tz, 0, -fx u/tz], [0, fy/tz, -fy v/tz]], u = tx/tz and v = ty/tz
+//       held within 15% past the image's edges (0076, Brush's Jacobian clamp,
+//       jacobian_clamp), or [[fx, 0, 0], [0, fy, 0]] orthographic
 //   cov = J Σv Jᵀ + 0.3 px², conic = cov⁻¹ (det clamped at 1e-6)
 //   radius = Brush's footprint (0071, footprint_brush): the half size of the
 //            box where alpha = opacity exp(power) stays at or above 1/255,
@@ -80,6 +82,36 @@ Train_Proj :: struct {
 	coef:         f64,    // Π s / s'
 	ratio_sq:     [3]f64, // (s / s')²
 	opac_open:    bool,   // the floored opacity not clamped
+	// 0076: Brush's Jacobian clamp: u = tx/tz and v = ty/tz as J takes them,
+	// and whether each was clamped (then no gradient flows through it)
+	u, v:         f64,
+	u_clamped:    bool,
+	v_clamped:    bool,
+}
+
+// 0076: Brush's Jacobian clamp (brush-render camera.rs,
+// calculate_jacobian_clamp_limits; 3DGS's computeCov2D clamps the same at
+// 1.3 tan(fov / 2)). The covariance's Jacobian is taken at a centre held
+// within 15% of the image past each edge, so a splat near or past the edge of
+// the frame does not get a footprint (and gradients) that blow up with the
+// perspective. In owgpu's frame (RUB, tz < 0) with u = tx/tz, v = ty/tz the
+// centre lands at x = cx - fx u, y = cy + fy v, and cx, cy come out of the
+// projection's third column (colmap_proj). Returns u and v as clamped.
+JACOBIAN_CLAMP_MARGIN :: 0.15
+
+jacobian_clamp :: proc(t: [4]f64, P: matrix[4, 4]f64, screen: [2]f64, fx, fy: f64) -> (u, v: f64, u_clamped, v_clamped: bool) {
+	W, H := screen.x, screen.y
+	cx := (1 - P[0, 2]) * W * 0.5
+	cy := (P[1, 2] + 1) * H * 0.5
+	m := JACOBIAN_CLAMP_MARGIN
+	u_lo, u_hi := (cx - (1 + m) * W) / fx, (cx + m * W) / fx
+	v_lo, v_hi := (-m * H - cy) / fy, ((1 + m) * H - cy) / fy
+	u, v = t.x / t.z, t.y / t.z
+	u_clamped = u < u_lo || u > u_hi
+	v_clamped = v < v_lo || v > v_hi
+	u = clamp(u, u_lo, u_hi)
+	v = clamp(v, v_lo, v_hi)
+	return
 }
 
 BRUSH_FLOOR_OPACITY_EPS :: 1e-6 // Brush's FLOOR_OPACITY_EPS
@@ -158,7 +190,9 @@ project_train_full :: proc(s: Train_Splat, cam: Project_Camera, floor: f64 = 0) 
 		k.J = {k.fx, 0, 0, 0, k.fy, 0}
 	} else {
 		tz := k.t.z
-		k.J = {k.fx / tz, 0, -k.fx * k.t.x / (tz * tz), 0, k.fy / tz, -k.fy * k.t.y / (tz * tz)}
+		// 0076: J at the clamped centre; unclamped, -fx u / tz = -fx tx / tz²
+		k.u, k.v, k.u_clamped, k.v_clamped = jacobian_clamp(k.t, k.P, screen, k.fx, k.fy)
+		k.J = {k.fx / tz, 0, -k.fx * k.u / tz, 0, k.fy / tz, -k.fy * k.v / tz}
 	}
 	cov := k.J * k.Sv * linalg.transpose(k.J)
 	k.c00, k.c01, k.c11 = cov[0, 0] + 0.3, cov[0, 1], cov[1, 1] + 0.3
@@ -229,11 +263,16 @@ project_train_backward :: proc(s: Train_Splat, cam: Project_Camera, g: Blend_Gra
 	gclip := [4]f64{g.centre.x * hw / cw, -g.centre.y * hh / cw, 0, -(g.centre.x * hw * k.clip.x - g.centre.y * hh * k.clip.y) / (cw * cw)}
 	gt := linalg.transpose(k.P) * gclip
 	if !cam.ortho {
-		tx, ty, tz := k.t.x, k.t.y, k.t.z
-		gt.x += gJ[0, 2] * -k.fx / (tz * tz)
-		gt.y += gJ[1, 2] * -k.fy / (tz * tz)
-		gt.z += gJ[0, 0] * -k.fx / (tz * tz) + gJ[0, 2] * 2 * k.fx * tx / (tz * tz * tz)
-		gt.z += gJ[1, 1] * -k.fy / (tz * tz) + gJ[1, 2] * 2 * k.fy * ty / (tz * tz * tz)
+		tz := k.t.z
+		// J02 = -fx u / tz. Unclamped, u = tx/tz: dJ02/dtx = -fx / tz²,
+		// dJ02/dtz = 2 fx u / tz². Clamped, u is a constant: nothing to tx,
+		// fx u / tz² to tz. The same for v and J12.
+		if !k.u_clamped do gt.x += gJ[0, 2] * -k.fx / (tz * tz)
+		if !k.v_clamped do gt.y += gJ[1, 2] * -k.fy / (tz * tz)
+		du: f64 = 1 if k.u_clamped else 2
+		dv: f64 = 1 if k.v_clamped else 2
+		gt.z += gJ[0, 0] * -k.fx / (tz * tz) + gJ[0, 2] * du * k.fx * k.u / (tz * tz)
+		gt.z += gJ[1, 1] * -k.fy / (tz * tz) + gJ[1, 2] * dv * k.fy * k.v / (tz * tz)
 	}
 	// t = V (pos, 1)
 	gpos := linalg.transpose(k.V) * gt

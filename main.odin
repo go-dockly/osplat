@@ -72,6 +72,7 @@ Options :: struct {
 	photo_bake_sh: bool,     // --photo-bake-sh: the SH averaged over the training cameras, as base colour
 	photo_sh:      bool,     // --photo-sh: judge with the .ply's view-dependent colour too
 	photo_dump:    string,   // --photo-dump: write the worst, median and best photo here
+	photo_renders: string,   // --photo-renders: write every held-out photo's render here, for tools/render_diff.py
 	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/mcmc.odin)
 	max_splats:    int,      // --max-splats: the cap of --from-points (default MAX_SPLATS_DEFAULT)
 	sh_degree:     int,      // --sh-degree: SH trained beside the colour, baked into it at export (0059)
@@ -151,6 +152,9 @@ usage :: proc() {
                  the scores use none (sandtable draws without one)
   --photo-sh     with --train 0: also judge with the .ply's view-dependent colour (SH 1 to 3)
   --photo-dump DIR  with --train 0: write the worst, median and best photo, render beside photo
+  --photo-renders DIR  with --train 0: write every held-out photo's render (and with --photo-sh its SH
+                 render, NAME_sh.png) from the .ply's f32 fields on black, as Brush's eval draws;
+                 set beside Brush's eval renders with tools/render_diff.py
   --from-points  with --colmap and --train N, no cloud: start from COLMAP's points3D.txt and densify
                  (--recipe) up to --max-splats; the whole scene trains, --export writes it all
                  (cut it afterwards: --cut ... --export with the trained file)
@@ -334,6 +338,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.photo_sh = true
 		case "--photo-dump":
 			o.photo_dump = next(args, &i) or_return
+		case "--photo-renders":
+			o.photo_renders = next(args, &i) or_return
 		case "--photo-size":
 			v := next(args, &i) or_return
 			o.photo_size = strconv.parse_int(v) or_return
@@ -514,8 +520,8 @@ main :: proc() {
 			fmt.eprintln("photos: training on photos needs --export OUT.ply (or .spz): the cut's trained splats are written there")
 			os.exit(2)
 		}
-		if opts.photo_sh || opts.photo_dump != "" {
-			fmt.eprintln("photos: --photo-sh and --photo-dump go with --train 0")
+		if opts.photo_sh || opts.photo_dump != "" || opts.photo_renders != "" {
+			fmt.eprintln("photos: --photo-sh, --photo-dump and --photo-renders go with --train 0")
 			os.exit(2)
 		}
 	} else if opts.photo_bake_sh && opts.colmap == "" {
@@ -755,7 +761,7 @@ main :: proc() {
 			fmt.eprintln("photos: --photo-sh reads the view-dependent colour from a .ply")
 			os.exit(2)
 		}
-		os.exit(0 if photo_judge(&g, cloud, opts.colmap, size, info.extent, opts.path if opts.photo_sh else "", opts.photo_dump, bake) else 1)
+		os.exit(0 if photo_judge(&g, cloud, opts.colmap, size, info.extent, opts.path if opts.photo_sh else "", opts.photo_dump, bake, opts.photo_renders, opts.path if source_is_ply else "") else 1)
 	}
 
 	// --train: repair the kept splats, then write them (--export) or show them

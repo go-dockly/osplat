@@ -32,7 +32,7 @@ On Linux (the development sandbox): build Odin at the same commit (it needs `llv
 
 ```
 odin build . -out:splatview -o:speed                 # after every change; -define:WGPU_DEBUG=true reports validation errors in full
-odin test cpu && odin test spz                       # 123 + 3 tests, no GPU
+odin test cpu && odin test spz                       # 125 + 3 tests, no GPU
 ./splatview cloud.ply                                # view a .ply or .spz
 ./splatview --help                                   # every flag
 ```
@@ -44,6 +44,7 @@ odin test cpu && odin test spz                       # 123 + 3 tests, no GPU
 | Prune, then repair by training | `./splatview --keep 0.35 --train 3000 --view $V --export repaired.spz FILE` |
 | Check COLMAP's poses | `./splatview --check colmap --colmap DIR` |
 | Judge a capture on the held-out photos | `./splatview --colmap DIR --train 0 FILE` |
+| Set its renders beside Brush's eval renders | `./splatview --colmap DIR --train 0 --photo-sh --photo-renders R FILE`, then `python3 tools/render_diff.py --brush EVAL_DIR --owgpu R --photos DIR/images` |
 | Train a capture further on the photos | `./splatview --colmap DIR --cut "…" --photo-lr 0.1 --photo-bake-sh --train 5000 --export OUT.ply FILE` |
 | Train a mission from COLMAP's points | `./splatview --colmap DIR --from-points --sh-degree 3 --train 30000 --bake-repair 3000 --export OUT.ply` |
 | Train it, then cut it to the game's count by Brush's score and repair | `./splatview --colmap DIR --from-points --sh-degree 3 --train 30000 --lod-splats 3000000 --bake-repair 3000 --export OUT.ply` |
@@ -118,6 +119,7 @@ A step at 2.03 M splats takes 36 ms in the orbit view: forward 9.7, backward 18.
 | From a capture | a `.ply` capture trains from its f32 fields and, with `--sh-degree`, its SH (the 8-bit packing, no SH before) | 0073 |
 | Clip planes | not ported: training culls past the far plane, Brush does not. The log's `clip planes` line counts what it culls of the trained splats | 0074 |
 | Splat-count reduction | `--lod-levels N`, `--lod-keep F`, `--lod-refine-steps N` as Brush's `--lod-*` (`lod.rs`, see below); `--lod-splats N` is owgpu's: one cut to N, held there | 0075 |
+| Jacobian clamp | the covariance's Jacobian taken at the centre held within 15% past each edge of the image (Brush's `calculate_jacobian_clamp_limits`, 3DGS's 1.3 tan(fov/2)), no gradient through a clamped coordinate; training only, the viewer keeps sandtable's | 0076 |
 | Not ported | LPIPS (off by default in Brush); Brush drops the fragment that would take a pixel below T 1e-4, owgpu blends it; `--lod-image-scale` (Brush halves the photos each level by default, owgpu repairs at the training size) | |
 
 **The 3D filter** (0067, `--min-scale-factor`, default 0.1). Each splat gets a floor in world units: √0.1 = 0.32 of a pixel at the nearest training camera, its distance over the focal at the photos' native size. The floor widens each axis to √(s² + f²) and thins the opacity by Π s / √(s² + f²) to keep the splat's energy, so a needle smaller than a pixel from every camera becomes a faint pixel-sized splat that does not alias. It is a constant to training and lives in the parameters' spare float after the log scale. There is none before the first refine. Each refine folds the floor into the scale and opacity, refines, and takes it again from the new positions, up to 90% of the run. From then on the last floor stays folded in. Folding and taking it again compounds the floor, as in Brush. The exported files and checkpoints have it folded in: plain splats that draw the same. The refine log prints the floor's quantiles and how many splats it widens by 10% or more, or thins to half their opacity.

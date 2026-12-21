@@ -194,6 +194,22 @@ photo_camera :: proc(ps: ^Photo_Set, i: int, extent: f32) -> cpu.Project_Camera 
 	}
 }
 
+// --photo-renders: step_init's background, black as Brush's eval
+@(private = "file")
+black: bool
+
+// --photo-renders: the render st.tb.image holds as DIR/<photo's stem><tag>.png
+@(private = "file")
+write_render :: proc(g: ^Gpu, st: ^Train_Step_Gpu, ps: ^Photo_Set, dir, name, tag: string) {
+	rgb, ok := render_rgb8(g, st)
+	if !ok do return
+	defer delete(rgb)
+	path := fmt.ctprintf("%s/%s%s.png", dir, filepath.stem(filepath.base(name)), tag)
+	if stbi.write_png(path, i32(ps.w), i32(ps.h), 3, raw_data(rgb), auto_cast (ps.w * 3)) == 0 {
+		fmt.eprintfln("photos: could not write %s", path)
+	}
+}
+
 // The render st.tb.image holds (after train_eval), as 8-bit RGB.
 @(private = "file")
 render_rgb8 :: proc(g: ^Gpu, st: ^Train_Step_Gpu) -> (rgb: []u8, ok: bool) {
@@ -327,7 +343,7 @@ photo_bake_sh :: proc(ps: ^Photo_Set, path: string, extent: f32, params: []Train
 	return true
 }
 
-photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, sh_path := "", dump_dir := "", bake_path := "") -> bool {
+photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, long_side: int, extent: f32, sh_path := "", dump_dir := "", bake_path := "", renders_dir := "", ply_path := "") -> bool {
 	if !g.has_float_atomics {
 		fmt.eprintln("photos: the adapter has no f32 atomics")
 		return false
@@ -349,6 +365,22 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 	params := make([]Train_Splat_32, n)
 	defer delete(params)
 	for s, i in splats do params[i] = train_splat_32(cpu.train_splat_from_packed(s))
+	// --photo-renders: the .ply's own f32 fields (0073's loader), not the
+	// viewer's packing (8-bit colour clamped to [0, 1], 16-bit scale and
+	// rotation), so the renders are the file's and can be set beside Brush's
+	if renders_dir != "" && ply_path != "" {
+		c, err := cpu.load_ply_train(ply_path)
+		if err != "" {
+			fmt.eprintfln("photos: --photo-renders: %s: %s; judging the packed copy", ply_path, err)
+		} else if len(c.splats) != n {
+			fmt.eprintfln("photos: --photo-renders: %s holds %d splats, %d loaded; judging the packed copy", ply_path, len(c.splats), n)
+			cpu.train_capture_destroy(&c)
+		} else {
+			for s, i in c.splats do params[i] = train_splat_32(s)
+			cpu.train_capture_destroy(&c)
+			fmt.println("photos: --photo-renders: judging the .ply's f32 fields, on black as Brush's eval")
+		}
+	}
 	if bake_path != "" && !photo_bake_sh(&ps, bake_path, extent, params) do return false
 
 	sh: cpu.Sh_Set
@@ -395,9 +427,13 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 		st = train_step_init(g, u32(len(params)), u32(ps.w), u32(ps.h), pairs) or_return
 		wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(params), uint(len(params) * 64))
 		bg8 := BACKGROUND
-		train_blend_set(g, &st.tb, [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255, cpu.ALPHA_MAX_TRAIN)
+		bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
+		if black do bg = {} // --photo-renders: Brush's eval draws on black
+		train_blend_set(g, &st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 		return st, true
 	}
+	black = renders_dir != ""
+	if renders_dir != "" do os.make_directory_all(renders_dir)
 	st := step_init(g, &ps, params, 0) or_return
 	defer train_step_destroy(&st)
 	grown := 0
@@ -435,10 +471,12 @@ photo_judge :: proc(g: ^Gpu, splats: []cpu.Packed_Splat, colmap_dir: string, lon
 			e = train_eval(g, &st, target, {cam}, {0}, true)
 		}
 		j := Judged{i = i, psnr = e.psnr, ssim = e.ssim}
+		if renders_dir != "" do write_render(g, &st, &ps, renders_dir, m.images[i].name, "")
 		if sh_path != "" {
 			sh_upload(g, &st, &ps, i, sh, sh_params, sh_rgb)
 			es := train_eval(g, &st, target, {cam}, {0}, true)
 			j.sh_psnr, j.sh_ssim = es.psnr, es.ssim
+			if renders_dir != "" do write_render(g, &st, &ps, renders_dir, m.images[i].name, "_sh")
 			pairs = max(pairs, es.pairs)
 			dc_upload(g, &st, params)
 		}

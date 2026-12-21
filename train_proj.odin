@@ -96,8 +96,15 @@ struct Proj {
 	coef: f32,
 	ratio_sq: vec3<f32>,
 	opac_open: bool,
+	// 0076: Brush's Jacobian clamp (cpu.jacobian_clamp): u = tx/tz, v = ty/tz as J takes them
+	u: f32,
+	v: f32,
+	u_clamped: bool,
+	v_clamped: bool,
 	out: Splat,
 }
+
+const JACOBIAN_CLAMP_MARGIN: f32 = 0.15;
 
 // cpu.Cull
 const VISIBLE: u32 = 0u;
@@ -143,7 +150,18 @@ fn project_full(sp: Train_Splat) -> Proj {
 		k.J = mat3x2<f32>(vec2<f32>(k.fx, 0.0), vec2<f32>(0.0, k.fy), vec2<f32>(0.0, 0.0));
 	} else {
 		let tz = k.t.z;
-		k.J = mat3x2<f32>(vec2<f32>(k.fx / tz, 0.0), vec2<f32>(0.0, k.fy / tz), vec2<f32>(-k.fx * k.t.x / (tz * tz), -k.fy * k.t.y / (tz * tz)));
+		// 0076: cpu.jacobian_clamp; cx and cy from the projection's third column
+		let W = C.screen.x; let H = C.screen.y; let m = JACOBIAN_CLAMP_MARGIN;
+		let cx = (1.0 - C.proj[2][0]) * W * 0.5;
+		let cy = (C.proj[2][1] + 1.0) * H * 0.5;
+		let u_lo = (cx - (1.0 + m) * W) / k.fx; let u_hi = (cx + m * W) / k.fx;
+		let v_lo = (-m * H - cy) / k.fy;        let v_hi = ((1.0 + m) * H - cy) / k.fy;
+		let u = k.t.x / tz; let v = k.t.y / tz;
+		k.u_clamped = u < u_lo || u > u_hi;
+		k.v_clamped = v < v_lo || v > v_hi;
+		k.u = clamp(u, u_lo, u_hi);
+		k.v = clamp(v, v_lo, v_hi);
+		k.J = mat3x2<f32>(vec2<f32>(k.fx / tz, 0.0), vec2<f32>(0.0, k.fy / tz), vec2<f32>(-k.fx * k.u / tz, -k.fy * k.v / tz));
 	}
 	let cov = k.J * k.Sv * transpose(k.J);
 	k.c = vec3<f32>(cov[0][0] + 0.3, cov[1][0], cov[1][1] + 0.3);
@@ -228,11 +246,14 @@ fn back(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 	let gclip = vec4<f32>(g_centre.x * hw / cw, -g_centre.y * hh / cw, 0.0, -(g_centre.x * hw * k.clip.x - g_centre.y * hh * k.clip.y) / (cw * cw));
 	var gt = transpose(C.proj) * gclip;
 	if (C.ortho == 0u) {
-		let tx = k.t.x; let ty = k.t.y; let tz = k.t.z;
-		gt.x += gJ[2][0] * -k.fx / (tz * tz);
-		gt.y += gJ[2][1] * -k.fy / (tz * tz);
-		gt.z += gJ[0][0] * -k.fx / (tz * tz) + gJ[2][0] * 2.0 * k.fx * tx / (tz * tz * tz);
-		gt.z += gJ[1][1] * -k.fy / (tz * tz) + gJ[2][1] * 2.0 * k.fy * ty / (tz * tz * tz);
+		let tz = k.t.z;
+		// 0076: as cpu.project_train_backward, nothing through a clamped u or v
+		if (!k.u_clamped) { gt.x += gJ[2][0] * -k.fx / (tz * tz); }
+		if (!k.v_clamped) { gt.y += gJ[2][1] * -k.fy / (tz * tz); }
+		let du = select(2.0, 1.0, k.u_clamped);
+		let dv = select(2.0, 1.0, k.v_clamped);
+		gt.z += gJ[0][0] * -k.fx / (tz * tz) + gJ[2][0] * du * k.fx * k.u / (tz * tz);
+		gt.z += gJ[1][1] * -k.fy / (tz * tz) + gJ[2][1] * dv * k.fy * k.v / (tz * tz);
 	}
 	out.pos = (transpose(C.view) * gt).xyz;
 
