@@ -21,27 +21,28 @@ draws & trains 3D Gaussians on `vendor:wgpu`.
   done
   ```
 - **GLFW**: system lib (`brew install glfw`).
-- **ospz & ozstd** ([algo-boyz/ospz](https://github.com/algo-boyz/ospz), [algo-boyz/ozstd](https://github.com/algo-boyz/ozstd)) checked out beside owgpu, for `.spz` files. Only `spz/` uses them. They fail `-vet`, so vet with `-vet -vet-packages:main,cpu,spz`.
+- **ospz & ozstd** ([algo-boyz/ospz](https://github.com/algo-boyz/ospz), [algo-boyz/ozstd](https://github.com/algo-boyz/ozstd)) checked out beside osplat, for `.spz` files. Only `spz/` uses them. They fail `-vet`, so vet with `-vet -vet-packages:main,check,cpu,gpu,render,spz,train`.
 
-On Linux (the dev sandbox): build Odin at same commit (needs `llvm-18-dev`), use`wgpu-linux-x86_64-*` zips, build stb with `bash build_stb.sh` in `vendor/stb/src`, run under `Xvfb` with Mesa's lavapipe. lavapipe is ok for checks but useless for timing.
+On Linux (the dev sandbox): build Odin at same commit (needs `llvm-18-dev`), use the `wgpu-linux-x86_64-*` zips, build stb with `bash build_stb.sh` in `vendor/stb/src`, run under `Xvfb` with Mesa's lavapipe. lavapipe is ok for checks but useless for timing.
 
 ## Run
 
 ```
-odin build . -out:osplat -o:speed                 # -define:WGPU_DEBUG=true reports validation errors
-odin test cpu && odin test spz                       # 128 tests, no GPU
-./osplat cloud.ply                                # view .ply or .spz
-./osplat --help                                   # every flag
+odin build . -out:osplat -o:speed                                   # -define:WGPU_DEBUG=true reports validation errors
+odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train  # vet
+odin test cpu && odin test spz                                      # 128 tests, no GPU
+./osplat cloud.ply                                                  # view .ply or .spz
+./osplat --help                                                     # every flag
 ```
 
-| Task | Comm& |
+| Task | Command |
 |---|---|
 | Time the game cam | `./osplat --camera game --view X,Y,Z,AZ,H --seconds 15 FILE` |
 | Prune to share that shows most | `./osplat --keep 0.5 --export out.spz FILE` |
 | Prune, then repair by training | `./osplat --keep 0.35 --train 3000 --view $V --export repaired.spz FILE` |
 | Check COLMAP poses | `./osplat --check colmap --colmap DIR` |
 | Judge capture on held-out photos | `./osplat --colmap DIR --train 0 FILE` |
-| Set its renders beside Brush's eval renders | `./osplat --colmap DIR --train 0 --photo-sh --photo-renders R FILE`, then `python3 tools/render_diff.py --brush EVAL_DIR --owgpu R --photos DIR/images` |
+| Render the held-out photos as Brush's eval does | `./osplat --colmap DIR --train 0 --photo-sh --photo-renders R FILE` |
 | Train a capture further on photos | `./osplat --colmap DIR --cut "…" --photo-lr 0.1 --photo-bake-sh --train 5000 --export OUT.ply FILE` |
 | Train a scene from COLMAP points | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --bake-repair 3000 --export OUT.ply` |
 | Train, then cut it to the scene count by Brush's score & repair | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --lod-splats 3000000 --bake-repair 3000 --export OUT.ply` |
@@ -50,6 +51,20 @@ odin test cpu && odin test spz                       # 128 tests, no GPU
 `DIR` collector's `recon/undistorted`: text COLMAP model, aligned & undistorted to pinhole cam with its photos.
 
 **Keys** `V` orbit or game cam, `P` draw mode (tiles, Gaussians, points, none), `C` crisp, `G` grid, `R` reset, `Esc` quit. Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°. `B` draws a cut on the ground (`O` rectangle or ellipse, `Up`/`Down` its top, with `Shift` its bottom, `I` whole splats only, `Enter` applies & prints its `--cut`, `X` exports it).
+
+## Layout
+
+Each folder is one Odin package; a package imports only the ones below it in this list.
+
+| Package | Holds |
+|---|---|
+| `.` (main) | the program: `main.odin` runs the stages in order; `options.odin` (flags and which go together), `load.odin`, `export.odin`, `training.odin`, `checks.odin`, `viewer*.odin` |
+| `train/` | training on the GPU: blend, projection, step, loss & Adam, SH, Brush's refine, repair, photos, the sensitivity score, export |
+| `render/` | the viewer's passes: splats, grid, draw, project, sort, scan, tiles, the game camera's target, the GPU timer |
+| `gpu/` | the device & surface, and the buffer helpers every pass uses |
+| `check/` | `--check`'s output: detail lines, headlines, the summary |
+| `spz/` | `.spz` load and export through ospz |
+| `cpu/` | the f64 references every GPU stage is checked against, and everything that needs no GPU (loading, cameras, cuts, recipes); its tests |
 
 ## The viewer
 
