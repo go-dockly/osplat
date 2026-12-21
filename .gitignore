@@ -1,7 +1,5 @@
 # odin build . -out:splatview
-splatview
-assets/
+osplat
 *.ply
-*.spz
 *.log
 *.bin
