@@ -79,8 +79,9 @@ expect "judge sh" "sh >= 40 and baked >= base + 2" base="$(psnr "held-out photos
 
 # Training, broken off and resumed: the resumed run must save, go on from its
 # step and land where an unbroken run does. Two unbroken runs differ in the
-# last bits (the blend's atomicAdd), about 1e-4 of the loss; a resume that
-# leaves out Adam's moments or a generator is off by 5e-3.
+# last bits (the blend's atomicAdd): 1e-4 of the loss early, up to 8e-4 by
+# step 450; a resume that leaves out Adam's moments and the refines'
+# generator was 5e-3 off by step 250 and 3e-2 by step 500.
 resume_test() {
 	local name=$1 at=$2 last=$3
 	shift 3
@@ -95,7 +96,7 @@ resume_test() {
 	grep -q "resumed from .* step $at of" "$cut.resumed.log" && pass "$name: resumed at step $at" || fail "$name: not resumed at step $at"
 	[ ! -f "$cut.resume" ] && [ -f "$cut.ply" ] && pass "$name: exported, the resume file removed" || fail "$name: export or resume file wrong"
 	grep -qE "train: step +$at/" "$cut.resumed.log" && fail "$name: the resumed run trained step $at again" || true
-	expect "$name: resumed against unbroken" "abs(cut - full) <= 1e-3 * full and abs(cut_psnr - full_psnr) <= 0.2" \
+	expect "$name: resumed against unbroken" "abs(cut - full) <= 2.5e-3 * full and abs(cut_psnr - full_psnr) <= 0.2" \
 		full="$(loss_at "$last" "$full.log")" cut="$(loss_at "$last" "$cut.resumed.log")" \
 		full_psnr="$(psnr "after  held out" "$full.log")" cut_psnr="$(psnr "after  held out" "$cut.resumed.log")"
 	expect "$name: training improves on the held-out photos" "after >= before + $MIN_GAIN" \
