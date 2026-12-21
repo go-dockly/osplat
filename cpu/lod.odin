@@ -17,14 +17,14 @@ package cpu
 //           max(1, n x keep) truncated)
 //   repair  the trainer made again (Adam's moments, its step and the
 //           position's schedule from step 1, the box from the kept),
-//           refined as in training: owgpu's cpu.brush_refine with the
+//           refined as in training: osplat's cpu.brush_refine with the
 //           global step, past the run, does what Brush's does there (no
 //           growth, no opacity decay, the 3D filter's floor not taken)
 //
 // The score does not care about the frame or the loss's scale: RDF to RUB
 // flips the sign of y and z in J, D H D with det D² = 1, and a loss summed
 // instead of averaged scales J by c, log det by 12 ln c, the same for
-// every splat. owgpu's training uses the mean, as Brush's.
+// every splat. osplat's training uses the mean, as Brush's.
 
 import "core:math"
 import "core:slice"
@@ -101,18 +101,6 @@ lod_keep_mask :: proc(scores: []f32, target: int, allocator := context.allocator
 	})
 	for k in 0 ..< target do mask[idx[k].i] = true
 	return mask
-}
-
-// The score of each splat from its J in each photo: js[photo][splat]. The
-// reference for the GPU's (train_lod.odin), in f64.
-lod_scores :: proc(js: [][][6]f64, n: int, allocator := context.allocator) -> []f64 {
-	out := make([]f64, n, allocator)
-	for i in 0 ..< n {
-		h: [LOD_H]f64
-		for view in js do lod_hessian_add(&h, view[i])
-		out[i] = lod_log_det(lod_unpack(h))
-	}
-	return out
 }
 
 // What two choices of the same count share: |a ∩ b| / |a ∪ b|

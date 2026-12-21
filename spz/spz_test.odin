@@ -52,7 +52,7 @@ random_ply :: proc(n: int) -> []u8 {
 	return b.buf[:]
 }
 
-// The .ply loaded as owgpu loads it (cpu), and the .spz ospz makes of it the
+// The .ply loaded as osplat loads it (cpu), and the .spz ospz makes of it the
 // way its cli does (load to RUB, save from RUB) loaded through load_spz_bytes:
 // the same splats, to SPZ's quantisation. A wrong axis, sign or quaternion
 // order would be off by metres or turn the covariance; quantisation is
@@ -63,7 +63,7 @@ spz_loads_as_its_ply :: proc(t: ^testing.T) {
 	N :: 2000
 	ply := random_ply(N)
 
-	// owgpu's own .ply path
+	// osplat's own .ply path
 	h, perr, _ := cpu.ply_parse_header(ply)
 	testing.expect_value(t, perr, cpu.Ply_Error.None)
 	want := make([dynamic]cpu.Packed_Splat, context.temp_allocator)
@@ -111,9 +111,9 @@ spz_loads_as_its_ply :: proc(t: ^testing.T) {
 @(test)
 spz_cut_and_convert :: proc(t: ^testing.T) {
 	dir := os.temp_directory(context.temp_allocator) or_else "/tmp"
-	ply_path := fmt.tprintf("%s/owgpu_spz_test.ply", dir)
-	spz_path := fmt.tprintf("%s/owgpu_spz_test.spz", dir)
-	cut_path := fmt.tprintf("%s/owgpu_spz_test_cut.spz", dir)
+	ply_path := fmt.tprintf("%s/osplat_spz_test.ply", dir)
+	spz_path := fmt.tprintf("%s/osplat_spz_test.spz", dir)
+	cut_path := fmt.tprintf("%s/osplat_spz_test_cut.spz", dir)
 	defer os.remove(ply_path)
 	defer os.remove(spz_path)
 	defer os.remove(cut_path)
@@ -146,9 +146,9 @@ spz_cut_and_convert :: proc(t: ^testing.T) {
 @(test)
 spz_export_keeps_the_share :: proc(t: ^testing.T) {
 	dir := os.temp_directory(context.temp_allocator) or_else "/tmp"
-	ply_path := fmt.tprintf("%s/owgpu_spz_keep.ply", dir)
-	spz_path := fmt.tprintf("%s/owgpu_spz_keep.spz", dir)
-	out_path := fmt.tprintf("%s/owgpu_spz_keep_out.spz", dir)
+	ply_path := fmt.tprintf("%s/osplat_spz_keep.ply", dir)
+	spz_path := fmt.tprintf("%s/osplat_spz_keep.spz", dir)
+	out_path := fmt.tprintf("%s/osplat_spz_keep_out.spz", dir)
 	defer os.remove(ply_path)
 	defer os.remove(spz_path)
 	defer os.remove(out_path)

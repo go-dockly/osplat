@@ -136,7 +136,7 @@ TRAIN_PLY_PROPERTIES :: [?]string {
 write_train_ply :: proc(path: string, splats: []Train_Splat) -> string {
 	props := TRAIN_PLY_PROPERTIES
 	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, "ply\nformat binary_little_endian 1.0\ncomment trained by owgpu (--train)\n")
+	strings.write_string(&b, "ply\nformat binary_little_endian 1.0\ncomment trained by osplat (--train)\n")
 	fmt.sbprintf(&b, "element vertex %d\n", len(splats))
 	for p in props do fmt.sbprintf(&b, "property float %s\n", p)
 	strings.write_string(&b, "end_header\n")

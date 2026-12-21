@@ -94,7 +94,7 @@ Train_Proj :: struct {
 // 1.3 tan(fov / 2)). The covariance's Jacobian is taken at a centre held
 // within 15% of the image past each edge, so a splat near or past the edge of
 // the frame does not get a footprint (and gradients) that blow up with the
-// perspective. In owgpu's frame (RUB, tz < 0) with u = tx/tz, v = ty/tz the
+// perspective. In osplat's frame (RUB, tz < 0) with u = tx/tz, v = ty/tz the
 // centre lands at x = cx - fx u, y = cy + fy v, and cx, cy come out of the
 // projection's third column (colmap_proj). Returns u and v as clamped.
 JACOBIAN_CLAMP_MARGIN :: 0.15

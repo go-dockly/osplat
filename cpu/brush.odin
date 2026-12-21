@@ -13,7 +13,7 @@ package cpu
 // refine. It falls exponentially from 2e-5 to 2e-7 of that size over the run:
 // lr(n) = 2e-5 decay^(n - 1) size, decay = (2e-7 / 2e-5)^(1 / steps).
 // The colour's 2e-3 is on the SH coefficient's DC term, and a step of it
-// moves the colour by SH_C0 of that: owgpu trains the colour itself, so its
+// moves the colour by SH_C0 of that: osplat trains the colour itself, so its
 // rate is 2e-3 SH_C0. The higher SH bands (0059's rest, in SH units) take
 // 2e-3 / 10, from step 1 (Brush has no degree ramp).
 //
@@ -34,7 +34,7 @@ package cpu
 //   weight  the most one step gave: the sum over the splat's fragments of
 //           |dL/dcentre (pixels) * (w, h)| / the pixel's final alpha (at
 //           least 1e-5), Brush's v_refine_weight; Brush leaves out fragments
-//           at its alpha cap, owgpu those its alpha_max clamps
+//           at its alpha cap, osplat those its alpha_max clamps
 //   seen    the steps whose forward drew it (blended a fragment of it), not
 //           merely did not cull it: Brush's vis_weight sums its rasteriser's
 //           visible. A splat hidden behind a surface, or too faint to reach
@@ -124,7 +124,7 @@ brush_lr_position :: proc(n, steps: int, median_size: f64) -> f64 {
 	return BRUSH_LR_MEAN * math.pow(decay, f64(n - 1)) * median_size
 }
 
-// Brush's rates in owgpu's parameters (the colour in RGB, see above); the
+// Brush's rates in osplat's parameters (the colour in RGB, see above); the
 // position's is set each step by brush_lr_position
 brush_adam :: proc(median_size: f64) -> Adam {
 	return {
@@ -300,7 +300,7 @@ is_finite_f32 :: #force_inline proc(x: f32) -> bool {
 //            the parent's left as it is; both their Adam moments cleared
 //   decay    every splat's opacity less 0.004 (1 - iter / steps), clamped to
 //            [1e-12, 1 - 1e-12]
-// Brush removes the pruned and appends the children; owgpu puts the children
+// Brush removes the pruned and appends the children; osplat puts the children
 // into the pruned slots first, then past the live, so no live splat moves
 // (the SH's copies stay a plain copy, cpu.Refine_Moves phase 0). Slots left
 // empty (fewer children than pruned, which Brush's sampling only allows when
@@ -581,7 +581,7 @@ brush_sample :: proc(weights: []f64, k: int, gen: rand.Generator) -> []int {
 // one tensor row of (degree + 1)² coefficients by 3 channels, the DC first,
 // and its second moment as one number a row: the mean of g² over the row.
 // The DC steps at 2e-3, the bands at 2e-3 / 10, each m / (sqrt(v) + eps)
-// with that shared v. owgpu keeps the DC as the base colour in RGB, base =
+// with that shared v. osplat keeps the DC as the base colour in RGB, base =
 // SH_C0 dc + 0.5, so dL/ddc = SH_C0 dL/dbase and a step of dc moves the base
 // by SH_C0 of it: here the base's m is in RGB, the row's v takes SH_C0² g²
 // for it, and the base moves by SH_C0² lr_dc m / (sqrt(v) + eps). Not

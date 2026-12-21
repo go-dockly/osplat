@@ -27,7 +27,7 @@ rec :: proc(x, y_up, z_back: f64, extra: f64, opacity := 5.0, log_scale := -3.0)
 
 @(private = "file")
 temp :: proc(name: string) -> string {
-	return fmt.tprintf("%s/owgpu_export_%s.ply", os.temp_directory(context.temp_allocator) or_else "/tmp", name)
+	return fmt.tprintf("%s/osplat_export_%s.ply", os.temp_directory(context.temp_allocator) or_else "/tmp", name)
 }
 
 // The cut file holds the kept records byte for byte, the extra property

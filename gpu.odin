@@ -160,7 +160,7 @@ gpu_init :: proc(window: glfw.WindowHandle, opts: Gpu_Options, width, height: i3
 	wgpu.AdapterRequestDevice(
 		g.adapter,
 		&{
-			label = "splatview",
+			label = "osplat",
 			requiredFeatureCount = uint(n_features),
 			requiredFeatures = &features[0],
 			requiredLimits = &g.limits,

@@ -60,7 +60,7 @@ brush_record :: proc(pos: [3]f64, dc: [3]f64, opacity: f64, scale: [3]f64, rot: 
 
 @(private = "file")
 write_temp :: proc(t: ^testing.T, name: string, data: []u8) -> string {
-	path := fmt.tprintf("%s/owgpu_test_%s.ply", os.temp_directory(context.temp_allocator) or_else "/tmp", name)
+	path := fmt.tprintf("%s/osplat_test_%s.ply", os.temp_directory(context.temp_allocator) or_else "/tmp", name)
 	testing.expect(t, os.write_entire_file(path, data) == nil, "write temp file")
 	return path
 }
@@ -246,6 +246,6 @@ load_file :: proc(t: ^testing.T) {
 	_, _, err, _ = load_ply(short)
 	testing.expect_value(t, err, Ply_Error.Truncated)
 
-	_, _, err, _ = load_ply("/nonexistent/owgpu.ply")
+	_, _, err, _ = load_ply("/nonexistent/osplat.ply")
 	testing.expect_value(t, err, Ply_Error.Io)
 }

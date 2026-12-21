@@ -1,4 +1,4 @@
-# odin build . -out:splatview
+# odin build . -out:osplat
 osplat
 *.ply
 *.log

@@ -68,7 +68,7 @@ sh_load_aligned :: proc(t: ^testing.T) {
 		bytes := transmute([59 * 4]u8)rec
 		append(&data, ..bytes[:])
 	}
-	path := fmt.tprintf("%s/owgpu_sh_test.ply", os.temp_directory(context.temp_allocator) or_else "/tmp")
+	path := fmt.tprintf("%s/osplat_sh_test.ply", os.temp_directory(context.temp_allocator) or_else "/tmp")
 	testing.expect(t, os.write_entire_file(path, data[:]) == nil)
 	defer os.remove(path)
 

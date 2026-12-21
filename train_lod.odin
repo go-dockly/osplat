@@ -266,6 +266,11 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 	defer delete(h64)
 	gr := make([]Train_Splat_32, n)
 	defer delete(gr)
+	// the views that gave each splat a gradient: under 6, H is a sum of fewer
+	// than 6 rank-one terms and singular, so its log det is -inf exactly and
+	// only rounding makes either precision's Cholesky finite
+	seen := make([]u8, n)
+	defer delete(seen)
 	dl_err: f64
 	moved := 0
 	for v in 0 ..< VIEWS {
@@ -299,7 +304,10 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 		if !read_rows(g, st.tp.grads, gr) do return false
 		for i in 0 ..< n {
 			j := [6]f64{f64(gr[i].pos.x), f64(gr[i].pos.y), f64(gr[i].pos.z), f64(gr[i].log_scale.x), f64(gr[i].log_scale.y), f64(gr[i].log_scale.z)}
-			if j != {} do moved += 1
+			if j != {} {
+				moved += 1
+				seen[i] += 1
+			}
 			cpu.lod_hessian_add(&h64[i], j)
 		}
 	}
@@ -320,8 +328,12 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 
 	ref := make([]f32, n)
 	defer delete(ref)
+	// the cut compared on exact scores: a singular H's -inf in both, whatever
+	// rounding gave the GPU's
+	cut_scores := make([]f32, n)
+	defer delete(cut_scores)
 	h_err, ld_err: f64
-	finite, inf_both, inf_one := 0, 0, 0
+	finite, inf_both, inf_one, singular := 0, 0, 0, 0
 	for i in 0 ..< n {
 		hg: [cpu.LOD_H]f32
 		for k in 0 ..< 12 do hg[k] = ha[i][k / 4][k % 4]
@@ -331,6 +343,11 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 		if most > 0 do for k in 0 ..< cpu.LOD_H do h_err = max(h_err, abs(f64(hg[k]) - h64[i][k]) / most)
 		want := cpu.lod_log_det(cpu.lod_unpack(hg))
 		ref[i] = f32(cpu.lod_log_det(cpu.lod_unpack(h64[i])))
+		cut_scores[i] = scores[i]
+		if seen[i] < 6 {
+			singular += 1
+			ref[i], cut_scores[i] = math.inf_f32(-1), math.inf_f32(-1)
+		}
 		gi, wi := math.is_inf(scores[i], -1), math.is_inf(want, -1)
 		switch {
 		case gi && wi: inf_both += 1
@@ -341,7 +358,7 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 		}
 	}
 	target := cpu.lod_target(n, 0.5)
-	mg := cpu.lod_keep_mask(scores, target)
+	mg := cpu.lod_keep_mask(cut_scores, target)
 	defer delete(mg)
 	mc := cpu.lod_keep_mask(ref, target)
 	defer delete(mc)
@@ -350,8 +367,8 @@ train_lod_check :: proc(g: ^Gpu, cloud: []cpu.Packed_Splat, center: cpu.Vec3, ex
 	cut := f64(shared) / f64(max(target, 1))
 	all := h_err <= LOD_CHECK_H && ld_err <= LOD_CHECK_LOG_DET && inf_one <= max(2, n / 10000) && cut >= LOD_CHECK_CUT && dl_err <= 1e-4 && finite > 0 && changed == 0
 	check_headline(
-		"check lod      %s  |  %d splats, %d views at %d x %d, %d splat-views with a gradient  |  H %.1e of its largest  |  log det on the GPU's H: %d finite, worst %.1e; %d -inf both, %d one side  |  the cut at half: %.4f shared with the f64 H's  |  dL/dC at lambda 0 %.1e  |  parameters changed %d",
-		"ok" if all else "MISMATCH", n, VIEWS, w, h, moved, h_err, finite, ld_err, inf_both, inf_one, cut, dl_err, changed,
+		"check lod      %s  |  %d splats, %d views at %d x %d, %d splat-views with a gradient  |  H %.1e of its largest  |  log det on the GPU's H: %d finite, worst %.1e; %d -inf both, %d one side  |  the cut at half: %.4f shared with the f64 H's (%d singular, seen by under 6 views)  |  dL/dC at lambda 0 %.1e  |  parameters changed %d",
+		"ok" if all else "MISMATCH", n, VIEWS, w, h, moved, h_err, finite, ld_err, inf_both, inf_one, cut, singular, dl_err, changed,
 	)
 	return all
 }

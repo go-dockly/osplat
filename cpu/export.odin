@@ -136,13 +136,13 @@ export_header :: proc(src_header: string, count: int, f: Export_Filter) -> (stri
 	for line in strings.split_lines_iterator(&rest) {
 		words := strings.fields(line, context.temp_allocator)
 		if len(words) == 3 && words[0] == "element" && words[1] == "vertex" {
-			for c in ([]Cut{f.cut, f.live}) do if c.kind != .None do fmt.sbprintf(&b, "comment cut by owgpu splatview: --cut \"%s\"\n", format_cut(c))
+			for c in ([]Cut{f.cut, f.live}) do if c.kind != .None do fmt.sbprintf(&b, "comment cut by osplat: --cut \"%s\"\n", format_cut(c))
 			if len(f.crop) >= 3 {
-				strings.write_string(&b, "comment cropped by owgpu splatview: --crop \"")
+				strings.write_string(&b, "comment cropped by osplat: --crop \"")
 				for q, k in f.crop do fmt.sbprintf(&b, "%s%g,%g", ";" if k > 0 else "", q.x, q.y)
 				strings.write_string(&b, "\"\n")
 			}
-			if f.keep > 0 && f.keep < 1 do fmt.sbprintf(&b, "comment pruned by owgpu splatview: --keep %g\n", f.keep)
+			if f.keep > 0 && f.keep < 1 do fmt.sbprintf(&b, "comment pruned by osplat: --keep %g\n", f.keep)
 			fmt.sbprintf(&b, "element vertex %d\n", count)
 			found = true
 			continue

@@ -25,7 +25,7 @@ train_ply_round_trip :: proc(t: ^testing.T) {
 			colour        = {rand.float64(), rand.float64(), rand.float64()},
 		}
 	}
-	path := "/tmp/owgpu_train_ply_round_trip.ply"
+	path := "/tmp/osplat_train_ply_round_trip.ply"
 	testing.expect_value(t, write_train_ply(path, splats), "")
 	defer os.remove(path)
 	loaded, info, err, detail := load_ply(path, context.temp_allocator)
@@ -124,7 +124,7 @@ train_capture_load :: proc(t: ^testing.T) {
 		rec({-4, 5, -6}, -0.7, -0.2, 3, -13.5), // past pack_splat's scale clamp
 	}
 	data := make_ply(props[:], records)
-	path := fmt.tprintf("%s/owgpu_test_capture.ply", os.temp_directory(context.temp_allocator) or_else "/tmp")
+	path := fmt.tprintf("%s/osplat_test_capture.ply", os.temp_directory(context.temp_allocator) or_else "/tmp")
 	testing.expect(t, os.write_entire_file(path, data) == nil)
 	packed, _, perr, _ := load_ply(path, context.temp_allocator)
 	c, err := load_ply_train(path, context.temp_allocator)

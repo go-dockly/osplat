@@ -369,7 +369,7 @@ brush_background_draws :: proc(t: ^testing.T) {
 }
 
 // Adam-mini against Brush's own form: a row of 16 x 3 coefficients in SH
-// units, the DC first, one v a row, five steps; owgpu's base colour in RGB
+// units, the DC first, one v a row, five steps; osplat's base colour in RGB
 // must follow SH_C0 dc + 0.5, and the bands match
 @(test)
 brush_adam_mini_matches_brush :: proc(t: ^testing.T) {
@@ -379,7 +379,7 @@ brush_adam_mini_matches_brush :: proc(t: ^testing.T) {
 	row: [48]f64
 	m: [48]f64
 	v_brush: f64
-	// owgpu's
+	// osplat's
 	base := [3]f64{0.4, 0.5, 0.6}
 	for c in 0 ..< 3 do row[c] = (base[c] - 0.5) / SH_C0_64
 	rest: [45]f64

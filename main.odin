@@ -1,6 +1,6 @@
 package main
 
-// splatview: the wgpu Gaussian-splat viewer prototype (see README.md).
+// osplat: a Gaussian-splat viewer and trainer on wgpu (see README.md).
 //
 // Window, device, frame loop, a frame-time readout, a .ply loaded, packed
 // and uploaded to one storage buffer, and two cameras: sandtable's free
@@ -72,11 +72,11 @@ Options :: struct {
 	photo_bake_sh: bool,     // --photo-bake-sh: the SH averaged over the training cameras, as base colour
 	photo_sh:      bool,     // --photo-sh: judge with the .ply's view-dependent colour too
 	photo_dump:    string,   // --photo-dump: write the worst, median and best photo here
-	photo_renders: string,   // --photo-renders: write every held-out photo's render here, for tools/render_diff.py
-	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/mcmc.odin)
-	max_splats:    int,      // --max-splats: the cap of --from-points (default MAX_SPLATS_DEFAULT)
+	photo_renders: string,   // --photo-renders: write every held-out photo's render here, as Brush's eval draws
+	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/brush.odin, cpu/mcmc.odin)
+	max_splats:    int,      // --max-splats: the cap of --from-points (default cpu.BRUSH_MAX_SPLATS, or MCMC_MAX_SPLATS)
 	sh_degree:     int,      // --sh-degree: SH trained beside the colour, baked into it at export (0059)
-	recipe:        cpu.Recipe, // --recipe: --from-points' training recipe, mcmc (default) or brush (0060)
+	recipe:        cpu.Recipe, // --recipe: --from-points' training recipe, brush (default since 0066) or mcmc
 	recipe_set:    bool,
 	min_scale:     f64,      // --min-scale-factor: Brush's 3D filter (0067); -1: Brush's 0.1
 	bake_repair:   int,      // --bake-repair: steps on the base colour after the SH bake (0068)
@@ -91,7 +91,7 @@ Options :: struct {
 	stats:         bool,           // count what the raster did in the last frame (tiles_count)
 }
 
-MAX_SPLATS_DEFAULT :: 3_000_000
+MCMC_MAX_SPLATS :: 3_000_000 // --recipe mcmc's cap (Brush's is cpu.BRUSH_MAX_SPLATS)
 
 // How long each sweep phase settles (pipeline switch, readbacks of the
 // phase before) before it is recorded.
@@ -110,7 +110,7 @@ Stored_View :: struct {
 }
 
 usage :: proc() {
-	fmt.eprintln(`usage: splatview [flags] [cloud.ply]
+	fmt.eprintln(`usage: osplat [flags] [cloud.ply | cloud.spz]
   --size WxH     window size in points, default 1280x720
   --vsync        cap at the display's refresh (default: uncapped, to measure)
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
@@ -153,8 +153,8 @@ usage :: proc() {
   --photo-sh     with --train 0: also judge with the .ply's view-dependent colour (SH 1 to 3)
   --photo-dump DIR  with --train 0: write the worst, median and best photo, render beside photo
   --photo-renders DIR  with --train 0: write every held-out photo's render (and with --photo-sh its SH
-                 render, NAME_sh.png) from the .ply's f32 fields on black, as Brush's eval draws;
-                 set beside Brush's eval renders with tools/render_diff.py
+                 render, NAME_sh.png) from the .ply's f32 fields on black, as Brush's eval draws,
+                 to set beside Brush's eval renders
   --from-points  with --colmap and --train N, no cloud: start from COLMAP's points3D.txt and densify
                  (--recipe) up to --max-splats; the whole scene trains, --export writes it all
                  (cut it afterwards: --cut ... --export with the trained file)
@@ -197,9 +197,9 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 	i, flag := 0, -1 // flag: where the flag being read starts; -1: said already, or help
 	defer if !ok && flag >= 0 {
 		if i == flag {
-			fmt.eprintfln("splatview: %s needs a value", args[flag])
+			fmt.eprintfln("osplat: %s needs a value", args[flag])
 		} else {
-			fmt.eprintfln("splatview: %s cannot take %q%s", args[flag], args[i], " (an empty shell variable before it?)" if strings.has_prefix(args[i], "--") else "")
+			fmt.eprintfln("osplat: %s cannot take %q%s", args[flag], args[i], " (an empty shell variable before it?)" if strings.has_prefix(args[i], "--") else "")
 		}
 	}
 	for ; i < len(args); i += 1 {
@@ -224,7 +224,7 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 					o.check = gs
 					i += 1
 				} else if !strings.has_prefix(v, "-") && !strings.contains_any(v, "/.") {
-					fmt.eprintfln("splatview: --check: %q is not a group (view, tiles, train, trainproj, step, fit, colmap, all; comma-separated)", v)
+					fmt.eprintfln("osplat: --check: %q is not a group (step, fit, sh, floor, lod, trainproj, train, tiles, view, colmap, all; comma-separated)", v)
 					flag = -1
 					return o, false
 				}
@@ -495,7 +495,7 @@ main :: proc() {
 			os.exit(2)
 		}
 		if !opts.recipe_set do opts.recipe = .Brush // 0066: Brush's recipe is the default
-		if opts.max_splats == 0 do opts.max_splats = cpu.BRUSH_MAX_SPLATS if opts.recipe == .Brush else MAX_SPLATS_DEFAULT
+		if opts.max_splats == 0 do opts.max_splats = cpu.BRUSH_MAX_SPLATS if opts.recipe == .Brush else MCMC_MAX_SPLATS
 		if opts.min_scale >= 0 && opts.recipe != .Brush {
 			fmt.eprintln("photos: --min-scale-factor is --recipe brush's 3D filter")
 			os.exit(2)
@@ -537,7 +537,7 @@ main :: proc() {
 	if opts.colmap != "" && opts.check != {} do opts.check += {.Colmap}
 	if .Colmap in opts.check {
 		if opts.colmap == "" {
-			fmt.eprintln("splatview: --check colmap needs --colmap DIR")
+			fmt.eprintln("osplat: --check colmap needs --colmap DIR")
 			os.exit(2)
 		}
 		check_begin()
@@ -684,7 +684,7 @@ main :: proc() {
 	// checks only: no window to show (the checks draw into their own buffers)
 	checks_only := opts.check != {} && opts.seconds == 0 && opts.sweep == 0
 	if checks_only || opts.train >= 0 do glfw.WindowHint(glfw.VISIBLE, glfw.FALSE)
-	window := glfw.CreateWindow(opts.width, opts.height, "splatview", nil, nil)
+	window := glfw.CreateWindow(opts.width, opts.height, "osplat", nil, nil)
 	if window == nil {
 		fmt.eprintln("glfw: no window")
 		os.exit(1)
@@ -1182,7 +1182,7 @@ main :: proc() {
 			}
 			if camera == .Game && applied.kind != .None do cam_part = fmt.tprintf("%s  |  CUT", cam_part)
 			title := fmt.ctprintf(
-				"splatview  %.0f fps  %.2f ms  p95 %.2f  |  %s  %v%s  |  gpu ms: %s  |  %.1f M pairs  |  %.2f of %.2f M %s  |  %dx%d %v  %v  |  %d errors",
+				"osplat  %.0f fps  %.2f ms  p95 %.2f  |  %s  %v%s  |  gpu ms: %s  |  %.1f M pairs  |  %.2f of %.2f M %s  |  %dx%d %v  %v  |  %d errors",
 				s.mean_fps, s.mean_ms, s.p95_ms, cam_part, mode, " crisp" if input.crisp && mode == .Gaussians else "", strings.join(gpu_parts[:], "  ", context.temp_allocator),
 				f64(timer.pairs) / 1e6, f64(timer.visible) / 1e6, f64(splats.count) / 1e6, "sorted" if camera == .Game else "visible",
 				g.config.width, g.config.height, g.config.presentMode, g.backend, gpu_errors,

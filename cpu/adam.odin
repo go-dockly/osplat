@@ -19,7 +19,7 @@ Adam :: struct {
 	// one second moment a splat (adam_colour_mini, the degree-0 case of
 	// brush_sh_adam_mini), and the parameter left free: Brush clamps only
 	// the colour it draws, at 0 (the projection's max(colour, 0)), and
-	// owgpu clamps to [0, 1] at export. Otherwise per channel, and
+	// osplat clamps to [0, 1] at export. Otherwise per channel, and
 	// clamped to [0, 1] after each step.
 	brush_colour: bool,
 }
@@ -69,7 +69,7 @@ adam_step :: proc(a: Adam, t: int, params, grads, m, v: []f64) {
 // 0072: Brush's Adam-mini on one splat's colour at SH degree 0 (adam_scaled.rs
 // with reduce_moment_2; brush_sh_adam_mini with no bands, unclamped): one
 // second moment over the three channels, the mean of (SH_C0 g)² (Brush's DC
-// is in SH units, owgpu's colour in RGB), kept in all three v slots; m per
+// is in SH units, osplat's colour in RGB), kept in all three v slots; m per
 // channel in RGB; each channel moves by SH_C0² lr_dc m / (sqrt(v) + eps),
 // lr_dc = a.lr_colour / SH_C0. No clamp.
 adam_colour_mini :: proc(a: Adam, t: int, colour, g, m, v: []f64) {
