@@ -134,6 +134,7 @@ Run both on one folder, then look at `home.ply` & `home_brush.ply` in the same v
 |---|---|---|
 | Haze & streaks *around* the place | seen only from far away | [trim it](#trim-the-edges) |
 | Haze or smears *in* the place | too few photos or angles there | [film it again & add the video](#add-a-video) |
+| Pieces hanging free in the air, by an `osplat` without `--attached` | sky & far background | the same `make` command again: only the clean-up is done anew |
 | Blobs floating in the air | sky, or light that changed | trim with a lower `--max-size`; next time lock exposure |
 | Shadows doubled, colours patchy | light changed between or during clips | film again in one session; [leave the odd clip out](#start-over-or-leave-a-video-out) |
 | Everything soft | blurred video, or cameras a little off | report: blurred frames? Fly slower. Cameras tilted or missing? `--matcher loops --redo` |

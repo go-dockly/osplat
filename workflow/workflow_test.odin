@@ -42,7 +42,7 @@ flags_after_the_dashes :: proc(t: ^testing.T) {
 the_crop :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	f, cut := clean_flags({alignment = Alignment{true, 30}}, -1)
-	testing.expect(t, cut == "ellipse,0,0,36,36,0" && has(f, "--cut", cut) && has(f, "--max-size", "2") && has(f, "--min-opacity", "0.05"))
+	testing.expect(t, cut == "ellipse,0,0,36,36,0" && has(f, "--cut", cut) && has(f, "--max-size", "2") && has(f, "--min-opacity", "0.05") && has(f, "--attached", "0.75"))
 	f, cut = clean_flags({alignment = Alignment{false, 5}}, -1)
 	testing.expect(t, cut == "ellipse,0,0,6,6,0" && has(f, "--max-size", "0.3"))
 	f, cut = clean_flags({}, -1)

@@ -170,7 +170,8 @@ export_drops_floaters :: proc(t: ^testing.T) {
 	testing.expect_value(t, info.kept, 2)
 	loaded, _, lerr, _ := load_ply(src, context.temp_allocator)
 	testing.expect_value(t, lerr, Ply_Error.None)
-	kept, faint, large, high := clean(loaded, c)
+	kept, faint, large, high, loose := clean(loaded, c)
+	testing.expect_value(t, loose, 0)
 	testing.expect_value(t, high, 0)
 	testing.expect_value(t, faint, 1)
 	testing.expect_value(t, large, 1)
@@ -190,4 +191,33 @@ export_drops_what_is_hidden_live :: proc(t: ^testing.T) {
 	for want, i in ([]bool{true, false, false, false, false}) do testing.expectf(t, keep[i] == want, "splat %d", i)
 	header, err := export_header("ply\nelement vertex 5\nend_header\n", 1, {live_clean = {max_size = 2, below = -1.5, capped = true}})
 	testing.expect(t, err == "" && header == "ply\ncomment cleaned by osplat: --max-size 2\ncomment cleaned by osplat: --below -1.5\nelement vertex 1\nend_header\n", header)
+}
+
+// --attached: a floor with a post on it stays, a cloud over it and a lone
+// splat go, a gap under the cell's size does not part a wall; the export
+// chooses as the load does, and what another limit dropped holds nothing up.
+@(test)
+export_drops_what_hangs_free :: proc(t: ^testing.T) {
+	splats := make([dynamic]Packed_Splat, context.temp_allocator)
+	put :: proc(s: ^[dynamic]Packed_Splat, x, y, z: f32, size: f16 = 0.1) {
+		append(s, Packed_Splat{pos = {x, y, z}, rgba = 230 << 24, rot = {0, 0, 0, 1}, scale = {size, size, 0.01, 0}})
+	}
+	for x in 0 ..< 30 do for z in 0 ..< 30 do put(&splats, 0.2 * f32(x), 0, 0.2 * f32(z))
+	for y in 1 ..= 20 do put(&splats, 3, 0.2 * f32(y), 3)    // the post
+	for y in 0 ..< 10 do put(&splats, 6.5, 0.2 * f32(y), 3)  // a wall 0.7 m off the floor
+	scene := len(splats)
+	for x in 0 ..< 10 do for z in 0 ..< 10 do put(&splats, 0.2 * f32(x), 7, 0.2 * f32(z)) // the cloud
+	put(&splats, 30, 2, 30)
+	cloud := len(splats)
+	for y in 1 ..= 16 do put(&splats, 0.5, 0.4 * f32(y), 0.5, 3) // blobs from the floor to the cloud, too large
+	loaded := make([]bool, len(splats), context.temp_allocator)
+	for &l in loaded do l = true
+	c := Clean{max_size = 2, attached = 0.75}
+	keep := export_select(splats[:], loaded, {clean = c})
+	defer delete(keep)
+	for k, i in keep do testing.expectf(t, k == (i < scene), "splat %d at %.1f: %v", i, splats[i].pos, k)
+	kept, _, large, _, loose := clean(splats[:], c)
+	testing.expect(t, len(kept) == scene && loose == cloud - scene && large == 16)
+	header, _ := export_header("ply\nelement vertex 5\nend_header\n", 1, {clean = {attached = 0.75}})
+	testing.expect(t, header == "ply\ncomment cleaned by osplat: --attached 0.75\nelement vertex 1\nend_header\n", header)
 }

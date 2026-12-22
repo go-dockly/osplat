@@ -38,14 +38,15 @@ Export_Filter :: struct {
 export_select :: proc(splats: []Packed_Splat, loaded: []bool, f: Export_Filter, allocator := context.allocator) -> []bool {
 	n := len(splats)
 	keep := make([]bool, n, allocator)
-	cand := make([dynamic]int, 0, n, context.temp_allocator)
+	tried := make([dynamic]int, 0, n, context.temp_allocator)
 	for p, i in splats {
 		if !loaded[i] do continue
 		if f.cut.kind != .None && !inside_cut_splat(f.cut, p) do continue
 		if len(f.crop) >= 3 && !inside_footprint(f.crop, p.pos.x, p.pos.z) do continue
 		if clean_drops(f.clean, p) do continue
-		append(&cand, i)
+		append(&tried, i)
 	}
+	cand := clean_attached(splats, tried[:], f.clean.attached)
 	if f.keep > 0 && f.keep < 1 {
 		scores := make([]f32, len(cand), context.temp_allocator)
 		for c, k in cand do scores[k] = importance(splats[c])
@@ -150,6 +151,7 @@ export_header :: proc(src_header: string, count: int, f: Export_Filter) -> (stri
 				if c.min_opacity > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: --min-opacity %g\n", c.min_opacity)
 				if c.max_size > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: --max-size %g\n", c.max_size)
 				if c.capped do fmt.sbprintf(&b, "comment cleaned by osplat: --below %g\n", c.below)
+				if c.attached > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: --attached %g\n", c.attached)
 			}
 			if f.keep > 0 && f.keep < 1 do fmt.sbprintf(&b, "comment pruned by osplat: --keep %g\n", f.keep)
 			fmt.sbprintf(&b, "element vertex %d\n", count)

@@ -111,9 +111,10 @@ load_source :: proc(opts: Options) -> Source {
 			if opts.crop != nil do kept = cpu.crop(kept, opts.crop)
 			cropped := len(kept)
 			if cpu.clean_active(opts.clean) {
-				faint, large, high: int
-				kept, faint, large, high = cpu.clean(kept, opts.clean)
+				faint, large, high, loose: int
+				kept, faint, large, high, loose = cpu.clean(kept, opts.clean)
 				fmt.printfln("clean: %d splats, %d fainter than %g and %d longer than %g m dropped%s", cropped, faint, opts.clean.min_opacity, large, opts.clean.max_size, fmt.tprintf(", %d higher than %g m", high, opts.clean.below) if opts.clean.capped else "")
+				if opts.clean.attached > 0 do fmt.printfln("clean: %d more hung free in the air, over %g m from the scene's largest piece", loose, opts.clean.attached)
 			}
 			// --train draws its targets from what --keep is about to compact away
 			if opts.train >= 0 && opts.keep < 1 do train_full = slice.clone(kept)

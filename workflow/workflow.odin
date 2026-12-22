@@ -37,6 +37,8 @@ RADIUS :: 1.2        // the crop, times the flight's radius
 MIN_OPACITY :: 0.05
 MAX_SIZE :: 2.0      // metres; without a scale, MAX_SIZE_SHARE of the crop's radius
 MAX_SIZE_SHARE :: 0.05
+ATTACHED :: 0.75     // metres: what hangs free of the scene goes (cpu.clean_attached)
+ATTACHED_SHARE :: 0.02
 
 Options :: struct {
 	input:    string,
@@ -166,8 +168,8 @@ clean_flags :: proc(r: Recon, radius: f64) -> (flags: []string, cut: string) {
 	a, aligned := r.alignment.?
 	m := radius
 	if m < 0 do m = RADIUS * a.radius if aligned else 0
-	if aligned && a.metric do append(&out, "--max-size", fmt.aprintf("%g", MAX_SIZE))
-	else if m > 0 do append(&out, "--max-size", fmt.aprintf("%.4g", MAX_SIZE_SHARE * m))
+	if aligned && a.metric do append(&out, "--max-size", fmt.aprintf("%g", MAX_SIZE), "--attached", fmt.aprintf("%g", ATTACHED))
+	else if m > 0 do append(&out, "--max-size", fmt.aprintf("%.4g", MAX_SIZE_SHARE * m), "--attached", fmt.aprintf("%.4g", ATTACHED_SHARE * m))
 	if m > 0 {
 		cut = fmt.aprintf("ellipse,0,0,%.4g,%.4g,0", m, m)
 		append(&out, "--cut", cut)

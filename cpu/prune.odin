@@ -16,7 +16,8 @@ package cpu
 //             fainter than --min-opacity, or whose longest axis is over
 //             --max-size metres (the blobs that stand in for sky and far
 //             background), or higher than --below: the sky over a roof is
-//             often neither faint nor large. Before keep.
+//             often neither faint nor large. Then what hangs free of the
+//             scene (--attached M). Before keep.
 //
 // All compact the array in place and keep the splats' order.
 
@@ -59,10 +60,11 @@ Clean :: struct {
 	max_size:    f32, // metres, a splat's longest axis (1 sigma)
 	below:       f32, // y, metres; the splats' centres
 	capped:      bool, // below counts
+	attached:    f32, // metres; > 0: only what hangs together with the scene, over gaps under this (clean_attached)
 }
 
 clean_active :: proc(c: Clean) -> bool {
-	return c.min_opacity > 0 || c.max_size > 0 || c.capped
+	return c.min_opacity > 0 || c.max_size > 0 || c.capped || c.attached > 0
 }
 
 clean_faint :: proc(c: Clean, s: Packed_Splat) -> bool {
@@ -81,9 +83,79 @@ clean_drops :: proc(c: Clean, s: Packed_Splat) -> bool {
 	return clean_faint(c, s) || clean_large(c, s) || clean_high(c, s)
 }
 
+ATTACHED_FILL :: 0.03 // the share of a cell's side its splats must cover to count
+
+// --attached M: of the splats in list, those in the largest piece that hangs
+// together; list keeps its order. Space is cut into cells of M metres; a cell
+// counts once its splats cover ATTACHED_FILL of its side (opacity times
+// footprint), and two cells touch over faces, edges and corners. What hangs
+// free in the air is not of the place: sky and far background that training
+// put before the photos. A property of the whole set, so it comes after the
+// limits a splat is tried by alone.
+//
+// Tried on two made scenes against what the camera would have seen from
+// places no photo was taken: with much haze +0.3 dB, with hardly any -0.03,
+// 0.4% and 0.1% of the true surface lost. Dropping what few photos saw lost
+// in both: a surface's splats lie in layers, and most show in few photos.
+clean_attached :: proc(splats: []Packed_Splat, list: []int, cell: f32) -> []int {
+	if cell <= 0 || len(list) == 0 do return list
+	at :: proc(p: Vec3, cell: f32) -> [3]i32 {
+		k: [3]i32
+		for c in 0 ..< 3 do k[c] = i32(math.floor(clamp(p[c] / cell, -1e8, 1e8)))
+		return k
+	}
+	Cell :: struct {
+		fill:  f32,
+		piece: i32, // 0: not looked at
+	}
+	cells := make(map[[3]i32]Cell)
+	defer delete(cells)
+	for i in list {
+		k := at(splats[i].pos, cell)
+		c := cells[k]
+		c.fill += 2 * math.PI * importance(splats[i]) / (cell * cell)
+		cells[k] = c
+	}
+	keys := make([dynamic][3]i32, 0, len(cells))
+	defer delete(keys)
+	for k, c in cells do if c.fill > ATTACHED_FILL do append(&keys, k)
+	todo: [dynamic][3]i32
+	defer delete(todo)
+	slice.sort_by(keys[:], proc(a, b: [3]i32) -> bool { // the map's order is not to choose between equals
+		return a.x < b.x if a.x != b.x else a.y < b.y if a.y != b.y else a.z < b.z
+	})
+	pieces, largest, most: i32
+	for start in keys {
+		if cells[start].piece != 0 do continue
+		pieces += 1
+		size: i32
+		(&cells[start]).piece = pieces
+		append(&todo, start)
+		for len(todo) > 0 {
+			k := pop(&todo)
+			size += 1
+			for dx in i32(-1) ..= 1 do for dy in i32(-1) ..= 1 do for dz in i32(-1) ..= 1 {
+				q := k + {dx, dy, dz}
+				c, known := &cells[q]
+				if !known || c.piece != 0 || c.fill <= ATTACHED_FILL do continue
+				c.piece = pieces
+				append(&todo, q)
+			}
+		}
+		if size > most do largest, most = pieces, size
+	}
+	if most == 0 do return list // nothing fills a cell: too coarse a scene to say
+	n := 0
+	for i in list do if cells[at(splats[i].pos, cell)].piece == largest {
+		list[n] = i
+		n += 1
+	}
+	return list[:n]
+}
+
 // Drops the floaters in place; how many were too faint, of the rest too
-// large, and of the rest too high.
-clean :: proc(splats: []Packed_Splat, c: Clean) -> (kept: []Packed_Splat, faint, large, high: int) {
+// large, of the rest too high, and of the rest hung loose.
+clean :: proc(splats: []Packed_Splat, c: Clean) -> (kept: []Packed_Splat, faint, large, high, loose: int) {
 	k := 0
 	for s in splats {
 		if clean_faint(c, s) do faint += 1
@@ -94,7 +166,13 @@ clean :: proc(splats: []Packed_Splat, c: Clean) -> (kept: []Packed_Splat, faint,
 			k += 1
 		}
 	}
-	return splats[:k], faint, large, high
+	if c.attached <= 0 do return splats[:k], faint, large, high, 0
+	list := make([]int, k)
+	defer delete(list)
+	for &l, i in list do l = i
+	stay := clean_attached(splats[:k], list, c.attached)
+	for i, j in stay do splats[j] = splats[i]
+	return splats[:len(stay)], faint, large, high, k - len(stay)
 }
 
 // The middle opacity and longest axis of the splats: limits that drop about
