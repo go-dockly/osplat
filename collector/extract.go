@@ -264,6 +264,7 @@ func runExtract(args []string) error {
 // renamed videos (which extract would otherwise add a second time) or
 // videos deleted on purpose. Without prune it only warns, because running
 // extract on one subfolder into a shared dataset is legitimate.
+// The same video seen from another folder is replaced without asking.
 func reportMissing(m *Manifest, inputAbs string, videos []string, imageDir string, prune bool) error {
 	present := map[string]bool{}
 	byName := map[string]string{}
@@ -282,6 +283,33 @@ func reportMissing(m *Manifest, inputAbs string, videos []string, imageDir strin
 			missing = append(missing, src.Path)
 		}
 	}
+	// a dataset made from home/videos and now asked for as home, or the other
+	// way: the same video, a.mp4 or videos/a.mp4. It is extracted again under
+	// its new name in this run, so its old frames go, or it counts twice.
+	remove := func(path string) (int, error) {
+		old, _ := filepath.Glob(filepath.Join(imageDir, sourceID(path)+"_*.jpg"))
+		for _, f := range old {
+			if err := os.Remove(f); err != nil {
+				return 0, err
+			}
+		}
+		m.Frames = removeSourceFrames(m.Frames, path)
+		m.Sources = removeSourceRecords(m.Sources, path)
+		return len(old), nil
+	}
+	var gone []string
+	for _, path := range missing {
+		now, ok := sameSeenFrom(filepath.ToSlash(path), present)
+		if !ok {
+			gone = append(gone, path)
+			continue
+		}
+		if _, err := remove(path); err != nil {
+			return err
+		}
+		fmt.Printf("%s is %s now\n", path, now)
+	}
+	missing = gone
 	if len(missing) == 0 {
 		return nil
 	}
@@ -294,21 +322,31 @@ func reportMissing(m *Manifest, inputAbs string, videos []string, imageDir strin
 			fmt.Fprintf(os.Stderr, "warning: %s is in the manifest but not under --input%s\n", path, hint)
 			continue
 		}
-		prefix := sourceID(path) + "_"
-		old, _ := filepath.Glob(filepath.Join(imageDir, prefix+"*.jpg"))
-		for _, f := range old {
-			if err := os.Remove(f); err != nil {
-				return err
-			}
+		n, err := remove(path)
+		if err != nil {
+			return err
 		}
-		m.Frames = removeSourceFrames(m.Frames, path)
-		m.Sources = removeSourceRecords(m.Sources, path)
-		fmt.Printf("pruned %s%s: %d frame(s) removed\n", path, hint, len(old))
+		fmt.Printf("pruned %s%s: %d frame(s) removed\n", path, hint, n)
 	}
 	if !prune {
 		fmt.Fprintln(os.Stderr, "  re-run with --prune to remove them and their frames")
 	}
 	return nil
+}
+
+// sameSeenFrom finds the one present path that is path seen from a folder
+// further up or down: one ends in the other, folder by folder.
+func sameSeenFrom(path string, present map[string]bool) (string, bool) {
+	found := ""
+	for p := range present {
+		if strings.HasSuffix(p, "/"+path) || strings.HasSuffix(path, "/"+p) {
+			if found != "" {
+				return "", false
+			}
+			found = p
+		}
+	}
+	return found, found != ""
 }
 
 func probeVideo(ffprobe, path string) (probeResult, error) {

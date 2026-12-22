@@ -401,8 +401,9 @@ func TestReportMissing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// clip.mp4 was extracted from the input root, then moved into aerial/.
-	oldFrame := filepath.Join(images, sourceID("clip.mp4")+"_000000.jpg")
+	// ground/clip.mp4 was extracted once; now only aerial/ has a clip.mp4.
+	// (The same video seen from another folder: moved_test.go.)
+	oldFrame := filepath.Join(images, sourceID("ground/clip.mp4")+"_000000.jpg")
 	keepFrame := filepath.Join(images, sourceID("aerial/clip.mp4")+"_000000.jpg")
 	for _, f := range []string{oldFrame, keepFrame} {
 		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
@@ -410,8 +411,8 @@ func TestReportMissing(t *testing.T) {
 		}
 	}
 	m := Manifest{
-		Sources: []SourceRecord{{Path: "clip.mp4"}, {Path: "aerial/clip.mp4"}},
-		Frames:  []FrameRecord{{Path: "images/a.jpg", Source: "clip.mp4"}, {Path: "images/b.jpg", Source: "aerial/clip.mp4"}},
+		Sources: []SourceRecord{{Path: "ground/clip.mp4"}, {Path: "aerial/clip.mp4"}},
+		Frames:  []FrameRecord{{Path: "images/a.jpg", Source: "ground/clip.mp4"}, {Path: "images/b.jpg", Source: "aerial/clip.mp4"}},
 	}
 	videos := []string{filepath.Join(input, "aerial", "clip.mp4")}
 
