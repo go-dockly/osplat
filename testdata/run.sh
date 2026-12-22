@@ -140,6 +140,27 @@ expect "refit" "after >= 25.9 and air_after <= 2.7 and clean >= after - 0.3" \
 	before="$(psnr "before held out" "$work/refit.log")" after="$(psnr "after  held out" "$work/refit.log")" clean="$(psnr "held-out photos" "$work/refit_judge.log")" \
 	air_before="$(python3 "$here/ply.py" floaters "$work/dirty.ply")" air_after="$(python3 "$here/ply.py" floaters "$work/refit_clean.ply")"
 
+echo "== osplat make, from a flight already prepared: killed in training, run again"
+flight=$work/flight
+mkdir -p "$flight/recon" && : > "$flight/a.mp4" && rm -rf "$flight/train"
+cp -R "$D" "$flight/recon/"
+echo '{"interval": "250ms", "sources": [{"path": "a.mp4"}]}' > "$flight/manifest.json"
+echo '{"undistort": "x"}' > "$flight/recon/state.json"
+echo '{"images": 16, "registered_share": 1, "best": {"registered": 16}, "alignment": {"metric": true, "flight_radius_p90": 4}}' > "$flight/recon/report.json"
+make_it() { "$bin" make "$flight" --out "$work/made.ply" --steps 400 --no-view -- --max-splats 50000 --save-every 100; }
+make_it > "$work/make1.log" 2>&1 &
+p=$!
+while kill -0 $p 2> /dev/null && ! grep -q "train: step 200 saved" "$work/make1.log"; do sleep 0.2; done
+kids=$(pgrep -P "$(pgrep -P $p | head -1)" 2> /dev/null; pgrep -P $p)
+# shellcheck disable=SC2086
+kill -9 $p $kids 2> /dev/null
+wait $p 2> /dev/null
+make_it > "$work/make2.log" 2>&1 && grep -q "resumed from .* step 200 of 400" "$work/make2.log" && pass "make: goes on from step 200" || fail "make: did not go on (see $work/make2.log)"
+grep -q -- "--cut ellipse,0,0,4.8,4.8,0" "$work/make2.log" && [ -s "$work/made.ply" ] && [ -s "$work/made_baked.ply" ] && grep -q "score on the held-out photos" "$work/made_report.md" && pass "make: cropped, cleaned, reported" || fail "make: a result is missing (see $work/make2.log)"
+rm -f "$work"/made*.ply "$work/made_report.md"
+make_it > "$work/make3.log" 2>&1
+[ "$(grep -c "done before, kept" "$work/make3.log")" = 2 ] && [ -s "$work/made_baked.ply" ] && pass "make: a third time trains nothing" || fail "make: did work again (see $work/make3.log)"
+
 echo "== the default cap fits the device"
 "$bin" --colmap "$D" --from-points --train 1 --export "$work/cap.ply" > "$work/cap.log" 2>&1 || fail "cap: the run failed (see $work/cap.log)"
 binds=$(grep -m1 -oE "the adapter binds [0-9]+ MiB" "$work/cap.log" | grep -oE "[0-9]+")

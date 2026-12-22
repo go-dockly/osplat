@@ -36,6 +36,7 @@ import "../gpu"
 // mostly a few pixels across and touch 1 to 4 tiles; an overflow is counted
 // and shown rather than written past the end.
 PAIRS_PER_SPLAT :: 4
+PAIRS_LEAST :: 2 << 20 // a small scene seen from close by wants many more a splat: without this the lower tiles went missing
 
 TILES_WGSL :: `
 struct Projected {
@@ -578,7 +579,7 @@ tiles_init :: proc(g: ^gpu.Device, p: ^Project, depth_sorted: wgpu.Buffer, w, h:
 	// can cover the whole screen: four times the pairs (the inside check
 	// view wants 2.2 times; the game camera is orthographic and wants none)
 	per := u64(PAIRS_PER_SPLAT) * (4 if cpu.footprint == .Brush else 1)
-	tl.capacity = u32(min(u64(p.count) * per, g.limits.maxStorageBufferBindingSize / 4, u64(max(u32))))
+	tl.capacity = u32(min(max(u64(p.count) * per, PAIRS_LEAST), g.limits.maxStorageBufferBindingSize / 4, u64(max(u32))))
 	n := u64(tl.n_max)
 	cap_ := u64(tl.capacity)
 

@@ -33,8 +33,9 @@ Tour :: struct {
 }
 
 // The rail round a cut, past its outline and far enough to keep the whole
-// cut in view; or, with no cut, round the bounds.
-tour_init :: proc(cut: Cut, center: Vec3, extent: f32, ground, top: f32, lap := TOUR_LAP) -> Tour {
+// cut in view; or, with no cut, round the bounds. radius > 0: a circle that
+// wide instead (--tour-radius).
+tour_init :: proc(cut: Cut, center: Vec3, extent: f32, ground, top: f32, lap := TOUR_LAP, radius: f32 = 0) -> Tour {
 	t := Tour{ground = ground, lap = lap if lap > 0 else TOUR_LAP}
 	if cut.kind != .None {
 		t.centre = cut.centre
@@ -52,6 +53,13 @@ tour_init :: proc(cut: Cut, center: Vec3, extent: f32, ground, top: f32, lap := 
 		t.centre = {center.x, center.z}
 		r := max(extent * 1.3, 2)
 		t.rail = {r, r}
+		t.drift = 0.05 * t.rail
+	}
+	if radius > 0 {
+		// where the drone flew: round the cut's middle, or the origin, which
+		// the collector puts where the cameras looked
+		t.centre = cut.centre if cut.kind != .None else {0, 0}
+		t.rail = {radius, radius}
 		t.drift = 0.05 * t.rail
 	}
 	long := max(t.rail.x, t.rail.y)

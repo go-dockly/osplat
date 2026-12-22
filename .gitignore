@@ -3,3 +3,5 @@ osplat
 *.ply
 *.log
 *.bin
+collector/collector
+collector/collector.exe

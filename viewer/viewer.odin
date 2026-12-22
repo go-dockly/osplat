@@ -51,6 +51,7 @@ Options :: struct {
 	turn:          f32,    // game camera: degrees a second it turns by itself
 	tour:          bool,   // --tour: the orbit camera flies round the cut by itself (cpu/tour.odin)
 	tour_lap:      f32,    // --tour-lap: seconds a lap
+	tour_radius:   f32,    // --tour-radius: metres from the middle; 0: from the cut or the bounds
 	cut:           cpu.Cut,  // --cut: a rectangle or ellipse on the ground to keep (B draws one)
 	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
 	clean:         cpu.Clean, // --min-opacity, --max-size: the floaters dropped

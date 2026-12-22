@@ -49,6 +49,7 @@ MCMC_MAX_SPLATS :: 3_000_000 // --recipe mcmc's cap (Brush's is cpu.BRUSH_MAX_SP
 
 usage :: proc() {
 	fmt.eprintln(`usage: osplat [flags] [cloud.ply | cloud.spz]
+       osplat make VIDEO_OR_FOLDER   a drone video to a finished splat, in one go (osplat make --help)
   --size WxH     window size in points, default 1280x720
   --vsync        cap at the display's refresh (default: uncapped, to measure)
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
@@ -74,6 +75,7 @@ usage :: proc() {
                  slowly so no lap is the same; a drag or the wheel takes over, and it goes on after
                  12 s untouched; T stops and starts it. Turns on --vsync
   --tour-lap S   seconds a lap, default 36
+  --tour-radius M  fly M metres from the middle instead of round the cut: a drone's own radius shows a place best
   --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
   --export OUT     with --cut, --crop, --min-opacity, --max-size or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
@@ -257,6 +259,10 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.tour_lap = strconv.parse_f32(v) or_return
 			if o.tour_lap < 5 do return o, false
+		case "--tour-radius":
+			v := next(args, &i) or_return
+			o.tour_radius = strconv.parse_f32(v) or_return
+			if !(o.tour_radius > 0) do return o, false
 		case "--raster":
 			v := next(args, &i) or_return
 			o.raster = render.raster_variant_by_name(v) or_return
@@ -419,8 +425,8 @@ is_photo_training :: proc(o: Options) -> bool {
 // the defaults that depend on other flags; false if the flags cannot run.
 resolve_options :: proc(o: ^Options) -> bool {
 	photo_training := is_photo_training(o^)
-	if o.tour_lap > 0 && !o.tour {
-		fmt.eprintln("tour: --tour-lap goes with --tour")
+	if (o.tour_lap > 0 || o.tour_radius > 0) && !o.tour {
+		fmt.eprintln("tour: --tour-lap and --tour-radius go with --tour")
 		return false
 	}
 	if o.tour {

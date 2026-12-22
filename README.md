@@ -1,6 +1,10 @@
-# osplat: viewer & trainer in Odin on wgpu
+# osplat: a drone video in, a splat out
 
-draws & trains 3D Gaussians on `vendor:wgpu`.
+```
+./osplat make flight.mp4
+```
+
+Sharp frames from the video, COLMAP's cameras, upright & in metres, trained, floaters dropped, cropped to what the flight circled, shown. Viewer & trainer in Odin on `vendor:wgpu`.
 
 | Part | State |
 |---|---|
@@ -21,7 +25,8 @@ draws & trains 3D Gaussians on `vendor:wgpu`.
   done
   ```
 - **GLFW**: system lib (`brew install glfw`).
-- **ospz & ozstd** ([algo-boyz/ospz](https://github.com/algo-boyz/ospz), [algo-boyz/ozstd](https://github.com/algo-boyz/ozstd)) checked out beside osplat, for `.spz` files. Only `spz/` uses them. They fail `-vet`, so vet with `-vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer`.
+- For `make`: `brew install ffmpeg colmap go` (COLMAP 4; Go only builds `collector/`, once).
+- **ospz & ozstd** ([algo-boyz/ospz](https://github.com/algo-boyz/ospz), [algo-boyz/ozstd](https://github.com/algo-boyz/ozstd)) checked out beside osplat, for `.spz` files. Only `spz/` uses them. They fail `-vet`, so vet with `-vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow`.
 
 On Linux (the dev sandbox): build Odin at same commit (needs `llvm-18-dev`), use the `wgpu-linux-x86_64-*` zips, build stb with `bash build_stb.sh` in `vendor/stb/src`, run under `Xvfb` with Mesa's lavapipe. lavapipe is ok for checks but useless for timing.
 
@@ -29,12 +34,29 @@ On Linux (the dev sandbox): build Odin at same commit (needs `llvm-18-dev`), use
 
 ```
 odin build . -out:osplat -o:speed                                   # -define:WGPU_DEBUG=true reports validation errors
-odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer  # vet
-odin test cpu && odin test spz                                      # 136 tests, no GPU
+odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow  # vet
+odin test cpu && odin test spz && odin test workflow                # 140 tests, no GPU
+(cd collector && go test .)                                         # the preparation's
 testdata/run.sh ./osplat                                            # the photo paths on generated fixtures (needs numpy, Pillow)
 ./osplat cloud.ply                                                  # view .ply or .spz
 ./osplat --help                                                     # every flag
 ```
+
+### From a video to a splat
+
+`./osplat make VIDEO_OR_FOLDER [--out OUT.ply] [flags] [-- training flags]` (`workflow/`)
+
+| Step | Does |
+|---|---|
+| 1 prepare | `collector/`: frames, the sharp & new ones kept, COLMAP, up & metres from the gimbal & telemetry, undistorted ([docs/collector.md](docs/collector.md)). A finished model of these videos is kept, however it was made |
+| 2 train | 30,000 steps from COLMAP's points with SH, or `--start FILE.ply`: 5,000 of 3DGS-MCMC on a capture |
+| 3 clean | fainter than 0.05 & longer than 2 m dropped, cropped to 1.2 times the flight's radius (`--radius M`, 0: no crop) |
+| 4 report | `OUT_report.md`: scores, & which stretches of the video to fly again |
+| 5 view | the tour, from where the drone flew (`--no-view`: not) |
+
+It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only: sandtable & this viewer) & `OUT_report.md`. Everything between goes into the folder of videos, or `VIDEO_osplat` (`--work`). **The same command again goes on after a break**: finished steps are skipped, training continues from its last save; with other settings the old training is moved to `train/previous`. Every step prints the command it runs.
+
+### By hand
 
 | Task | Command |
 |---|---|
@@ -53,7 +75,7 @@ testdata/run.sh ./osplat                                            # the photo 
 | Train, then cut it to the scene count by Brush's score & repair | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --lod-splats 3000000 --bake-repair 3000 --export OUT.ply` |
 | Check GPU against CPU | `./osplat --check FILE` |
 
-`DIR` collector's `recon/undistorted`: text COLMAP model, aligned & undistorted to pinhole cam with its photos.
+`DIR` is `WORK/recon/undistorted`: text COLMAP model, aligned & undistorted to pinhole cam with its photos.
 
 **Keys** `V` orbit or game cam, `P` draw mode (tiles, Gaussians, points, none), `C` crisp, `G` grid, `R` reset, `T` tour on/off, `Esc` quit. Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°. `B` draws a cut on the ground (`O` rectangle or ellipse, `Up`/`Down` its top, with `Shift` its bottom, `I` whole splats only, `Enter` applies & prints its `--cut`, `X` exports it).
 
@@ -65,6 +87,7 @@ Each folder is one Odin package; a package imports only the ones below it in thi
 |---|---|
 | `.` (main) | the program: `main.odin` runs the stages in order; `options.odin` (flags and which go together), `load.odin`, `training.odin`, `checks.odin` |
 | `viewer/` | the window: input, the frame, the loop, the cut drawn with the mouse, the run's summary; its `Options` & `Scene` are embedded in the program's |
+| `workflow/` | `osplat make`: the steps from a video, each its own process |
 | `train/` | training on the GPU: blend, projection, step, loss & Adam, SH, Brush's refine, repair, photos, the sensitivity score, export |
 | `render/` | the viewer's passes: splats, grid, draw, project, sort, scan, tiles, the game camera's target, the GPU timer |
 | `gpu/` | the device & surface, and the buffer helpers every pass uses |
@@ -72,11 +95,11 @@ Each folder is one Odin package; a package imports only the ones below it in thi
 | `spz/` | `.spz` load and export through ospz; `--export` & `X`: a cut's records copied to `.ply` or `.spz` |
 | `cpu/` | the f64 references every GPU stage is checked against, and everything that needs no GPU (loading, cameras, cuts, recipes); its tests |
 
-Beside the packages: `testdata/` makes what CI tests the photo paths on (`photo_scene.py`: a ground & box scene, its photos & COLMAP model; `synth/`: a ground, house & tree `.ply` of any size; `run.sh`: runs and judges them), and `.github/` holds CI.
+Beside the packages: `collector/` (Go) prepares videos for `make`; `testdata/` makes what CI tests the photo paths on (`photo_scene.py`: a ground & box scene, its photos & COLMAP model; `synth/`: a ground, house & tree `.ply` of any size; `run.sh`: runs and judges them), and `.github/` holds CI.
 
 ## CI
 
-Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows/ci.yml`; the toolchain as in Setup, in `.github/actions/setup`): build, vet & the CPU tests; `--check all` on `assets/lizard.spz` (about 7 minutes); and `testdata/run.sh`: `--check colmap` on a clean model & one with a photo posed 3° off, judging on held-out photos (with SH, & the bake), training a capture with a cut & exposure, both recipes from COLMAP's points (SH, refine, 3D filter, LOD cut, bake repair), a run killed at a save & resumed against an unbroken one, a capture's SH through training & back, a capture with floaters trained on by MCMC & cleaned, the default cap on a small device, and `--check all` on a 200 K synthetic scene.
+Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows/ci.yml`; the toolchain as in Setup, in `.github/actions/setup`): build, vet, the CPU tests & the collector's; `--check all` on `assets/lizard.spz` (about 7 minutes); and `testdata/run.sh`: `--check colmap` on a clean model & one with a photo posed 3° off, judging on held-out photos (with SH, & the bake), training a capture with a cut & exposure, both recipes from COLMAP's points (SH, refine, 3D filter, LOD cut, bake repair), a run killed at a save & resumed against an unbroken one, a capture's SH through training & back, a capture with floaters trained on by MCMC & cleaned, the default cap on a small device, `osplat make` from a prepared flight, killed & run again, and `--check all` on a 200 K synthetic scene.
 
 ## The viewer
 
@@ -96,7 +119,7 @@ The raster costs about 2.3 ns / tile pair in every view, so fewer splats is the 
 - **Game cam** (`--camera game`). It is orthographic view into a 448 x 256 art target at supersampling 2, with its cull margin & re-sort rule (every 2.30° of azimuth, 2% of zoom or half the margin of pan). Between re-sorts a `reproject` kernel moves the sorted splats in place.
 - **Tour** (`--tour`, `T`, `cpu/tour.odin`). The orbit cam flies round the `--cut` (or the scene) by itself: an oval half following the cut's shape, half a circle framing all of it; speed, distance, height (18° to 32° up) & aim drift on sines of unrelated periods, so no lap repeats. A drag or the wheel takes over; after 12 s untouched it glides back onto the rail from where you left it. Turns on `--vsync`.
 - **Prune** (`--crop`, `--keep F`). `--keep` keeps the share F with the highest opacity × footprint.
-- **Clean** (`--min-opacity O`, `--max-size M`, `cpu/prune.odin`). Drops splats fainter than O & those longer than M metres (the blobs that stand in for sky), as the collector's `align-ply` does, but without its transform: use these on anything trained on an aligned `recon/undistorted`.
+- **Clean** (`--min-opacity O`, `--max-size M`, `cpu/prune.odin`). Drops splats fainter than O & those longer than M metres (the blobs that stand in for sky), before `--keep`; `make` uses 0.05 & 2 m.
 - **Cut** (`--cut`, `B`). A box or cylinder on the ground keeps the splats inside, by centre or (`contain`, `I`) by their whole visible extent.
 - **Export** From a `.ply` the kept records are copied byte for byte, so every property & the SH survive. ospz writes `.spz`.
 - **Readout** title shows fps & frame times. On exit come a `summary:` line (mean, p50, p95, p99) & `gpu` lines per pass from timestamp queries. A hidden window gets no frames: keep it in front while timing. `--sweep S` times every raster variant. `--stats` counts what the raster loaded, walked & blended.

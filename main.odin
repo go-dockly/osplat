@@ -27,8 +27,11 @@ import "render"
 import "spz"
 import "train"
 import "viewer"
+import "workflow"
 
 main :: proc() {
+	// the whole way from a video, each step this program again
+	if len(os.args) > 1 && os.args[1] == "make" do os.exit(workflow.make_scene(os.args[2:]))
 	opts, ok := parse_options(os.args[1:])
 	if opts.help {
 		usage()

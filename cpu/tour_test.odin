@@ -105,3 +105,16 @@ tour_hands_back :: proc(t: ^testing.T) {
 	for _ in 0 ..< int(TOUR_GLIDE * 60) + 2 do cam = tour_update(&s, cam, DT, false)
 	testing.expect(t, s.glide == 1 && !s.paused, "not back on the rail")
 }
+
+// --tour-radius: the camera keeps to the circle asked for (the breathing's
+// 15%, and the slant of the look), round the cut's middle.
+@(test)
+tour_flies_the_radius :: proc(t: ^testing.T) {
+	c := CUTS[0]
+	tr := tour_init(c, {}, 0, 1, 7, TOUR_LAP, 12)
+	for k in 0 ..< 500 {
+		eye, _ := tour_pose(tr, f32(k) * 0.37)
+		d := linalg.length([2]f32{eye.x, eye.z} - c.centre)
+		testing.expectf(t, d > 12 * 0.84 && d < 12 * 1.16, "%.2f m from the middle", d)
+	}
+}

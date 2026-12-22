@@ -25,7 +25,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 	if vw.splats.count > 0 do center, extent = scene.info.center, scene.info.extent
 	cam := cpu.orbit_frame(center, extent)
 	// --tour, T: round the cut (or the bounds), from where the camera is
-	tour := cpu.Tour_State{tour = cpu.tour_init(opts.cut, center, extent, scene.ground_y, scene.default_heights[1] - 1, opts.tour_lap)}
+	tour := cpu.Tour_State{tour = cpu.tour_init(opts.cut, center, extent, scene.ground_y, scene.default_heights[1] - 1, opts.tour_lap, opts.tour_radius)}
 	if opts.tour {
 		cpu.tour_start(&tour, cam)
 		tour_line(tour.tour, opts.cut.kind != .None)
