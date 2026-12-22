@@ -15,7 +15,7 @@ Sharp frames from the video, COLMAP's cameras, upright & in metres, trained, flo
    ```
    odin build . -out:osplat -o:speed
    ```
-3. Put a place's videos (with their `.SRT` files) in one folder & run:
+3. Put a place's videos in one folder & run:
    ```
    ./osplat make flights/home --out home.ply
    ```

@@ -29,7 +29,7 @@ Avoid wind (trees & hedges blur), rain & wet ground (reflections), & anything th
 - **Lock exposure, white balance & focus** for the whole flight. Auto exposure brightens the same wall in one photo & darkens it in the next.
 - **Fast shutter**: 1/500 s or shorter if the light allows. Blurred frames are thrown away.
 - **The same drone, lens, resolution & zoom** for every clip of a place, no digital zoom.
-- **DJI: turn on "video captions"** & keep each `.SRT` beside its video, with the same name. The height in it is what puts the model in metres. It also holds your GPS position: do not publish it.
+- **DJI: turn on "video captions".** The height in them is what puts the model in metres. osplat reads them straight out of the MP4; if your drone writes a separate `.SRT` instead, keep it beside the video under the same name. Use the drone's original file: an edited or re-exported video has usually lost them. They also hold your GPS position, so publish neither the original MP4 nor the `.SRT`.
 
 ### Flight
 
@@ -43,11 +43,11 @@ Avoid wind (trees & hedges blur), rain & wet ground (reflections), & anything th
 
 ## 2. Make
 
-One folder per place, videos & `.SRT` files inside (subfolders are fine):
+One folder per place, the videos inside (subfolders are fine):
 
 ```
 flights/home/videos/DJI_0001.MP4
-flights/home/videos/DJI_0001.SRT
+flights/home/videos/DJI_0002.MP4
 ```
 ```
 ./osplat make flights/home --out home.ply
@@ -85,7 +85,7 @@ Training takes hours at full length. For a first look whether the footage is any
 | Shadows doubled, colours patchy | light changed between or during clips | film again in one session; [leave the odd clip out](#start-over-or-leave-a-video-out) |
 | Everything soft | blurred video, or cameras a little off | report: blurred frames? Fly slower. Cameras tilted or missing? `--matcher loops --redo` |
 | Two copies of a wall, or parts missing | the clips were not joined | more overlap between clips; `--matcher exhaustive --redo` (slow) |
-| Not in metres, nothing cropped | no `.SRT`, or the drone stayed at one height | report says which; `--radius M` crops by hand |
+| Not in metres, nothing cropped | no captions in the video (or `.SRT` beside it), or the drone stayed at one height | report says which; `--radius M` crops by hand |
 | Fine, but the tour stutters | too many splats in view | trim, then `--keep` (below) |
 
 ### Trim the edges
@@ -111,12 +111,10 @@ For places inside the scene that are hazy because too little was filmed.
 
 1. **Film only what is missing, but tie it to the rest.** Start & end each pass on something that already looks good (a house corner, the driveway) & keep it in view on the way. Without that overlap the new clip cannot be joined to the old ones.
 2. **Match the light** of the first flight: the same kind of sky, & if it was sunny the same time of day (within 30 to 60 minutes), a week or two later at most. Same drone, resolution, zoom & take-off spot. Different light is only worth it where there is next to nothing now; expect a visible seam.
-3. **Put the video & its `.SRT` in the same folder** as the others, under a new name:
+3. **Put the video in the same folder** as the others, under a new name:
    ```
    flights/home/videos/DJI_0001.MP4      the first flight
-   flights/home/videos/DJI_0001.SRT
    flights/home/videos/carport.MP4       the new one
-   flights/home/videos/carport.SRT
    ```
    Do not reuse an old name: `make` knows videos by their names & would not notice.
 4. **Run `make` on the folder again**, to a new name so you can compare:
@@ -156,7 +154,7 @@ It can also make a good capture worse, so keep the original & compare by eye. `-
 
 - [ ] Overcast & bright, no wind, or the same light as last time
 - [ ] Exposure, white balance & focus locked; shutter 1/500 s or shorter
-- [ ] Video captions (`.SRT`) on, no digital zoom
+- [ ] Video captions on, no digital zoom
 - [ ] The report's list of stretches to fly again
 - [ ] Low, middle & high circles, then the hidden corners
 - [ ] Passes that begin & end on something already good
