@@ -116,12 +116,18 @@ grep -q "lod 1/1" "$work/brush_cut.resumed.log" && pass "brush: the LOD cut ran 
 echo "== from COLMAP's points with per-photo exposure, photos held out by a list"
 printf 'frame_03.jpg\nframe_04.jpg\nframe_05.jpg\n' > "$work/held.txt"
 printf 'frame_03.jpg\nframe_04.jpg\nframe_06.jpg\n' > "$work/held_other.txt"
-exposed() { "$bin" --colmap "$D" --from-points --max-splats 50000 --train 90 --save-every 30 --photo-exposure --photo-exposure-from 40 --export "$work/exposed.ply" "$@"; }
+exposed() { "$bin" --colmap "$D" --from-points --max-splats 50000 --train 90 --save-every 30 --photo-exposure --photo-exposure-from 40 --photo-poses --export "$work/exposed.ply" "$@"; }
 run_until_saved "$work/exposed.log" 60 exposed --hold-out "$work/held.txt" || fail "exposure: never saved step 60 (see $work/exposed.log)"
 pkill -9 -f "$work/exposed.ply" 2> /dev/null
 grep -q "12 to train, 3 held out: those in" "$work/exposed.log" && pass "hold-out: the three listed, and frame_09 left out" || fail "hold-out: not the three listed (see $work/exposed.log)"
 exposed --hold-out "$work/held_other.txt" --resume > "$work/exposed_other.log" 2>&1 && fail "hold-out: resumed with other photos held out" || { grep -q "written for other flags" "$work/exposed_other.log" && pass "hold-out: a resume with other photos held out is refused" || fail "hold-out: refused for another reason (see $work/exposed_other.log)"; }
-exposed --hold-out "$work/held.txt" --resume > "$work/exposed_resumed.log" 2>&1 && grep -q "exposure over" "$work/exposed_resumed.log" && pass "exposure: from points, resumed" || fail "exposure: the resumed run failed (see $work/exposed_resumed.log)"
+exposed --hold-out "$work/held.txt" --resume > "$work/exposed_resumed.log" 2>&1 && grep -q "exposure over" "$work/exposed_resumed.log" && grep -q "cameras moved" "$work/exposed_resumed.log" && pass "exposure, cameras corrected: from points, resumed" || fail "exposure: the resumed run failed (see $work/exposed_resumed.log)"
+
+echo "== cameras a pixel or two off, corrected while training"
+python3 "$here/photo_scene.py" "$work/knocked" brush clean knocked > /dev/null || fail "photo_scene.py knocked"
+K="$work/knocked/undistorted"
+"$bin" --colmap "$K" --from-points --max-splats 30000 --train 800 --photo-poses --export "$work/knocked.ply" > "$work/knocked.log" 2>&1 || fail "poses: the run failed (see $work/knocked.log)"
+expect "poses: pixels from the true cameras" "after <= 0.7 * before" before="$(python3 "$here/pose_error.py" "$work/knocked" "$K/sparse/0/images.txt")" after="$(python3 "$here/pose_error.py" "$work/knocked" "$work/knocked_images.txt")"
 
 echo "== open sky: found, kept empty in training, cleared from a finished file"
 sky=$work/sky

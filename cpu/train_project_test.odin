@@ -538,3 +538,74 @@ train_projection_gradients_clamped :: proc(t: ^testing.T) {
 	log.infof("projection past the clamp: %d parameters checked (%d splats clamped), %d skipped, worst relative error %.2g", checked, clamped, skipped, worst)
 	testing.expectf(t, checked > 300 && clamped >= 20 && skipped * 50 <= checked, "clamped: %d checked, %d clamped, %d skipped", checked, clamped, skipped)
 }
+
+// The camera's gradient as a sum of the splats' (pose.odin) against moving
+// the camera: the scenes of the end-to-end test, seen by a camera that is
+// corrected already, a turn about and a shift along each of its axes.
+@(test)
+the_cameras_gradient :: proc(t: ^testing.T) {
+	base := look_camera({0.6, 0.8, 4}, {0, 0, 0}, {16, 16})
+	view: matrix[4, 4]f64
+	for i in 0 ..< 4 do for j in 0 ..< 4 do view[i, j] = f64(base.view[i, j])
+	corrected := pose_none(3)
+	corrected.turn = turn_matrix({0.01, -0.02, 0.015})
+	corrected.shift = {0.01, 0.02, -0.01}
+	put :: proc(sc: ^Train_Scene, v: matrix[4, 4]f64) {
+		for i in 0 ..< 4 do for j in 0 ..< 4 do sc.cam.view[i, j] = f32(v[i, j])
+	}
+	checked := 0
+	worst: f64
+	for seed in 0 ..< 40 {
+		rng := rand.create(u64(9000 + seed))
+		context.random_generator = rand.default_random_generator(&rng)
+		sc := Train_Scene {
+			splats  = make([]Train_Splat, 7, context.temp_allocator),
+			cam     = base,
+			bg      = {0.2, 0.3, 0.4},
+			weights = make([][3]f64, 16 * 16, context.temp_allocator),
+		}
+		for &s in sc.splats do s = random_train_splat(1, 0.1, 0.5, -1, 3)
+		for &wt in sc.weights do wt = {rand.float64_range(-1, 1), rand.float64_range(-1, 1), rand.float64_range(-1, 1)}
+		now := pose_view(corrected, view)
+		put(&sc, now)
+		_, px, blend, order, s0 := train_render(sc)
+		bgrad := make([]Blend_Grad, len(sc.splats), context.temp_allocator)
+		blend_backward(blend, order, 16, 16, sc.bg, ALPHA_MAX_TRAIN, px, sc.weights, bgrad)
+		grads := make([]Train_Grad, len(sc.splats), context.temp_allocator)
+		for s, i in sc.splats do grads[i] = project_train_backward(s, sc.cam, bgrad[i])
+		eye: [3]f64
+		for j in 0 ..< 3 do for i in 0 ..< 3 do eye[j] -= now[i, j] * now[i, 3]
+		world := pose_gradient(sc.splats, grads, eye)
+		g: [6]f64
+		scale: f64
+		for i in 0 ..< 3 do for j in 0 ..< 3 {
+			g[i] += now[i, j] * world[j]
+			g[3 + i] += now[i, j] * world[3 + j]
+		}
+		for x in g do scale = max(scale, abs(x))
+		for k in 0 ..< 6 {
+			STEP :: 1e-3 // the camera's matrix is f32
+			l: [2]f64
+			same := true
+			for sign, e in ([2]f64{1, -1}) {
+				d: [6]f64
+				d[k] = sign * STEP
+				moved := pose_none(1)
+				moved.turn = turn_matrix({d[0], d[1], d[2]})
+				moved.shift = {d[3], d[4], d[5]}
+				put(&sc, pose_view(moved, now))
+				s: u64
+				l[e], s = train_loss(sc)
+				same &&= s == s0
+			}
+			if !same do continue
+			checked += 1
+			n := (l[0] - l[1]) / (2 * STEP)
+			err := abs(g[k] - n) / scale
+			worst = max(worst, err)
+			testing.expectf(t, err < 2e-3, "seed %d axis %d: summed %.6g, by moving the camera %.6g", seed, k, g[k], n)
+		}
+	}
+	log.infof("the camera's gradient: %d checked, worst relative error %.2g", checked, worst)
+	testing.expect(t, checked >= 50)
+}

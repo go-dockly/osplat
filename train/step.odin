@@ -274,6 +274,7 @@ Step :: struct {
 	tp:                 Project,
 	sh:                 ^Sh, // 0059: SH beside the colour; nil: base colour only
 	refine:             ^Refine, // 0062: Brush's refine record; nil: none
+	pose:               ^Pose_Sum, // the camera's gradient too; nil: not
 	tb:                 Blend,
 	step_params:        wgpu.Buffer,
 	flags, keys, vals:  wgpu.Buffer,
@@ -537,6 +538,7 @@ step_encode :: proc(st: ^Step, enc: wgpu.CommandEncoder, fit: ^Fit = nil, forwar
 	if st.refine != nil do refine_encode_gather(st.refine, pass)
 	end(pass)
 
+	if st.pose != nil do pose_sum_encode(st.pose, enc)
 	if fit != nil && adam do adam_encode(fit, enc)
 	if fit != nil && adam && st.sh != nil do sh_encode_adam(st.sh, enc)
 
@@ -592,6 +594,7 @@ Step_Check :: struct {
 	st:           Step,
 	bg:           [3]f32,
 	rf:           Refine,
+	pose:         Pose_Sum,
 	weights:      [][4]f32,
 	nn:           u64,
 	off_args:     u64,
@@ -636,6 +639,7 @@ Step_Check :: struct {
 	bad_by:       [4]int,
 	refine_ok:    bool,
 	drawn_ok:     bool,
+	pose_ok:      bool,
 	order_ok:     bool,
 	pairs_ok:     bool,
 	img_ok:       bool,
@@ -650,6 +654,7 @@ step_check_destroy :: proc(sc: ^Step_Check) {
 	gpu.release_buffer(sc.rb)
 	delete(sc.weights)
 	refine_destroy(&sc.rf)
+	pose_sum_destroy(&sc.pose)
 	step_destroy(&sc.st)
 	delete(sc.params)
 }
@@ -715,6 +720,8 @@ step_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cam: cpu.Project_C
 	// 0062: Brush's refine record, gathered after each of the two steps
 	sc.rf = refine_init(sc.g, &sc.st) or_return
 	sc.st.refine = &sc.rf
+	sc.pose = pose_sum_init(sc.g, &sc.st.tp) or_return
+	sc.st.pose = &sc.pose
 	sc.weights = make([][4]f32, sc.w * sc.h)
 	for y in 0 ..< sc.h do for x in 0 ..< sc.w {
 		c := check_weight(x, y)
@@ -742,9 +749,10 @@ step_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cam: cpu.Project_C
 	step_check_sort(sc) or_return
 	step_check_image(sc) or_return
 	step_check_gradients(sc) or_return
+	step_check_pose(sc) or_return
 	step_check_refine(sc) or_return
 	step_check_timing(sc) or_return
-	return sc.order_ok && sc.pairs_ok && sc.img_ok && sc.grads_ok && sc.refine_ok && sc.drawn_ok
+	return sc.order_ok && sc.pairs_ok && sc.img_ok && sc.grads_ok && sc.refine_ok && sc.drawn_ok && sc.pose_ok
 
 }
 
@@ -934,6 +942,37 @@ step_check_gradients :: proc(sc: ^Step_Check) -> bool {
 	return true
 }
 
+// The camera's gradient (train/pose.odin): the GPU's six sums, after two
+// steps, against cpu.pose_gradient on the GPU's own gradients in f64 (those
+// are checked above). A sum may be small beside its terms, so it is judged
+// against a millionth of their sizes and a thousandth of the largest.
+@(private = "file")
+step_check_pose :: proc(sc: ^Step_Check) -> bool {
+	got := pose_sum_read(sc.g, &sc.pose) or_return
+	grads := make([]cpu.Train_Grad, sc.n)
+	defer delete(grads)
+	for i in 0 ..< sc.n do if sc.gculls[i] == 0 do grads[i] = splat_64(sc.ggrad[i])
+	e := cpu.camera_eye(sc.cam.view)
+	eye := [3]f64{f64(e.x), f64(e.y), f64(e.z)}
+	want := cpu.pose_gradient(sc.splats64, grads, eye)
+	terms: [2]f64
+	for i in 0 ..< sc.n {
+		one := cpu.pose_gradient(sc.splats64[i:i + 1], grads[i:i + 1], eye)
+		terms[0] += max(abs(one[0]), abs(one[1]), abs(one[2]))
+		terms[1] += max(abs(one[3]), abs(one[4]), abs(one[5]))
+	}
+	sc.pose_ok = true
+	worst: f64
+	for k in 0 ..< 6 {
+		big := max(abs(want[k / 3 * 3]), abs(want[k / 3 * 3 + 1]), abs(want[k / 3 * 3 + 2]))
+		off := abs(got[k] - want[k])
+		worst = max(worst, off / max(big, 1e-30))
+		if !(off <= 1e-6 * terms[k / 3] + 1e-3 * big) do sc.pose_ok = false
+	}
+	check.line("check step     %-8s the camera's gradient (turn, shift) vs the sum in f64: %.4g %.4g %.4g, %.4g %.4g %.4g, at most %.1e of the largest off  |  %s", sc.name, got[0], got[1], got[2], got[3], got[4], got[5], worst, "ok" if sc.pose_ok else "MISMATCH")
+	return true
+}
+
 // Brush's refine weight and record against the CPU's.
 @(private = "file")
 step_check_refine :: proc(sc: ^Step_Check) -> bool {
@@ -1024,7 +1063,7 @@ step_check_refine :: proc(sc: ^Step_Check) -> bool {
 	for gi in 0 ..< 5 do if l2[gi] > l2[worst_group] do worst_group = gi
 	check.headline(
 		"check step     %-8s %s  |  %d splats, %d visible, %d pairs  |  keys %.3f%% a step off, order %s  |  image max %.1e  |  grads %.3f%% of splats off, L2 at most %.1e (%s)  |  refine %.1e, extent %.1e",
-		sc.name, "ok" if sc.order_ok && sc.pairs_ok && sc.img_ok && sc.grads_ok && sc.refine_ok && sc.drawn_ok else "MISMATCH", sc.n, sc.visible, sc.pairs_wanted,
+		sc.name, "ok" if sc.order_ok && sc.pairs_ok && sc.img_ok && sc.grads_ok && sc.refine_ok && sc.drawn_ok && sc.pose_ok else "MISMATCH", sc.n, sc.visible, sc.pairs_wanted,
 		100 * f64(sc.keys_differ) / share, "equal" if sc.order_equal else "NOT equal", sc.img_max, 100 * f64(sc.bad) / share, l2[worst_group], group_names[worst_group], rw_worst, ext_worst,
 	)
 	return true

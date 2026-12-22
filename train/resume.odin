@@ -8,7 +8,7 @@ package train
 // OUT_s.ply) photo_run_train writes OUT.resume: everything a step reads that
 // an earlier step wrote. On the GPU: the live splats' parameters, Adam's m
 // and v, the SH and their m and v, Brush's refine record, the photos'
-// exposures and the non-finite counts. On the CPU: the step, the live count,
+// exposures and the non-finite counts. On the CPU: the cameras' corrections, the step, the live count,
 // Brush's free slots, the box and median size the rates follow, whether the
 // 3D filter is on, the photos' order and the three generators (the photos'
 // order, the refines', the background's), the scores before training, the
@@ -45,7 +45,7 @@ import "../cpu"
 import "../gpu"
 
 RESUME_MAGIC :: "osplat resume\n\x00\x00"
-RESUME_VERSION :: 1
+RESUME_VERSION :: 2
 RESUME_CHUNK :: 64 << 20 // a GPU buffer goes through the file in pieces of this
 
 // OUT.ply's resume state: OUT.resume
@@ -89,7 +89,7 @@ Resume_Header :: struct {
 @(private = "file")
 resume_sizes :: proc() -> [8]u32 {
 	return {
-		size_of(Resume_Header), size_of(cpu.Brush_Refine_Stats), size_of(cpu.Refine_Stats), size_of(cpu.Nonfinite),
+		size_of(Resume_Header), size_of(cpu.Brush_Refine_Stats), size_of(cpu.Refine_Stats), size_of(cpu.Nonfinite) + size_of(cpu.Pose),
 		size_of(Photo_Score), size_of(rand.Default_Random_State), size_of(Splat_32), cpu.NONFINITE_BYTES,
 	}
 }
@@ -102,9 +102,9 @@ resume_fingerprint :: proc(run: ^Photo_Run) -> string {
 	sky: u64 // and which sky: masks painted over are another
 	for v in run.sky do sky = sky * 1099511628211 + hash.fnv64a(v.mask)
 	return fmt.tprintf(
-		"steps=%d recipe=%v densify=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v from %d held=%x sky=%x bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
+		"steps=%d recipe=%v densify=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v from %d poses=%v held=%x sky=%x bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
 		o.steps, o.recipe, run.mcmc, run.n, len(run.splats), run.n_train, o.sh_degree, o.colmap_dir, run.w, run.h, len(run.m.images),
-		o.cut, o.lr_scale, o.exposure, o.exposure_from if o.exposure else 0, held, sky, o.bake_path, o.opacity_reg, o.noise_lr, o.min_scale_factor, o.all_photos, o.capture,
+		o.cut, o.lr_scale, o.exposure, o.exposure_from if o.exposure else 0, o.poses, held, sky, o.bake_path, o.opacity_reg, o.noise_lr, o.min_scale_factor, o.all_photos, o.capture,
 	)
 }
 
@@ -232,7 +232,7 @@ resume_save :: proc(run: ^Photo_Run, step: int) -> bool {
 		sz := sh_bytes(u32(live))
 		ok = ok && write_gpu(run.g, f, run.st.sh.sh, sz) && write_gpu(run.g, f, run.st.sh.m, sz) && write_gpu(run.g, f, run.st.sh.v, sz)
 	}
-	ok = ok && write_gpu(run.g, f, run.f.exposure, u64(h.exposure_bytes)) && write_gpu(run.g, f, run.f.bad, cpu.NONFINITE_BYTES)
+	ok = ok && write_gpu(run.g, f, run.f.exposure, u64(h.exposure_bytes)) && write_gpu(run.g, f, run.f.bad, cpu.NONFINITE_BYTES) && write_slice(f, run.ps.poses)
 	if os.close(f) != nil do ok = false
 	if !ok {
 		fmt.eprintfln("train: writing %s failed; the last whole %s is kept", tmp, path)
@@ -300,7 +300,7 @@ resume_load :: proc(run: ^Photo_Run) -> (step: int, ok: bool) {
 		sz := sh_bytes(u32(nl))
 		ok = ok && read_gpu(run.g, f, run.st.sh.sh, sz) && read_gpu(run.g, f, run.st.sh.m, sz) && read_gpu(run.g, f, run.st.sh.v, sz)
 	}
-	ok = ok && read_gpu(run.g, f, run.f.exposure, u64(h.exposure_bytes)) && read_gpu(run.g, f, run.f.bad, cpu.NONFINITE_BYTES)
+	ok = ok && read_gpu(run.g, f, run.f.exposure, u64(h.exposure_bytes)) && read_gpu(run.g, f, run.f.bad, cpu.NONFINITE_BYTES) && read_slice(f, run.ps.poses)
 	if !ok {
 		fmt.eprintfln("train: --resume: %s is cut short", path)
 		return

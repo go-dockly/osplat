@@ -258,6 +258,16 @@ baked_path :: proc(export: string) -> string {
 	return fmt.tprintf("%s_baked%s", export[:len(export) - len(ext)], ext)
 }
 
+PHOTO_PLACE_LR :: 2e-4
+PHOTO_PLACE_STEPS :: 40 // --photo-poses: a held-out photo's, before it is first judged; a quarter of them each time after
+
+// OUT.ply's cameras: OUT_images.txt
+@(private = "file")
+poses_path :: proc(export: string) -> string {
+	ext := filepath.ext(export)
+	return fmt.tprintf("%s_images.txt", export[:len(export) - len(ext)])
+}
+
 // photo_train's flags, as the command line gives them (see the usage); the
 // caller sets every field.
 Photo_Train_Options :: struct {
@@ -269,6 +279,7 @@ Photo_Train_Options :: struct {
 	lr_scale:         f64,         // every Adam rate times this; 1: as trained
 	exposure:         bool,        // --photo-exposure: a gain and offset per photo
 	exposure_from:    int,         // --photo-exposure-from: after this many steps
+	poses:            bool,        // --photo-poses: each photo's camera corrected (cpu/pose.odin)
 	hold_out:         cpu.Hold_Out, // --hold-out, --hold-out-video
 	sky:              bool,        // --photo-sky: open sky is kept empty (train/sky.odin)
 	bake_path:        string,      // the .ply whose SH become the base colour (--photo-bake-sh); "": none
@@ -325,6 +336,7 @@ Photo_Run :: struct {
 	st:                 Step,
 	shs:                Sh,
 	rfr:                Refine,
+	pose:               Pose_Sum,
 	f:                  Fit,
 	masks:              [][]u8,             // the cut's pixels in each held-out photo
 	adam:               cpu.Adam,
@@ -375,6 +387,7 @@ photo_run_destroy :: proc(run: ^Photo_Run) {
 	gpu.release_buffer(run.lrb)
 	gpu.release_buffer(run.erb)
 	delete(run.seen)
+	pose_sum_destroy(&run.pose)
 	fit_destroy(&run.f)
 	cpu.brush_floor_cameras_destroy(&run.floors)
 	cpu.brush_refine_destroy(&run.bref)
@@ -421,6 +434,7 @@ photo_train :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: 
 	photo_run_train(run, first) or_return
 	run.secs = time.duration_seconds(time.tick_since(run.t1))
 	if run.brush do blend_set(run.g, &run.st.tb, run.bg, cpu.ALPHA_MAX_TRAIN)
+	photo_run_place_held(run) or_return
 	run.after = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
 	run.tafter = photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 	photo_report("after ", run.after, run.tafter, &run.before, &run.tbefore, run.masks != nil)
@@ -431,6 +445,7 @@ photo_train :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: 
 	if run.mcmc do fmt.printfln("train: %d live splats of the cap %d", run.st.tp.live, run.n)
 	photo_nonfinite_log(run.g, &run.f, &run.ps, run.step_photo, run.extent, &run.nf_last, &run.nf_reported, true)
 	photo_write(run, run.o.export) or_return
+	if run.o.poses do photo_poses_write(&run.ps, poses_path(run.o.export)) or_return
 	if run.st.sh != nil && (run.o.bake || run.o.bake_repair > 0) {
 		photo_run_bake(run) or_return
 		run.st.sh = nil // in the base colour now
@@ -797,6 +812,12 @@ photo_run_optimizer :: proc(run: ^Photo_Run) -> bool {
 	run.seen = make([]bool, len(run.m.images))
 	if run.o.exposure do run.erb = wgpu.DeviceCreateBuffer(run.g.device, &{label = "photo exposure readback", usage = {.MapRead, .CopyDst}, size = u64(run.f.slots) * 32})
 
+	if run.o.poses {
+		photo_poses_init(&run.ps, run.radius)
+		run.pose = pose_sum_init(run.g, &run.st.tp) or_return
+		fmt.printfln("train: cameras corrected from step %d on: a turn and a shift a photo, by at most %.1e a step, falling to a hundredth", int(cpu.POSE_FROM * f64(run.o.steps)) + 1, cpu.pose_rate_start(run.o.steps, len(run.used)))
+	}
+
 	run.log_every = max(50, run.o.steps / 30)
 	run.lsize = u64(run.log_every) * 20
 	run.lrb = wgpu.DeviceCreateBuffer(run.g.device, &{label = "photo train log", usage = {.MapRead, .CopyDst}, size = run.lsize})
@@ -897,8 +918,11 @@ photo_run_step_once :: proc(run: ^Photo_Run, s: int) -> (r: u64) {
 		fit_set_exposure(run.g, &run.f, i + 1)
 		run.seen[i] = true
 	}
+	pose_lr := cpu.pose_rate(s, run.o.steps, len(run.used)) if run.o.poses else 0
+	run.st.pose = &run.pose if pose_lr > 0 else nil
 	enc := wgpu.DeviceCreateCommandEncoder(run.g.device, nil)
 	step_encode(&run.st, enc, &run.f)
+	run.st.pose = nil
 	r = u64(s % run.log_every)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, run.f.loss_out, 0, run.lrb, r * 4, 4)
 	wgpu.CommandEncoderCopyBufferToBuffer(enc, run.st.pair_args, 0, run.lrb, u64(run.log_every) * 4 + r * 16, 16)
@@ -907,6 +931,10 @@ photo_run_step_once :: proc(run: ^Photo_Run, s: int) -> (r: u64) {
 	if (s + 1) % len(run.order) == 0 do rand.shuffle(run.order)
 	if s + 1 < run.o.steps do photo_run_target(run, run.order[(s + 1) % len(run.order)])
 	wgpu.DevicePoll(run.g.device, true)
+	if pose_lr > 0 do if g, ok := pose_sum_read(run.g, &run.pose); ok {
+		cpu.pose_step(&run.ps.poses[i], photo_view(&run.ps, i), g, pose_lr)
+		if (s + 1) % len(run.order) == 0 do photo_poses_settle(&run.ps, run.used[:])
+	}
 	return
 }
 
@@ -1033,8 +1061,10 @@ photo_run_train :: proc(run: ^Photo_Run, first: int) -> bool {
 		if run.brush && cpu.brush_refine_due(s, run.o.steps) do photo_run_brush_refine(run, s) or_return
 		if run.mcmc && !run.brush && cpu.mcmc_refine_due(s + 1, run.o.steps) do photo_run_mcmc_refine(run, s) or_return
 		if run.o.exposure && ((s + 1) % PHOTO_SCORE_EVERY == 0 || s == run.o.steps - 1) do photo_exposure_line(run.g, &run.f, run.erb, run.seen)
+		if run.o.poses && ((s + 1) % PHOTO_SCORE_EVERY == 0 || s == run.o.steps - 1) do photo_poses_line(&run.ps, run.used[:])
 		if (s + 1) % PHOTO_SCORE_EVERY == 0 && s + 1 < run.o.steps {
 			if run.brush do blend_set(run.g, &run.st.tb, run.bg, cpu.ALPHA_MAX_TRAIN) // scored on the viewer's background, as before
+			photo_run_place_held(run) or_return
 			sc := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
 			tc := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 			photo_report(fmt.tprintf("step %d", s + 1), sc, tc, &run.before, &run.tbefore, run.masks != nil)
@@ -1593,6 +1623,48 @@ photo_refine :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, gen: rand.Generator, mo
 	st.tp.live = u32(rs.live)
 	f.live = u32(rs.live)
 	return rs, true
+}
+
+// --photo-poses: the held-out photos' cameras lined up with the splats as they
+// are now, before they are judged. The corrected cameras and the splats may
+// have moved together by a hair, which blurs nothing, and a held-out photo's
+// own pose is COLMAP's, off by as much as the others' were: uncorrected, the
+// score would be of that. The splats learn nothing from it. Photos that train
+// too (--all-photos) have been placed already.
+@(private = "file")
+photo_run_place_held :: proc(run: ^Photo_Run) -> bool {
+	if !run.o.poses do return true
+	slot, refine := run.f.lp.exp_slot, run.st.refine
+	run.st.refine, run.st.pose = nil, &run.pose
+	run.f.lp.exp_slot = 0
+	defer {
+		run.st.refine, run.st.pose = refine, nil
+		run.f.lp.exp_slot = slot
+		wgpu.QueueWriteBuffer(run.g.queue, run.f.loss_params, 0, &run.f.lp, size_of(run.f.lp))
+	}
+	blend_set(run.g, &run.st.tb, run.bg, cpu.ALPHA_MAX_TRAIN, run.bg)
+	fit_set_sky(run.g, &run.f, run.sky != nil, run.bg, run.bg)
+	tgt := make([][4]f32, run.px)
+	defer delete(tgt)
+	for i in run.held {
+		if slice.contains(run.used[:], i) do continue
+		photo_to_target(run.rgb[i], tgt)
+		if run.sky != nil do photo_sky_to_target(run.sky[i], int(run.w), int(run.h), tgt)
+		wgpu.QueueWriteBuffer(run.g.queue, run.f.target, 0, raw_data(tgt), uint(run.px * 16))
+		p := &run.ps.poses[i]
+		n := PHOTO_PLACE_STEPS if p.steps == 0 else PHOTO_PLACE_STEPS / 4
+		p.m, p.v, p.steps = {}, {}, 0
+		for k in 0 ..< n {
+			project_set_camera(run.g, &run.st.tp, photo_camera(&run.ps, i, run.extent))
+			enc := wgpu.DeviceCreateCommandEncoder(run.g.device, nil)
+			step_encode(&run.st, enc, &run.f, adam = false)
+			gpu.submit_wait(run.g, enc)
+			g := pose_sum_read(run.g, &run.pose) or_return
+			t := f64(k) / f64(n)
+			cpu.pose_step(p, photo_view(&run.ps, i), g, PHOTO_PLACE_LR * math.pow(0.05, t))
+		}
+	}
+	return true
 }
 
 // 0075: Brush's sensitivity score of the live splats (train/lod.odin): one

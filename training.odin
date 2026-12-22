@@ -60,6 +60,7 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 			lr_scale         = opts.photo_lr if opts.photo_lr > 0 else 1,
 			exposure         = opts.photo_exposure,
 			exposure_from    = opts.photo_exposure_from,
+			poses            = opts.photo_poses,
 			hold_out         = opts.hold_out,
 			sky              = opts.photo_sky,
 			bake_path        = bake,

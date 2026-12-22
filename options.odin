@@ -23,6 +23,7 @@ Options :: struct {
 	photo_size:    int,      // --photo-size: the photos' long side for training (train/photos.odin)
 	photo_lr:      f64,      // --photo-lr: every Adam rate of training on photos times this (default 1)
 	photo_exposure: bool,    // --photo-exposure: per-photo gain and offset in training on photos
+	photo_poses:   bool,     // --photo-poses: training corrects each photo's camera (cpu/pose.odin)
 	photo_sky:     bool,     // --photo-sky: training keeps the photos' open sky empty (train/sky.odin)
 	photo_exposure_from: int, // --photo-exposure-from: after this many steps
 	hold_out:      cpu.Hold_Out, // --hold-out, --hold-out-video: these photos, not every 8th
@@ -114,6 +115,8 @@ usage :: proc() {
                  over the training photos' cameras that see it, before judging or training
   --photo-exposure  training on photos: each photo's gain and offset per channel, fitted every step;
                  the splats carry the photos' mean brightness, not each photo's own
+  --photo-poses  training on photos: each photo's camera is corrected a little while the splats train;
+                 COLMAP's are good to about a pixel, & that pixel blurs tiles & bricks
   --photo-sky    no splats where the photos show open sky (found as by osplat sky): haze over a roof is
                  often sky that training has built out of splats
   --photo-exposure-from N  only after N steps, once the render has the photos' brightness; default 0:
@@ -367,6 +370,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.photo_bake_sh = true
 		case "--photo-exposure":
 			o.photo_exposure = true
+		case "--photo-poses":
+			o.photo_poses = true
 		case "--photo-sky":
 			o.photo_sky = true
 		case "--photo-exposure-from":
@@ -491,8 +496,8 @@ resolve_triangles :: proc(o: ^Options) -> bool {
 		fmt.eprintln("triangles: --recipe triangles writes a mesh: --export OUT.glb (or OUT.ply)")
 		return false
 	}
-	if o.sh_degree > 0 || o.bake || o.bake_repair > 0 || o.lod.levels > 0 || o.lod.splats > 0 || o.resume || o.save_every > 0 || o.min_scale >= 0 || o.photo_lr > 0 || o.photo_exposure_from > 0 || o.photo_bake_sh || o.cut.kind != .None {
-		fmt.eprintln("triangles: not with --recipe triangles (yet): --sh-degree, --bake, --lod-*, --resume, --save-every, --min-scale-factor, --photo-lr, --photo-exposure-from, --cut")
+	if o.sh_degree > 0 || o.bake || o.bake_repair > 0 || o.lod.levels > 0 || o.lod.splats > 0 || o.resume || o.save_every > 0 || o.min_scale >= 0 || o.photo_lr > 0 || o.photo_exposure_from > 0 || o.photo_poses || o.photo_bake_sh || o.cut.kind != .None {
+		fmt.eprintln("triangles: not with --recipe triangles (yet): --sh-degree, --bake, --lod-*, --resume, --save-every, --min-scale-factor, --photo-lr, --photo-exposure-from, --photo-poses, --cut")
 		return false
 	}
 	if o.tri_samples == 0 do o.tri_samples = 2
@@ -530,6 +535,10 @@ resolve_options :: proc(o: ^Options) -> bool {
 	}
 	if o.photo_sky && (o.colmap == "" || o.train <= 0 || o.check != {}) {
 		fmt.eprintln("photos: --photo-sky goes with --colmap DIR and --train N; --sky DIR clears the sky of a finished file")
+		return false
+	}
+	if o.photo_poses && (o.colmap == "" || o.train <= 0 || o.check != {}) {
+		fmt.eprintln("photos: --photo-poses goes with --colmap DIR and --train N")
 		return false
 	}
 	if o.photo_exposure_from > 0 && (!o.photo_exposure || o.photo_exposure_from >= o.train) {

@@ -53,6 +53,7 @@ Photo_Set :: struct {
 	held:      []bool,  // per image: held out
 	how:       string,  // which are held out, for the log
 	off:       []bool,  // per image: badly posed, left out
+	poses:     []cpu.Pose, // --photo-poses: per image, how far its camera is from COLMAP's; nil: as COLMAP's
 	n_held:    int,
 	n_used:    int,
 	n_off:     int,
@@ -161,6 +162,7 @@ photo_set_destroy :: proc(ps: ^Photo_Set) {
 	delete(ps.held)
 	delete(ps.how)
 	delete(ps.off)
+	delete(ps.poses)
 }
 
 // Photo i at the set's size, as training's targets hold it: RGBA f32, 0..1,
@@ -228,8 +230,11 @@ photo_camera :: proc(ps: ^Photo_Set, i: int, extent: f32) -> cpu.Project_Camera 
 	im := ps.model.images[i]
 	cam := cpu.colmap_camera(ps.model, im.camera_id)^
 	near, far := cpu.clip_planes(extent, false, 0)
+	v := photo_view(ps, i)
+	view: cpu.Mat4
+	for r in 0 ..< 4 do for c in 0 ..< 4 do view[r, c] = f32(v[r, c])
 	return {
-		view   = cpu.colmap_view(im),
+		view   = view,
 		proj   = cpu.colmap_proj(cam, ps.w, ps.h, near, far),
 		screen = {f32(ps.w), f32(ps.h)},
 		near   = near,

@@ -41,7 +41,7 @@ Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows
 
 | Group | Compares |
 |---|---|
-| `step` (default) | a whole training step against `cpu.train_step`, orbit, inside & game views, timed per pass; Brush's refine record |
+| `step` (default) | a whole training step against `cpu.train_step`, orbit, inside & game views, timed per pass; Brush's refine record; the camera's gradient |
 | `fit` (default) | the loss, Adam (with MCMC's & Brush's terms, the frozen mask, the live count, the exposure) against the CPU's; a 30-step fit whose loss must fall |
 | `sh` (default) | SH colour, its gradients, Adam & Adam-mini against `cpu/sh_train.odin` |
 | `floor` (default) | the projection & its backward through the 3D filter, every splat with a floor |

@@ -14,6 +14,9 @@
 # one badly: --check colmap fails on it and names it, and training leaves it
 # out. "clean" anywhere after OUT writes every pose as rendered, which
 # --check colmap passes.
+# "knocked" anywhere after OUT: every pose but the held-out photos' (every 8th) is
+# written a pixel or two off, as COLMAP's are, and the true ones beside them in
+# poses_true.txt: what --photo-poses has to find (testdata/pose_error.py).
 # "low" anywhere after OUT: taken from 1.2 m up under a pale sky, so the photos
 # show it over the horizon: what osplat sky, --sky and --photo-sky work on.
 # A test scene for osplat's photo judge, made without osplat's code: a 3DGS .ply
@@ -36,6 +39,8 @@ sh_up = with_sh and len(sys.argv) > 3 and sys.argv[3] == "up"
 brush_rules = "brush" in sys.argv[2:]
 clean = "clean" in sys.argv[2:]
 low = "low" in sys.argv[2:]
+knocked = "knocked" in sys.argv[2:]
+knock = np.random.default_rng(5)
 ALPHA_CAP = 0.999 if brush_rules else 0.99
 rng = np.random.default_rng(3)
 C0 = 0.28209479177387814
@@ -128,7 +133,7 @@ def render(R, t):
 und = os.path.join(out, "undistorted"); sp = os.path.join(und, "sparse", "0"); os.makedirs(sp, exist_ok=True); os.makedirs(os.path.join(und, "images"), exist_ok=True)
 open(os.path.join(sp, "cameras.txt"), "w").write("# Camera list\n1 PINHOLE %d %d %r %r %r %r\n" % (W, H, F, F, CX, CY))
 pts = pos[::7]; tracks = [[] for _ in pts]
-lines = []
+lines = []; true_lines = []
 for k in range(16):
     a = k * 2*math.pi / 16
     c = np.array([11*math.cos(a), -1.2 if low else -6, 11*math.sin(a)])
@@ -139,7 +144,11 @@ for k in range(16):
     Rw = R
     if k == 9 and not clean:  # COLMAP posed this one badly: its written pose is turned 3 degrees
         th = math.radians(3); Rw = np.array([[math.cos(th), 0, math.sin(th)], [0, 1, 0], [-math.sin(th), 0, math.cos(th)]]) @ R
-    tw = -Rw @ c
+    cw = c
+    if knocked and k % 8:  # 0.15 degrees and 3 cm at 11 m, about each axis: 1 px each
+        w = knock.normal(0, 0.0026, 3); wx = np.array([[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]])
+        U, _, V = np.linalg.svd(np.eye(3) + wx); Rw = U @ V @ R; cw = c + knock.normal(0, 0.03, 3)
+    tw = -Rw @ cw
     obs = []
     for i, p in enumerate(pts):
         X = R @ p + t
@@ -148,8 +157,10 @@ for k in range(16):
         if 0 <= u < W and 0 <= v < H:
             obs.append("%.4f %.4f %d" % (u, v, i+1)); tracks[i].append("%d %d" % (k+1, len(obs)-1))
     q = [float(v) for v in quat(Rw)]; tw = [float(v) for v in tw]
+    true_lines.append(" ".join(map(repr, [name] + [float(v) for v in np.r_[R.ravel(), t]])))
     lines.append("%d %r %r %r %r %r %r %r 1 %s" % (k+1, *q, *tw, name)); lines.append(" ".join(obs))
 open(os.path.join(sp, "images.txt"), "w").write("# Image list\n" + "\n".join(lines) + "\n")
+if knocked: open(os.path.join(out, "poses_true.txt"), "w").write("\n".join(true_lines) + "\n")
 with open(os.path.join(sp, "points3D.txt"), "w") as f:
     for i, p in enumerate(pts):
         if tracks[i]: f.write("%d %r %r %r 200 200 200 0.0 %s\n" % (i+1, *map(float, p), " ".join(tracks[i])))
