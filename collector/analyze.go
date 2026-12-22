@@ -92,6 +92,7 @@ func runAnalyze(args []string) error {
 				}
 				mu.Lock()
 				done++
+				progress("measure", done, len(todo))
 				if done%100 == 0 || done == len(todo) {
 					fmt.Printf("  %d/%d\n", done, len(todo))
 				}

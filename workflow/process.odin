@@ -4,6 +4,8 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 
+import "../progress"
+
 @(private)
 step :: proc(n: int, what: string) {
 	fmt.printfln("\n==== %d %s", n, what)
@@ -60,14 +62,22 @@ run_logged :: proc(cmd: []string, log: string, append_to: bool) -> bool {
 		return false
 	}
 	buf: [4096]u8
+	line: [dynamic]u8 // progress lines pass on but stay out of the log, so it is written line by line
+	defer delete(line)
 	for {
 		n, rerr := os.read(r, buf[:])
 		if n > 0 {
 			os.write(os.stdout, buf[:n])
-			os.write(f, buf[:n])
+			for c in buf[:n] {
+				append(&line, c)
+				if c != '\n' do continue
+				if !progress.is_event(string(line[:])) do os.write(f, line[:])
+				clear(&line)
+			}
 		}
 		if rerr != nil || n <= 0 do break
 	}
+	if len(line) > 0 && !progress.is_event(string(line[:])) do os.write(f, line[:])
 	st, werr := os.process_wait(p)
 	return werr == nil && st.exited && st.exit_code == 0
 }

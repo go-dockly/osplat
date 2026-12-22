@@ -32,15 +32,24 @@ func progressText(m []string) string {
 	if m[3] == "" {
 		return m[1] + "/" + m[2]
 	}
-	row, _ := strconv.Atoi(m[1])
-	rows, _ := strconv.Atoi(m[2])
-	col, _ := strconv.Atoi(m[3])
-	cols, _ := strconv.Atoi(m[4])
-	if rows == 0 || cols == 0 {
+	done, total := progressCount(m)
+	if total == 0 {
 		return m[0]
 	}
-	done := float64((row-1)*cols+col) / float64(rows*cols)
-	return fmt.Sprintf("block %d/%d (%.0f%%)", (row-1)*cols+col, rows*cols, done*100)
+	return fmt.Sprintf("block %d/%d (%.0f%%)", done, total, 100*float64(done)/float64(total))
+}
+
+// progressCount is colmapProgress's match as a count: images, or blocks of
+// the matching's square, row by row.
+func progressCount(m []string) (done, total int) {
+	n := [4]int{0, 0, 0, 0}
+	for i := range n {
+		n[i], _ = strconv.Atoi(m[i+1])
+	}
+	if m[3] == "" {
+		return n[0], n[1]
+	}
+	return (n[0]-1)*n[3] + n[2], n[1] * n[3]
 }
 
 func (c colmap) run(stage string, args ...string) error {
@@ -60,6 +69,7 @@ func (c colmap) run(stage string, args ...string) error {
 	cmd.Stdout, cmd.Stderr = pw, pw
 	start := time.Now()
 	fmt.Fprintf(c.out, "  %-12s colmap %s\n", stage, args[0])
+	progress(stage, 0, 0)
 	if err := cmd.Start(); err != nil {
 		pw.Close()
 		return fmt.Errorf("%s: %w", stage, err)
@@ -77,9 +87,13 @@ func (c colmap) run(stage string, args ...string) error {
 			if len(tail) > 15 {
 				tail = tail[1:]
 			}
-			if m := colmapProgress.FindStringSubmatch(line); m != nil && time.Since(last) > 10*time.Second {
-				fmt.Fprintf(c.out, "  %-12s %s after %s\n", "", progressText(m), time.Since(start).Round(time.Second))
-				last = time.Now()
+			if m := colmapProgress.FindStringSubmatch(line); m != nil {
+				n, total := progressCount(m)
+				progress(stage, n, total)
+				if time.Since(last) > 10*time.Second {
+					fmt.Fprintf(c.out, "  %-12s %s after %s\n", "", progressText(m), time.Since(start).Round(time.Second))
+					last = time.Now()
+				}
 			}
 		}
 		io.Copy(io.Discard, pr)

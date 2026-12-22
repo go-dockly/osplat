@@ -76,6 +76,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../gpu"
+import "../progress"
 import "../render"
 
 PHOTO_LR_POSITION_START :: 1.6e-5 // times the cameras' radius
@@ -950,6 +951,7 @@ photo_run_train :: proc(run: ^Photo_Run, first: int) -> bool {
 	save_every := run.o.save_every if run.o.save_every > 0 else PHOTO_SCORE_EVERY
 	for s in first ..< run.o.steps {
 		r := photo_run_step_once(run, s)
+		progress.count("train", s + 1, run.o.steps)
 		if (s + 1) % run.log_every == 0 || s == run.o.steps - 1 do photo_run_log(run, s, r)
 		if run.brush && cpu.brush_refine_due(s, run.o.steps) do photo_run_brush_refine(run, s) or_return
 		if run.mcmc && !run.brush && cpu.mcmc_refine_due(s + 1, run.o.steps) do photo_run_mcmc_refine(run, s) or_return
@@ -960,6 +962,7 @@ photo_run_train :: proc(run: ^Photo_Run, first: int) -> bool {
 			tc := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent)
 			photo_report(fmt.tprintf("step %d", s + 1), sc, tc, &run.before, &run.tbefore, run.masks != nil)
 			if !photo_write(run, checkpoint_path(run.o.export, s + 1)) do return false
+			progress.say({stage = "checkpoint", path = checkpoint_path(run.o.export, s + 1)})
 		}
 		// after the step's refine and checkpoint: what the next step starts from
 		if (s + 1) % save_every == 0 && s + 1 < run.o.steps && !resume_save(run, s + 1) do return false
@@ -1189,6 +1192,7 @@ photo_run_bake_repair :: proc(run: ^Photo_Run, baked: Photo_Score) {
 		wgpu.CommandEncoderCopyBufferToBuffer(re, run.f.loss_out, 0, run.lrb, r * 4, 4)
 		gpu.submit_wait(run.g, re)
 		if (s + 1) % len(run.order) == 0 do rand.shuffle(run.order)
+		progress.count("repair", rr + 1, run.o.bake_repair)
 		if (rr + 1) % run.log_every == 0 || rr == run.o.bake_repair - 1 {
 			nk := int(r) + 1
 			if gpu.map_wait(run.g, run.lrb, run.lsize) {

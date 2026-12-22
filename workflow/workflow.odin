@@ -28,6 +28,8 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 
+import "../progress"
+
 STEPS :: 30000       // from COLMAP's points
 STEPS_START :: 5000  // from a capture (--start)
 BAKE_REPAIR :: 1000
@@ -173,6 +175,16 @@ clean_flags :: proc(r: Recon, radius: f64) -> (flags: []string, cut: string) {
 	return out[:], cut
 }
 
+// How the result is shown: the tour round what was cropped to, from where
+// the drone flew: what the photos saw is what the splat holds.
+view_flags :: proc(r: Recon, cut: string) -> []string {
+	out := make([dynamic]string)
+	append(&out, "--tour")
+	if cut != "" do append(&out, "--cut", cut)
+	if a, aligned := r.alignment.?; aligned && a.radius > 0 do append(&out, "--tour-radius", fmt.aprintf("%.4g", a.radius))
+	return out[:]
+}
+
 // The training's flags. More flags may replace the SH's.
 train_flags :: proc(o: Options, model, scene: string) -> []string {
 	out := make([dynamic]string)
@@ -208,6 +220,8 @@ make_scene :: proc(args: []string) -> int {
 		fmt.eprintfln("make: --start %s: no such file", o.start)
 		return 1
 	}
+	// asked for by a GUI, which stops it all with one signal to the group
+	if progress.on() do own_group()
 	self, xerr := os.get_executable_path(context.allocator)
 	if xerr != nil {
 		fmt.eprintfln("make: where is osplat? %v", xerr)
@@ -276,6 +290,7 @@ make_scene :: proc(args: []string) -> int {
 
 	// ---- 3 clean
 	step(3, "floaters and crop")
+	progress.say({stage = "clean"})
 	rec: Recon
 	if data, err := os.read_entire_file(fmt.aprintf("%s/report.json", recon), context.allocator); err == nil {
 		if jerr := json.unmarshal(data, &rec); jerr != nil do fmt.eprintfln("make: %s/report.json: %v: not cropped", recon, jerr)
@@ -293,18 +308,19 @@ make_scene :: proc(args: []string) -> int {
 
 	// ---- 4 report
 	step(4, "report")
+	progress.say({stage = "report"})
 	report := beside(o.out, "_report.md")
 	run({collector, "report", "--dataset", o.work, "--log", log, "--out", report}) // a report missing is no reason to fail
 	fmt.printfln("\nmake: done: %s   (%s; %s for sandtable)", o.out, report, beside(o.out, "_baked.ply"))
 
 	// ---- 5 view
+	view := view_flags(rec, cut)
+	progress.say({stage = "done", path = o.out, view = view})
 	if !o.no_view {
 		step(5, "view (Esc quits)")
 		cmd := make([dynamic]string)
-		append(&cmd, self, "--tour")
-		if cut != "" do append(&cmd, "--cut", cut)
-		// from where the drone flew: what the photos saw is what the splat holds
-		if a, aligned := rec.alignment.?; aligned && a.radius > 0 do append(&cmd, "--tour-radius", fmt.aprintf("%.4g", a.radius))
+		append(&cmd, self)
+		append(&cmd, ..view)
 		append(&cmd, o.out)
 		run(cmd[:])
 	}

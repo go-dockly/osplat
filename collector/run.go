@@ -83,6 +83,7 @@ func runRun(args []string) error {
 		return err
 	}
 	step("select")
+	progress("select", 0, 0)
 	if err := runSelect([]string{"--dataset", *dataset}); err != nil {
 		return err
 	}

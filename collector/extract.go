@@ -163,6 +163,7 @@ func runExtract(args []string) error {
 		prefix := id + "_"
 
 		fmt.Printf("[%d/%d] %s [%s]\n", i+1, len(videos), rel, category)
+		progress("frames", i, len(videos))
 		probe, err := probeVideo(*ffprobe, video)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  probe failed: %v\n", err)
