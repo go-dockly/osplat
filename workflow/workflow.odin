@@ -56,8 +56,8 @@ usage :: proc() {
   a drone video, or a folder of them, to a splat: sharp frames, COLMAP, upright and in metres, trained,
   floaters dropped, cropped to what the flight circled, shown. Run the same command again to go on after
   a break: finished steps are skipped, training continues from its last save.
-  --out OUT.ply     the result, default NAME.ply here; also OUT_baked.ply (base colour only, for sandtable and
-                    this viewer) and OUT_report.md (what to fly again)
+  --out OUT.ply     the result, default NAME.ply here; also OUT_baked.ply (base colour only, for
+                    sandtable) and OUT_report.md (what to fly again)
   --work DIR        where frames, cameras and training go (default: the folder of videos itself, or VIDEO_osplat)
   --steps N         training steps, default 30000 (5000 with --start); 7000 for a quick look
   --start FILE.ply  train this capture on (a Brush export of the same recon/undistorted) instead of starting
@@ -282,7 +282,6 @@ make_scene :: proc(args: []string) -> int {
 	}
 	cflags, cut := clean_flags(rec, o.radius)
 	if cut == "" do fmt.println("no crop: the flight's centre and radius are not known, or --radius 0")
-	shown := o.out
 	for pair in ([][2]string{{scene, o.out}, {beside(scene, "_baked.ply"), beside(o.out, "_baked.ply")}}) {
 		if !os.exists(pair[0]) do continue
 		cmd := make([dynamic]string)
@@ -290,14 +289,13 @@ make_scene :: proc(args: []string) -> int {
 		append(&cmd, ..cflags)
 		append(&cmd, "--export", pair[1], pair[0])
 		if !run(cmd[:]) do return failed("the clean-up")
-		shown = pair[1]
 	}
 
 	// ---- 4 report
 	step(4, "report")
 	report := beside(o.out, "_report.md")
 	run({collector, "report", "--dataset", o.work, "--log", log, "--out", report}) // a report missing is no reason to fail
-	fmt.printfln("\nmake: done: %s   (%s; %s to look at in osplat)", o.out, report, shown)
+	fmt.printfln("\nmake: done: %s   (%s; %s for sandtable)", o.out, report, beside(o.out, "_baked.ply"))
 
 	// ---- 5 view
 	if !o.no_view {
@@ -307,7 +305,7 @@ make_scene :: proc(args: []string) -> int {
 		if cut != "" do append(&cmd, "--cut", cut)
 		// from where the drone flew: what the photos saw is what the splat holds
 		if a, aligned := rec.alignment.?; aligned && a.radius > 0 do append(&cmd, "--tour-radius", fmt.aprintf("%.4g", a.radius))
-		append(&cmd, shown)
+		append(&cmd, o.out)
 		run(cmd[:])
 	}
 	return 0

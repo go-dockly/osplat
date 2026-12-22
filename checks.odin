@@ -102,6 +102,7 @@ run_checks :: proc(g: ^gpu.Device, vw: ^viewer.Viewer, src: Source, opts: Option
 
 	if .View in C {
 		check.done("view projection orbit, inside, ortho", render.project_check(g, &vw.project, src.cloud, cams[:], names[:]))
+		if src.sh != nil && vw.splats.sh_degree > 0 do check.done("view SH orbit, inside", render.project_check(g, &vw.project, src.cloud, cams[:2], names[:2], src.sh))
 		// orbit: every splat visible; inside: a fraction, so blocks past the count are exercised
 		if vw.sorter.scatter != nil do for c, ci in cams[:2] {
 			check.done(fmt.tprintf("view sort %s", names[ci]), render.sort_check(g, &vw.project, &vw.sorter, c))

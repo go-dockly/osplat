@@ -15,6 +15,6 @@ osplat & Brush (or anything else) on the same capture, so that only the trainer 
    ./osplat --colmap $D --train 0 --photo-sh brush/export_30000.ply
    ./osplat --colmap $D --train 0 --photo-sh osplat.ply
    ```
-4. **The same eyes**: look at both in one viewer. osplat's draws base colour only for now, so look at SH files in Brush.
+4. **The same eyes**: look at both in one viewer. osplat draws a file's SH; `H` switches it off to compare.
 
 A splat trained on `recon/undistorted` is upright & in metres already: never align it again. For the final file train on every photo (`--all-photos`); its score then means nothing.

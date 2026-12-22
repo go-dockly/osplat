@@ -64,6 +64,8 @@ usage :: proc() {
   --footprint F  the viewer's splat size: sandtable (default: 3σ, 0.5 to 1024 px, as the game draws) or
                  brush (where alpha falls to 1/255, no cap: as Brush and training draw); --check view and
                  tiles check either
+  --no-sh        draw the base colour only, as sandtable does; without it a file with SH is drawn with its
+                 colour as each angle sees it (H switches; never in the game camera)
   --no-sort      skip the sort: soft splats blend in the wrong order, but the sort's cost shows by difference
   --camera KIND  orbit (default) or game: sandtable's orthographic game camera (V switches)
   --art WxH      the game camera's art target in art pixels, default 448x256
@@ -196,6 +198,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			case "brush":     cpu.footprint = .Brush
 			case:             return o, false
 			}
+		case "--no-sh":
+			o.no_sh = true
 		case "--no-sort":
 			o.no_sort = true
 		case "--draw":

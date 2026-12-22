@@ -59,6 +59,7 @@ Options :: struct {
 	raster:        render.Raster_Variant, // the tile raster's batch and sub-tiles
 	bin:           render.Bin_Variant,    // where binning gets each splat's tiles
 	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
+	no_sh:         bool,           // --no-sh: base colour only, as sandtable
 	stats:         bool,           // count what the raster did in the last frame (tiles_count)
 	check_tiles:   bool,           // --check compares the tile raster: compile every variant and its counting build
 }
@@ -68,6 +69,8 @@ Scene :: struct {
 	info:            cpu.Load_Info,
 	ground_y:        f32,    // the ground plane the cut is drawn on: the 5th percentile of height
 	default_heights: [2]f32, // a new cut's bottom and top
+	sh:              []cpu.Splat_Sh, // the splats' view-dependent colour, or nil; freed once on the GPU
+	sh_degree:       int,
 	is_ply:          bool,   // a .ply, whose records an export copies; false: a .spz or COLMAP's points
 }
 
@@ -91,6 +94,7 @@ Input :: struct {
 	cycle:    bool, // P: next draw mode
 	crisp:    bool, // C toggles it
 	tour:     bool, // T: the tour on or off
+	sh:       bool, // H: the view-dependent colour on or off
 }
 input := Input{grid = true}
 
@@ -125,6 +129,8 @@ install_input :: proc(window: glfw.WindowHandle) {
 			input.switch_camera = true
 		case glfw.KEY_T:
 			input.tour = true
+		case glfw.KEY_H:
+			input.sh = true
 		case glfw.KEY_B:
 			input.select = true
 		case glfw.KEY_O:
@@ -167,10 +173,10 @@ art_px_of :: proc(opts: Options) -> [2]f32 {
 	return {f32(opts.art.x * opts.ss), f32(opts.art.y * opts.ss)}
 }
 
-init :: proc(g: ^gpu.Device, vw: ^Viewer, cloud: []cpu.Packed_Splat, opts: Options) -> bool {
+init :: proc(g: ^gpu.Device, vw: ^Viewer, cloud: []cpu.Packed_Splat, scene: Scene, opts: Options) -> bool {
 	if len(cloud) > 0 {
 		splats_ok: bool
-		vw.splats, splats_ok = render.splats_init(g, cloud, vw.scene.uniforms)
+		vw.splats, splats_ok = render.splats_init(g, cloud, vw.scene.uniforms, scene.sh, scene.sh_degree)
 		if !splats_ok do return false
 	}
 	if vw.splats.count > 0 {

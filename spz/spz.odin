@@ -144,3 +144,40 @@ export_spz :: proc(src, dst: string, filter: cpu.Export_Filter) -> (kept, total:
 	if se := ospz.save_spz_to_file(&cut, {from = .RDF}, dst); se != .None do return kept, total, fmt.tprintf("ospz: %v", se)
 	return kept, total, ""
 }
+
+// cpu.load_ply_view_sh for a .spz: the SH of the splats load_spz keeps and
+// then the filter. ospz holds them coefficient by coefficient, r g b each.
+load_view_sh :: proc(path: string, filter: cpu.Export_Filter, allocator := context.allocator) -> (out: []cpu.Splat_Sh, degree: int, err: string) {
+	data, rerr := os.read_entire_file(path, context.allocator)
+	if rerr != nil do return nil, 0, fmt.tprint(rerr)
+	defer delete(data)
+	cloud, e := ospz.load_spz_from_bytes(data, {to = .RDF})
+	if e != .None do return nil, 0, fmt.tprintf("ospz: %v", e)
+	defer ospz.release_gaussian_cloud(&cloud)
+	n := int(cloud.num_points)
+	degree = min(int(cloud.sh_degree), 3)
+	if degree == 0 || n == 0 do return nil, 0, ""
+	per := len(cloud.sh) / n // of the file's degree, which may be over 3
+	used := 3 * cpu.sh_train_coeffs(degree)
+	if per < used do return nil, 0, "fewer SH coefficients than its degree has"
+	all := make([]cpu.Splat_Sh, n, allocator)
+	packed := make([]cpu.Packed_Splat, n)
+	defer delete(packed)
+	loaded := make([]bool, n)
+	defer delete(loaded)
+	rest: [cpu.SH_TRAIN_FLOATS]f32
+	for i in 0 ..< n {
+		r := cpu.Raw_Splat{
+			pos     = {cloud.positions[3 * i], cloud.positions[3 * i + 1], cloud.positions[3 * i + 2]},
+			dc      = {cloud.colors[3 * i], cloud.colors[3 * i + 1], cloud.colors[3 * i + 2]},
+			opacity = cloud.alphas[i],
+			scale   = {cloud.scales[3 * i], cloud.scales[3 * i + 1], cloud.scales[3 * i + 2]},
+			rot     = {cloud.rotations[4 * i + 3], cloud.rotations[4 * i], cloud.rotations[4 * i + 1], cloud.rotations[4 * i + 2]},
+		}
+		p, drop := cpu.pack_splat(r)
+		packed[i], loaded[i] = p, drop == .Kept
+		for j in 0 ..< used do rest[j] = cpu.SH_RDF_TO_RUB[j / 3] * cloud.sh[per * i + j]
+		all[i] = cpu.pack_splat_sh(0.5 + cpu.SH_C0 * r.dc, rest[:])
+	}
+	return all[:cpu.sh_select(all, packed, loaded, filter)], degree, ""
+}

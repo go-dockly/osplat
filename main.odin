@@ -107,11 +107,13 @@ main :: proc() {
 	if opts.colmap != "" && opts.train >= 0 && len(src.cloud) > 0 do judge_or_train_on_photos(&g, src, opts)
 	if opts.train >= 0 && len(src.cloud) > 0 do repair_and_show(&g, &src, opts, window)
 
-	if !viewer.init(&g, &vw, src.cloud, opts) do os.exit(1)
+	if !viewer.init(&g, &vw, src.cloud, src.scene, opts) do os.exit(1)
 	if opts.check != {} && vw.splats.count > 0 {
 		all_ok := run_checks(&g, &vw, src, opts)
 		if checks_only do os.exit(0 if all_ok else 1)
 	}
+	delete(src.sh)
+	src.sh = nil
 	delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud) // the GPU has its copy
 
 	viewer.run(&g, &vw, window, src, opts)

@@ -32,7 +32,7 @@ import "../cpu"
 import "../check"
 import "../gpu"
 
-PROJECT_WGSL :: SPLAT_WGSL + `
+PROJECT_WGSL :: SPLAT_WGSL + SH_BASIS_WGSL + `
 struct Params {
 	view: mat4x4<f32>,
 	proj: mat4x4<f32>,
@@ -54,6 +54,8 @@ struct Params {
 	cut_y: vec2<f32>,
 	cut_contain: u32, // 1: the splat's visible extent must fit, not just its centre
 	footprint: u32,   // cpu.Footprint: 0 sandtable's 3σ, 1 Brush's (0071)
+	sh_degree: u32,   // 0: the base colour alone
+	_p: u32,
 }
 
 struct Projected {
@@ -86,6 +88,34 @@ struct Draw_Args {
 // (render/tiles.odin, Bin_Variant.Folded): x0 | y0 << 16, x1 | y1 << 16; empty
 // when x1 < x0
 @group(0) @binding(8) var<storage, read_write> rects: array<vec2<u32>>;
+// cpu.Splat_Sh: one a splat, or a single unused one without SH
+struct Splat_Sh {
+	base_rg: u32,       // unpack2x16float
+	base_b_scale: u32,
+	rest: array<u32, 12>, // unpack4x8snorm, rest[3 k + c]
+}
+@group(0) @binding(9) var<storage, read> sh: array<Splat_Sh>;
+
+// cpu.splat_sh_seen: splat i's colour from this camera, its opacity as it was
+fn seen(i: u32, rgba: u32) -> u32 {
+	let pos = vec3<f32>(splats[i].pos[0], splats[i].pos[1], splats[i].pos[2]);
+	// the eye: -Rᵀ t of the view
+	let t = P.view[3].xyz;
+	let eye = -vec3<f32>(dot(P.view[0].xyz, t), dot(P.view[1].xyz, t), dot(P.view[2].xyz, t));
+	let to = pos - eye;
+	let b = basis(to / max(length(to), 1e-12), P.sh_degree);
+	let bs = unpack2x16float(sh[i].base_b_scale);
+	var add = vec3<f32>(0.0);
+	for (var k = 0u; k < coeffs(P.sh_degree); k++) {
+		let j = 3u * k;
+		let r = unpack4x8snorm(sh[i].rest[j >> 2u])[j & 3u];
+		let g = unpack4x8snorm(sh[i].rest[(j + 1u) >> 2u])[(j + 1u) & 3u];
+		let bl = unpack4x8snorm(sh[i].rest[(j + 2u) >> 2u])[(j + 2u) & 3u];
+		add += b[k] * vec3<f32>(r, g, bl);
+	}
+	let c = vec3<f32>(unpack2x16float(sh[i].base_rg), bs.x) + bs.y * add;
+	return (pack4x8unorm(vec4<f32>(c, 0.0)) & 0x00ffffffu) | (rgba & 0xff000000u);
+}
 
 // sandtable's quat_mat, column by column
 fn quat_mat(q: vec4<f32>) -> mat3x3<f32> {
@@ -246,6 +276,7 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 
 	let slot = atomicAdd(&args.instance_count, 1u);
 	projected[slot] = r.p;
+	if (P.sh_degree != 0u) { projected[slot].rgba = seen(i, r.p.rgba); }
 	// cpu.depth_key: 16 bits, log scale between the planes, far first
 	let dk = clamp(-r.tz, P.near, P.far);
 	let tk = log(dk / P.near) / log(P.far / P.near);
@@ -279,6 +310,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
 	let r = project_one(splats[src[j]], false);
 	if (r.visible) {
 		projected[j] = r.p;
+		if (P.sh_degree != 0u) { projected[j].rgba = seen(src[j], r.p.rgba); }
 		rects[j] = tile_rect_of(r.p);
 	} else {
 		projected[j] = Projected(vec2<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0u, 0.0);
@@ -304,7 +336,8 @@ Project_Params :: struct {
 	cut_y:         [2]f32,
 	cut_contain:   u32,
 	footprint:     u32, // cpu.footprint
-	_pad:          [2]u32,
+	sh_degree:     u32,
+	_pad:          u32,
 }
 #assert(size_of(Project_Params) == 224)
 
@@ -330,10 +363,13 @@ Project :: struct {
 	args_pl:   wgpu.PipelineLayout,
 	args_group: wgpu.BindGroup,
 	count:     u32,
+	sh_degree: u32,         // what the splats hold
+	sh_on:     bool,        // drawn (H); never in the game camera, which draws what sandtable does
 }
 
 project_init :: proc(g: ^gpu.Device, s: ^Splats) -> (p: Project, ok: bool) {
 	p.count = s.count
+	p.sh_degree, p.sh_on = s.sh_degree, s.sh_degree > 0
 	n := u64(s.count)
 	if n * size_of(cpu.Projected) > g.limits.maxStorageBufferBindingSize {
 		fmt.eprintfln("project: %v MiB of projected splats is more than one binding can hold", (n * size_of(cpu.Projected)) >> 20)
@@ -359,9 +395,9 @@ project_init :: proc(g: ^gpu.Device, s: ^Splats) -> (p: Project, ok: bool) {
 	storage :: proc(binding: u32, read_only := false) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = .ReadOnlyStorage if read_only else .Storage}}
 	}
-	layout_entries := [8]wgpu.BindGroupLayoutEntry{
+	layout_entries := [9]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Compute}, buffer = {type = .Uniform}},
-		storage(1, true), storage(2), storage(3), storage(4), storage(5), storage(6), storage(8),
+		storage(1, true), storage(2), storage(3), storage(4), storage(5), storage(6), storage(8), storage(9, true),
 	}
 	p.layout = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "project", entryCount = len(layout_entries), entries = &layout_entries[0]})
 	p.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "project", bindGroupLayoutCount = 1, bindGroupLayouts = &p.layout})
@@ -378,7 +414,7 @@ project_init :: proc(g: ^gpu.Device, s: ^Splats) -> (p: Project, ok: bool) {
 		fmt.eprintln("project: no pipeline (the error is printed above)")
 		return p, false
 	}
-	entries := [8]wgpu.BindGroupEntry{
+	entries := [9]wgpu.BindGroupEntry{
 		{binding = 0, buffer = p.params, size = size_of(Project_Params)},
 		{binding = 1, buffer = s.buffer, size = s.bytes},
 		{binding = 2, buffer = p.projected, size = n * size_of(cpu.Projected)},
@@ -387,6 +423,7 @@ project_init :: proc(g: ^gpu.Device, s: ^Splats) -> (p: Project, ok: bool) {
 		{binding = 5, buffer = p.src, size = n * 4},
 		{binding = 6, buffer = p.args, size = 16},
 		{binding = 8, buffer = p.rects, size = n * 8},
+		{binding = 9, buffer = s.sh, size = s.sh_bytes},
 	}
 	p.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "project", layout = p.layout, entryCount = len(entries), entries = &entries[0]})
 	args_bind := [2]wgpu.BindGroupEntry{
@@ -418,6 +455,7 @@ project_set_camera :: proc(g: ^gpu.Device, p: ^Project, cam: cpu.Project_Camera,
 		cut_y     = {cam.cut.bottom, cam.cut.top},
 		cut_contain = u32(cam.cut.contain),
 		footprint = u32(cpu.footprint),
+		sh_degree = p.sh_degree if p.sh_on && !cam.ortho else 0,
 	}
 	params.cut_u, params.cut_v = cpu.cut_axes(cam.cut.angle)
 	wgpu.QueueWriteBuffer(g.queue, p.params, 0, &params, size_of(params))
@@ -486,7 +524,11 @@ project_destroy :: proc(p: ^Project) {
 
 CHECK_SAMPLE :: 65536 // projected splats compared per camera
 
-project_check :: proc(g: ^gpu.Device, p: ^Project, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string) -> (all_ok: bool) {
+project_check :: proc(g: ^gpu.Device, p: ^Project, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string, sh: []cpu.Splat_Sh = nil) -> (all_ok: bool) {
+	// sh: the view-dependent colour too, else the base colour, exactly
+	was_on := p.sh_on
+	p.sh_on = sh != nil
+	defer p.sh_on = was_on
 	all_ok = true
 	k := u64(min(CHECK_SAMPLE, int(p.count)))
 	size := 16 + k * size_of(cpu.Projected) + k * 4 + k * 4
@@ -552,7 +594,12 @@ project_check :: proc(g: ^gpu.Device, p: ^Project, cloud: []cpu.Packed_Splat, ca
 			cr: f64
 			for j in 0 ..< 3 do cr = max(cr, f64(abs(w.conic[j] - want.conic[j]) / cn))
 			e.conic = max(e.conic, cr)
-			if w.rgba != want.rgba do e.rgba += 1
+			if p.sh_on && !cam.ortho {
+				c := cpu.splat_sh_seen(sh[src[i]], int(p.sh_degree), s.pos, cpu.camera_eye(cam.view))
+				bad := w.rgba >> 24 != want.rgba >> 24
+				for ch in 0 ..< 3 do if abs(f64(w.rgba >> u32(8 * ch) & 255) - 255 * min(c[ch], 1)) > 0.6 do bad = true // the rounding's half, and f32's
+				if bad do e.rgba += 1
+			} else if w.rgba != want.rgba do e.rgba += 1
 			tv := cam.view * [4]f32{s.pos.x, s.pos.y, s.pos.z, 1}
 			// log() may round differently on the GPU: one step apart is the same key
 			if abs(i64(keys[i]) - i64(cpu.depth_key(-tv.z, cam.near, cam.far))) > 1 do e.key += 1

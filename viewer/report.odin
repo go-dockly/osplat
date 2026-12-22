@@ -114,7 +114,7 @@ window_title :: proc(g: ^gpu.Device, vw: ^Viewer, fs: ^Frame_Stats, mode: Draw_M
 		if r.frames > 0 do append(&gpu_parts, fmt.tprintf("%s %.2f", render.TIMED_NAMES[which], r.mean_ms))
 		cpu.rolling_clear(&vw.timer.recent[which])
 	}
-	cam_part := "orbit"
+	cam_part := fmt.tprintf("orbit SH %d", vw.project.sh_degree) if vw.project.sh_on else "orbit"
 	if camera == .Game do cam_part = fmt.tprintf("game az %.0f h %.3g, %dx%d px%s", game.azimuth, game.view_height, i32(art_px.x), i32(art_px.y), cut_editor_status(ed))
 	return fmt.ctprintf(
 		"osplat  %.0f fps  %.2f ms  p95 %.2f  |  %s  %v%s  |  gpu ms: %s  |  %.1f M pairs  |  %.2f of %.2f M %s  |  %dx%d %v  %v  |  %d errors",

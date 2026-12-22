@@ -110,6 +110,15 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		}
 		if input.tour && camera != .Orbit do fmt.println("tour: T flies the orbit camera (V)")
 		input.tour = false
+		if input.sh {
+			input.sh = false
+			if vw.project.sh_degree == 0 {
+				fmt.println("sh: this file has base colour only")
+			} else {
+				vw.project.sh_on = !vw.project.sh_on
+				fmt.println("sh: on, the colour each angle sees" if vw.project.sh_on else "sh: off, the base colour (H puts it back)")
+			}
+		}
 		if (input.select || input.apply) && camera != .Game do fmt.println("cut: B and Enter work in the game camera (V)")
 		was_left = left
 		input.scroll_x, input.scroll_y, input.turn_steps = 0, 0, 0

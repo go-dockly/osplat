@@ -138,5 +138,22 @@ load_source :: proc(opts: Options) -> Source {
 		// over the 95th percentile, then the arrows
 		default_heights = {ground_y - 0.5, cpu.height_quantile(cloud, 0.95) + 1}
 	}
-	return {cloud, cloud_alloc, train_full, {info, ground_y, default_heights, source_is_ply}}
+	src := Source{cloud = cloud, cloud_alloc = cloud_alloc, train_full = train_full, scene = {info = info, ground_y = ground_y, default_heights = default_heights, is_ply = source_is_ply}}
+	// the view-dependent colour, to look at: training reads its own
+	if opts.path != "" && opts.train < 0 && !opts.no_sh {
+		t0 := time.tick_now()
+		filter := cpu.Export_Filter{cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep}
+		err: string
+		if source_is_ply do src.sh, src.sh_degree, err = cpu.load_ply_view_sh(opts.path, filter)
+		else do src.sh, src.sh_degree, err = spz.load_view_sh(opts.path, filter)
+		if err == "" && src.sh_degree > 0 && len(src.sh) != len(cloud) do err = fmt.tprintf("SH of %d splats for %d", len(src.sh), len(cloud))
+		if err != "" {
+			fmt.eprintfln("sh: %s: drawn in base colour", err)
+			delete(src.sh)
+			src.sh, src.sh_degree = nil, 0
+		} else if src.sh_degree > 0 && check.print_setup {
+			fmt.printfln("sh: degree %d, %d MiB, %.2f s (H switches it)", src.sh_degree, len(src.sh) * size_of(cpu.Splat_Sh) >> 20, time.duration_seconds(time.tick_since(t0)))
+		}
+	}
+	return src
 }

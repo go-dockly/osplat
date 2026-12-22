@@ -54,7 +54,7 @@ testdata/run.sh ./osplat                                            # the photo 
 | 4 report | `OUT_report.md`: scores, & which stretches of the video to fly again |
 | 5 view | the tour, from where the drone flew (`--no-view`: not) |
 
-It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only: sandtable & this viewer) & `OUT_report.md`. Everything between goes into the folder of videos, or `VIDEO_osplat` (`--work`). **The same command again goes on after a break**: finished steps are skipped, training continues from its last save; with other settings the old training is moved to `train/previous`. Every step prints the command it runs.
+It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandtable) & `OUT_report.md`. Everything between goes into the folder of videos, or `VIDEO_osplat` (`--work`). **The same command again goes on after a break**: finished steps are skipped, training continues from its last save; with other settings the old training is moved to `train/previous`. Every step prints the command it runs.
 
 ### By hand
 
@@ -77,7 +77,7 @@ It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only: sandtable 
 
 `DIR` is `WORK/recon/undistorted`: text COLMAP model, aligned & undistorted to pinhole cam with its photos.
 
-**Keys** `V` orbit or game cam, `P` draw mode (tiles, Gaussians, points, none), `C` crisp, `G` grid, `R` reset, `T` tour on/off, `Esc` quit. Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°. `B` draws a cut on the ground (`O` rectangle or ellipse, `Up`/`Down` its top, with `Shift` its bottom, `I` whole splats only, `Enter` applies & prints its `--cut`, `X` exports it).
+**Keys** `V` orbit or game cam, `P` draw mode (tiles, Gaussians, points, none), `C` crisp, `G` grid, `R` reset, `T` tour on/off, `H` view-dependent colour (SH) on/off, `Esc` quit. Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°. `B` draws a cut on the ground (`O` rectangle or ellipse, `Up`/`Down` its top, with `Shift` its bottom, `I` whole splats only, `Enter` applies & prints its `--cut`, `X` exports it).
 
 ## Layout
 
@@ -117,6 +117,7 @@ The raster costs about 2.3 ns / tile pair in every view, so fewer splats is the 
 
 - **Load** A binary little-endian 3DGS `.ply` is streamed in 64 Ki chunks & packed to 32 bytes a splat frame (RUB). A `.spz` goes through ospz into same packing. A NaN field drops the record & opacity under 1/255 drops the splat.
 - **Game cam** (`--camera game`). It is orthographic view into a 448 x 256 art target at supersampling 2, with its cull margin & re-sort rule (every 2.30° of azimuth, 2% of zoom or half the margin of pan). Between re-sorts a `reproject` kernel moves the sorted splats in place.
+- **View-dependent colour** (`cpu/sh_view.odin`, `render/project.odin`). A `.ply` or `.spz` with SH is drawn with the colour each angle sees, up to degree 3: 56 bytes a splat, worked out per visible splat in the project pass. `H` switches it, `--no-sh` leaves it out. The game cam always draws base colour, as sandtable does.
 - **Tour** (`--tour`, `T`, `cpu/tour.odin`). The orbit cam flies round the `--cut` (or the scene) by itself: an oval half following the cut's shape, half a circle framing all of it; speed, distance, height (18° to 32° up) & aim drift on sines of unrelated periods, so no lap repeats. A drag or the wheel takes over; after 12 s untouched it glides back onto the rail from where you left it. Turns on `--vsync`.
 - **Prune** (`--crop`, `--keep F`). `--keep` keeps the share F with the highest opacity × footprint.
 - **Clean** (`--min-opacity O`, `--max-size M`, `cpu/prune.odin`). Drops splats fainter than O & those longer than M metres (the blobs that stand in for sky), before `--keep`; `make` uses 0.05 & 2 m.

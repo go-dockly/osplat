@@ -57,6 +57,9 @@ Splats :: struct {
 	buffer:   wgpu.Buffer,
 	count:    u32,
 	bytes:    u64,
+	sh:       wgpu.Buffer, // cpu.Splat_Sh a splat; one, unread, without SH
+	sh_bytes: u64,
+	sh_degree: u32,
 	module:   wgpu.ShaderModule,
 	pipeline: wgpu.RenderPipeline,
 	layout:   wgpu.BindGroupLayout,
@@ -64,7 +67,7 @@ Splats :: struct {
 }
 
 // `uniforms` is the frame's view_proj buffer (the grid's).
-splats_init :: proc(g: ^gpu.Device, data: []cpu.Packed_Splat, uniforms: wgpu.Buffer) -> (s: Splats, ok: bool) {
+splats_init :: proc(g: ^gpu.Device, data: []cpu.Packed_Splat, uniforms: wgpu.Buffer, sh: []cpu.Splat_Sh = nil, sh_degree := 0) -> (s: Splats, ok: bool) {
 	if len(data) == 0 do return s, false
 	s.count = u32(len(data))
 	s.bytes = u64(len(data) * size_of(cpu.Packed_Splat))
@@ -77,16 +80,23 @@ splats_init :: proc(g: ^gpu.Device, data: []cpu.Packed_Splat, uniforms: wgpu.Buf
 	s.buffer = wgpu.DeviceCreateBuffer(g.device, &{label = "splats", usage = {.Storage, .CopyDst}, size = s.bytes})
 	// In pieces of 64 MiB: one 273 MB write would ask wgpu for a staging
 	// buffer of the same size on top of the copy it already holds.
-	PIECE :: 64 << 20
-	raw := ([^]u8)(raw_data(data))
-	for off: u64 = 0; off < s.bytes; off += PIECE {
-		n := min(PIECE, s.bytes - off)
-		wgpu.QueueWriteBuffer(g.queue, s.buffer, off, raw[off:], uint(n))
+	upload :: proc(g: ^gpu.Device, b: wgpu.Buffer, data: rawptr, bytes: u64) {
+		PIECE :: 64 << 20
+		raw := ([^]u8)(data)
+		for off: u64 = 0; off < bytes; off += PIECE do wgpu.QueueWriteBuffer(g.queue, b, off, raw[off:], uint(min(PIECE, bytes - off)))
 	}
+	upload(g, s.buffer, raw_data(data), s.bytes)
+	s.sh_bytes = u64(len(sh)) * size_of(cpu.Splat_Sh)
+	fits := s.sh_bytes <= min(g.limits.maxStorageBufferBindingSize, g.limits.maxBufferSize)
+	if len(sh) > 0 && !fits do fmt.eprintfln("splats: %d MiB of SH is more than the device can bind (%d MiB): drawn in base colour", s.sh_bytes >> 20, g.limits.maxStorageBufferBindingSize >> 20)
+	if len(sh) == len(data) && fits do s.sh_degree = u32(sh_degree)
+	else do s.sh_bytes = size_of(cpu.Splat_Sh)
+	s.sh = wgpu.DeviceCreateBuffer(g.device, &{label = "splats' SH", usage = {.Storage, .CopyDst}, size = s.sh_bytes})
+	if s.sh_degree > 0 do upload(g, s.sh, raw_data(sh), s.sh_bytes)
 	// Wait for the copies so the time printed is the upload, not the queueing.
 	wgpu.QueueSubmit(g.queue, {})
 	wgpu.DevicePoll(g.device, true)
-	if check.print_setup do fmt.printfln("upload: %v MiB in %.0f ms", s.bytes >> 20, time.duration_milliseconds(time.tick_since(t0)))
+	if check.print_setup do fmt.printfln("upload: %v MiB in %.0f ms", (s.bytes + s.sh_bytes) >> 20, time.duration_milliseconds(time.tick_since(t0)))
 
 	s.module = wgpu.DeviceCreateShaderModule(g.device, &{
 		label = "points.wgsl",
@@ -132,9 +142,7 @@ splats_destroy :: proc(s: ^Splats) {
 	if s.layout != nil do wgpu.BindGroupLayoutRelease(s.layout)
 	if s.pipeline != nil do wgpu.RenderPipelineRelease(s.pipeline)
 	if s.module != nil do wgpu.ShaderModuleRelease(s.module)
-	if s.buffer != nil {
-		wgpu.BufferDestroy(s.buffer)
-		wgpu.BufferRelease(s.buffer)
-	}
+	gpu.release_buffer(s.sh)
+	gpu.release_buffer(s.buffer)
 	s^ = {}
 }
