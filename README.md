@@ -43,6 +43,7 @@ That is osplat doing it all. To train in Brush & have osplat repair its model, a
 | [footage.md](docs/footage.md) | choosing among footage from many sources |
 | [collector.md](docs/collector.md) | step 1: frames, COLMAP, up & metres, & their settings |
 | [training.md](docs/training.md) | how training works, the recipes, resume |
+| [triangles.md](docs/triangles.md) | a mesh of opaque triangles for an engine, instead of splats |
 | [comparing.md](docs/comparing.md) | osplat against Brush, fairly |
 | [viewer.md](docs/viewer.md) | how a frame is drawn & what it costs |
 | [development.md](docs/development.md) | layout, tests, CI, GPU checks |

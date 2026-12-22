@@ -118,7 +118,7 @@ Photo_Score :: struct {
 }
 
 // Decodes the photos in list into rgb (indexed by image), in threads.
-@(private = "file")
+@(private)
 photo_cache_load :: proc(ps: ^Photo_Set, list: []int, rgb: [][]u8) -> bool {
 	Work :: struct {
 		ps:     ^Photo_Set,

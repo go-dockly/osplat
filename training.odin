@@ -24,6 +24,22 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 	}
 	bake := opts.path if opts.photo_bake_sh else ""
 	src, opts := src, opts
+	if opts.recipe_set && opts.recipe == .Triangles {
+		ok := train.tri_train(g, src.info.extent, {
+			colmap_dir = opts.colmap,
+			long_side  = size,
+			steps      = opts.train,
+			export     = opts.export,
+			most       = opts.max_splats,
+			samples    = opts.tri_samples,
+			exposure   = opts.photo_exposure,
+			sky        = opts.photo_sky,
+			hold_out   = opts.hold_out,
+			all_photos = opts.all_photos,
+			renders    = opts.photo_renders,
+		})
+		os.exit(0 if ok else 1)
+	}
 	if opts.from_points && !opts.max_splats_set do fit_splat_cap(g, &src, &opts)
 	if opts.train > 0 {
 		cap := opts.max_splats

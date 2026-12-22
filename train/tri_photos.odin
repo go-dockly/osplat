@@ -1,0 +1,460 @@
+package train
+
+// --colmap DIR --from-points --recipe triangles --train N --export OUT.glb: a
+// mesh of coloured triangles trained on the photos (cpu/tri.odin, train/tri.odin)
+// that ends opaque, for an engine to draw as it is.
+//
+// The photos are train/photos.odin's, held out as for the splats. A step takes a
+// photo: the loss's L1 and SSIM, Adam on the vertices, the window a little
+// harder than the step before (cpu.tri_sigma). Every 60th of the run the mesh is
+// read back, pruned and subdivided (cpu.tri_refine) and, in the run's second
+// sixth and after, its least opacity raised (cpu.tri_floor). From two thirds of
+// the run the picture has several samples a pixel, as an engine's anti-aliasing:
+// a hard side with one sample a pixel has no slope to learn from. At the end
+// what no photo shows half a pixel of is dropped.
+//
+// Two scores on the held-out photos. "soft" is the picture that was trained.
+// "opaque" is what a z-buffer makes of the exported mesh, and the one that
+// counts: early in a run it is far below the other, at its end they must meet.
+//
+// --photo-sky, as for the splats (train/sky.odin, fit_set_sky): where a photo
+// shows open sky any triangle costs loss, and fades before the opacity's floor
+// rises; the sky is left out of the scores. A triangle opaque in the sky is
+// worse than a splat there: nothing shows through it.
+//
+// The buffers are made anew when the mesh outgrows them, the samples change or a
+// photo wants more tile pairs than they hold.
+
+import "core:fmt"
+import "core:math"
+import "core:math/linalg"
+import "core:math/rand"
+import "core:os"
+import "core:path/filepath"
+import "core:slice"
+import "core:time"
+
+import stbi "vendor:stb/image"
+import "vendor:wgpu"
+
+import "../cpu"
+import "../gpu"
+import "../progress"
+import "../render"
+
+TRI_MOST :: 3_000_000           // triangles, unless --max-splats says
+TRI_SAMPLES_FROM :: 20000       // of cpu.TRI_STEPS: more than one sample a pixel
+TRI_SAMPLES_FULL_FROM :: 25000  // all of --tri-samples
+TRI_ROOM :: 1.5                 // times what is needed, when buffers are made
+TRI_LOG_LINES :: 30
+
+Tri_Train_Options :: struct {
+	colmap_dir: string,
+	long_side:  int,
+	steps:      int,
+	export:     string, // OUT.glb or OUT.ply
+	most:       int,    // triangles; 0: TRI_MOST
+	samples:    int,    // a pixel each way, at the end: 1, 2 or 4
+	exposure:   bool,
+	sky:        bool,   // --photo-sky
+	hold_out:   cpu.Hold_Out,
+	all_photos: bool,
+	renders:    string, // a folder for the held-out photos beside the opaque picture; "": none
+}
+
+@(private = "file")
+Tri_Score :: struct {
+	psnr, ssim, fitted: f64,
+	photos:             int,
+	sky:                f64, // of the open sky, the share the triangles cover; mean over the photos that show any
+	sky_photos:         int,
+}
+
+@(private = "file")
+Tri_Run :: struct {
+	g:       ^gpu.Device,
+	o:       Tri_Train_Options,
+	extent:  f32,
+	ps:      Photo_Set,
+	used:    [dynamic]int,
+	held:    [dynamic]int,
+	rgb:     [][]u8,
+	sky:     []cpu.Sky_View, // --photo-sky: where each photo shows open sky; nil: not asked for
+	radius:  f64,
+	mesh:    cpu.Tri_Mesh,
+	most:    int,
+	st:      Tri_Step,
+	made:    bool, // st is
+	pairs:   int,  // the most a photo wanted since the last refine
+	clipped: int,  // steps whose photo wanted more than there was room for
+	look:    cpu.Tri_Look,
+	log:     wgpu.Buffer, // per step since the last refine: the loss, and the pair args
+	loss:    f64,
+	losses:  int,
+}
+
+@(private = "file")
+tri_run_destroy :: proc(run: ^Tri_Run) {
+	if run.made do tri_step_destroy(&run.st)
+	gpu.release_buffer(run.log)
+	cpu.tri_mesh_destroy(&run.mesh)
+	sky_free(run.sky)
+	for r in run.rgb do delete(r)
+	delete(run.rgb)
+	delete(run.used)
+	delete(run.held)
+	photo_set_destroy(&run.ps)
+}
+
+tri_train :: proc(g: ^gpu.Device, extent: f32, o: Tri_Train_Options) -> bool {
+	if !g.has_float_atomics {
+		fmt.eprintln("triangles: the adapter has no f32 atomics")
+		return false
+	}
+	run_state := Tri_Run{g = g, o = o, extent = extent}
+	run := &run_state
+	defer tri_run_destroy(run)
+	tri_run_photos(run) or_return
+	return tri_run_train(run)
+}
+
+@(private = "file")
+tri_run_photos :: proc(run: ^Tri_Run) -> bool {
+	run.ps = photo_set_init(run.o.colmap_dir, run.o.long_side, run.o.hold_out) or_return
+	ps := &run.ps
+	fmt.printfln(
+		"photos: %d in %s at %d x %d (%d to train, %d held out: %s; %d badly posed left out)",
+		len(ps.model.images), ps.images, ps.w, ps.h, ps.n_used, ps.n_held, ps.how, ps.n_off,
+	)
+	for i in ps.order do if !ps.off[i] do append(&run.held if ps.held[i] else &run.used, i)
+	if n := len(run.held); n > PHOTO_SCORE_MOST {
+		for k in 0 ..< PHOTO_SCORE_MOST do run.held[k] = run.held[k * n / PHOTO_SCORE_MOST]
+		resize(&run.held, PHOTO_SCORE_MOST)
+	}
+	if len(run.used) == 0 || len(run.held) == 0 {
+		fmt.eprintln("photos: training needs photos to train on and held-out photos to judge")
+		return false
+	}
+	mean: [3]f64
+	for i in run.used do mean += cpu.colmap_camera_position(ps.model.images[i])
+	mean /= f64(len(run.used))
+	for i in run.used do run.radius = max(run.radius, 1.1 * linalg.length(cpu.colmap_camera_position(ps.model.images[i]) - mean))
+	run.rgb = make([][]u8, len(ps.model.images))
+	all := slice.concatenate([][]int{run.used[:], run.held[:]})
+	defer delete(all)
+	t0 := time.tick_now()
+	if !photo_cache_load(ps, all, run.rgb) {
+		fmt.eprintln("photos: a photo could not be read (above)")
+		return false
+	}
+	fmt.printfln("photos: %d decoded in %.1f s", len(all), time.duration_seconds(time.tick_since(t0)))
+	if run.o.sky {
+		sky_make_for(ps) or_return
+		run.sky = sky_load(ps) or_return
+		n := 0
+		for v in run.sky do if v.mask != nil do n += 1
+		fmt.printfln("photos: open sky is kept empty (--photo-sky): %d of %d photos show some; it is left out of their scores", n, len(run.sky))
+	}
+	if run.o.all_photos {
+		append(&run.used, ..run.held[:])
+		fmt.println("photos: --all-photos: the held-out ones train too, so their scores are not held out")
+	}
+
+	run.most = min(run.o.most if run.o.most > 0 else TRI_MOST, tri_cap(run.g))
+	run.mesh = cpu.tri_from_points(ps.model.points, max(run.most / 2, 1))
+	fmt.printfln(
+		"triangles: %d of COLMAP's %d points as triangles in their surface (opacity %.2f); at most %d triangles%s",
+		len(run.mesh.index), len(ps.model.points), cpu.TRI_INIT_OPACITY, run.most, ", what the adapter binds" if run.most == tri_cap(run.g) else "",
+	)
+	return len(run.mesh.index) > 0
+}
+
+// Photo i as the loss's target, with where it shows sky.
+@(private = "file")
+tri_run_target :: proc(run: ^Tri_Run, i: int, tgt: [][4]f32) {
+	photo_to_target(run.rgb[i], tgt)
+	if run.sky != nil do photo_sky_to_target(run.sky[i], run.ps.w, run.ps.h, tgt)
+}
+
+@(private = "file")
+tri_samples_at :: proc(run: ^Tri_Run, s: int) -> int {
+	x := s * cpu.TRI_STEPS / run.o.steps
+	if x < TRI_SAMPLES_FROM do return 1
+	return run.o.samples if x >= TRI_SAMPLES_FULL_FROM else min(2, run.o.samples)
+}
+
+// The buffers for the mesh as it is, with room, and ss samples; the mesh in
+// them. Those there are stay if they do.
+@(private = "file")
+tri_run_buffers :: proc(run: ^Tri_Run, ss: int) -> bool {
+	nt, nv := len(run.mesh.index), len(run.mesh.verts)
+	// more samples: the same triangles over more tiles
+	pairs := run.pairs
+	if run.made && ss != int(run.st.ss) do pairs = pairs * ss * ss / int(run.st.ss * run.st.ss)
+	if run.made && nt <= int(run.st.cap_tris) && nv <= int(run.st.cap_verts) && ss == int(run.st.ss) && f64(pairs) * 1.1 <= f64(run.st.capacity) {
+		tri_upload(run.g, &run.st, run.mesh)
+		return true
+	}
+	exposure: [][8]f32
+	defer delete(exposure)
+	if run.made {
+		if run.o.exposure {
+			exposure = make([][8]f32, run.st.fit.slots + 1)
+			gpu.read_rows(run.g, run.st.fit.exposure, exposure) or_return
+		}
+		tri_step_destroy(&run.st)
+	}
+	run.made = true
+	room := int(photo_binding_limit(run.g))
+	ct := min(int(TRI_ROOM * f64(nt)) + 1024, max(run.most, nt))
+	cv := min(int(TRI_ROOM * f64(nv)) + 1024, room / 32)
+	cp := min(max(int(TRI_ROOM * f64(pairs)), 12 * ct, 1 << 18), room / 4)
+	if ss * ss * run.ps.w * run.ps.h * 16 > room {
+		fmt.eprintfln("triangles: %d x %d samples a pixel at %d x %d are more than the adapter binds: fewer --tri-samples, or a smaller --photo-size", ss, ss, run.ps.w, run.ps.h)
+		return false
+	}
+	run.st = tri_step_init(run.g, u32(ct), u32(cv), u32(run.ps.w), u32(run.ps.h), u32(ss), u32(cp), len(run.ps.model.images) if run.o.exposure else 0) or_return
+	if exposure != nil do wgpu.QueueWriteBuffer(run.g.queue, run.st.fit.exposure, 0, raw_data(exposure), uint(len(exposure) * 32))
+	tri_upload(run.g, &run.st, run.mesh)
+	return true
+}
+
+@(private = "file")
+TRI_BACKGROUND := [3]f64{f64(render.BACKGROUND.r), f64(render.BACKGROUND.g), f64(render.BACKGROUND.b)} / 255
+
+@(private = "file")
+tri_run_train :: proc(run: ^Tri_Run) -> bool {
+	g, steps := run.g, run.o.steps
+	every := cpu.tri_every(steps)
+	run.log = wgpu.DeviceCreateBuffer(g.device, &{label = "tri log", usage = {.MapRead, .CopyDst}, size = u64(every) * 32})
+	run.look = {alpha_max = cpu.ALPHA_MAX_TRAIN, sigma = 1}
+	tri_run_buffers(run, 1) or_return
+	rng := rand.create(11)
+	gen := rand.default_random_generator(&rng)
+	order := slice.clone(run.used[:])
+	defer delete(order)
+	rand.shuffle(order, gen)
+	px := run.ps.w * run.ps.h
+	tgt := make([][4]f32, px)
+	defer delete(tgt)
+	tri_run_target(run, order[0], tgt)
+	fmt.printfln(
+		"train: %d steps on %d photos, cameras' radius %.2f m; a refine every %d steps, growing to step %d, opaque by step %d, up to %d x %d samples a pixel from step %d; position rate %.1e m a tenth of the way in",
+		steps, len(run.used), run.radius, every, steps * cpu.TRI_GROW_UNTIL / cpu.TRI_STEPS, steps * cpu.TRI_FLOOR_UNTIL / cpu.TRI_STEPS, run.o.samples, run.o.samples,
+		steps * TRI_SAMPLES_FROM / cpu.TRI_STEPS, cpu.tri_lr_position(steps / 10, steps) * run.radius,
+	)
+	tri_report(run, "before") or_return
+	t0 := time.tick_now()
+	scoring: f64
+	sums: cpu.Tri_Refine_Stats
+	log_every := max(steps / TRI_LOG_LINES / every, 1) * every
+	for s in 1 ..= steps {
+		i := order[(s - 1) % len(order)]
+		run.look.sigma = cpu.tri_sigma(s, steps)
+		bg := cpu.brush_background(gen)
+		run.look.background = {f64(bg.r), f64(bg.g), f64(bg.b)}
+		sky: [3]f32 // any colour, another every step
+		if run.sky != nil {
+			for &c in sky do c = rand.float32(gen)
+			fit_set_sky(g, &run.st.fit, true, bg, sky)
+		}
+		wgpu.QueueWriteBuffer(g.queue, run.st.fit.target, 0, raw_data(tgt), uint(px * 16))
+		tri_set(g, &run.st, photo_camera(&run.ps, i, run.extent), run.look, i, cpu.TRI_SEEN, sky)
+		tri_set_adam(g, &run.st, s, cpu.tri_lr_position(s, steps) * run.radius, cpu.TRI_LR_LOGIT, cpu.tri_lr_colour(s, steps))
+		if run.o.exposure do fit_set_exposure(g, &run.st.fit, i + 1)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		tri_encode(&run.st, enc, .Train)
+		at := u64((s - 1) % every) * 32
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, run.st.fit.loss_out, 0, run.log, at, 4)
+		wgpu.CommandEncoderCopyBufferToBuffer(enc, run.st.pair_args, 0, run.log, at + 16, 16)
+		gpu.submit_wait(g, enc)
+		// the next photo while the GPU runs this step
+		if s % len(order) == 0 do rand.shuffle(order, gen)
+		if s < steps do tri_run_target(run, order[s % len(order)], tgt)
+		wgpu.DevicePoll(g.device, true)
+		progress.count("train", s, steps)
+
+		if s % every == 0 || s == steps do tri_run_read_log(run, (s - 1) % every + 1) or_return
+		if cpu.tri_refine_due(s, steps) {
+			rs := tri_run_refine(run, s, gen) or_return
+			sums = {sums.faint + rs.faint, sums.unseen + rs.unseen, sums.large + rs.large, sums.lone + rs.lone, sums.split + rs.split, rs.tris, rs.verts}
+			if rs.tris == 0 {
+				fmt.eprintfln("triangles: none is left at step %d", s)
+				return false
+			}
+		}
+		if s % log_every == 0 || s == steps {
+			el := time.duration_seconds(time.tick_since(t0)) - scoring
+			fmt.printfln(
+				"train: step %5d/%d  loss %.5f (mean of the last %d)  |  %d triangles, %d vertices; since the last line %d faint, %d unseen, %d large and %d of one photo gone, %d made four  |  sigma %.3f, opacity from %.2f  |  %.0f s, %.0f ms a step",
+				s, steps, run.loss / f64(max(run.losses, 1)), run.losses, len(run.mesh.index), len(run.mesh.verts), sums.faint, sums.unseen, sums.large, sums.lone, sums.split,
+				run.look.sigma, run.look.floor, el, 1000 * el / f64(s),
+			)
+			run.loss, run.losses = 0, 0
+			sums = {}
+		}
+		if s % PHOTO_SCORE_EVERY == 0 && s < steps {
+			ts := time.tick_now()
+			tri_report(run, fmt.tprintf("step %d", s)) or_return
+			scoring += time.duration_seconds(time.tick_since(ts))
+		}
+	}
+	secs := time.duration_seconds(time.tick_since(t0)) - scoring
+	tri_run_finish(run) or_return
+	tri_report(run, "after ", run.o.renders) or_return
+	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, the refines in it, the scores not)", steps, secs, 1000 * secs / f64(steps))
+	if run.clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than there was room for: their pictures were clipped", run.clipped)
+	if err := cpu.tri_export(run.mesh, run.o.export); err != "" {
+		fmt.eprintfln("export: %s: %s", run.o.export, err)
+		return false
+	}
+	fmt.printfln("export: %d triangles, %d vertices -> %s", len(run.mesh.index), len(run.mesh.verts), os.get_absolute_path(run.o.export, context.temp_allocator) or_else run.o.export)
+	return true
+}
+
+@(private = "file")
+tri_run_read_log :: proc(run: ^Tri_Run, k: int) -> bool {
+	size := u64(k) * 32
+	gpu.map_wait(run.g, run.log, size) or_return
+	rows := wgpu.BufferGetConstMappedRangeSlice(run.log, 0, uint(k), [8]u32)
+	run.pairs = 0
+	for r in rows {
+		run.loss += f64(transmute(f32)r[0])
+		run.losses += 1
+		run.pairs = max(run.pairs, int(r[6]))
+		if r[6] > run.st.capacity do run.clipped += 1
+	}
+	wgpu.BufferUnmap(run.log)
+	return true
+}
+
+@(private = "file")
+tri_run_refine :: proc(run: ^Tri_Run, s: int, gen: rand.Generator) -> (rs: cpu.Tri_Refine_Stats, ok: bool) {
+	steps := run.o.steps
+	x := s * cpu.TRI_STEPS / steps
+	weight, size, seen := tri_download(run.g, &run.st, &run.mesh) or_return
+	defer delete(weight)
+	defer delete(seen)
+	defer delete(size)
+	next := cpu.tri_floor(s, steps)
+	rs = cpu.tri_refine(&run.mesh, weight, size, seen, {
+		prune     = x > cpu.TRI_PRUNE_FROM,
+		under     = cpu.tri_prune_under(s, steps),
+		size_most = cpu.TRI_SIZE_MOST * f64(max(run.ps.w, run.ps.h)),
+		grow      = cpu.TRI_GROW if x < cpu.TRI_GROW_UNTIL else 0,
+		cap_tris  = run.most,
+		cap_verts = int(photo_binding_limit(run.g) / 32),
+		floor     = run.look.floor,
+		next      = next,
+	}, gen)
+	run.look.floor = next
+	if rs.tris == 0 do return rs, true
+	return rs, tri_run_buffers(run, tri_samples_at(run, s + 1))
+}
+
+// Every training photo looked at once more; what none shows TRI_PRUNE_LAST of a
+// pixel of goes, and what only one shows.
+@(private = "file")
+tri_run_finish :: proc(run: ^Tri_Run) -> bool {
+	tri_clear_record(run.g, &run.st)
+	run.look.background = TRI_BACKGROUND
+	for i in run.used {
+		tri_set(run.g, &run.st, photo_camera(&run.ps, i, run.extent), run.look, i, cpu.TRI_SEEN)
+		enc := wgpu.DeviceCreateCommandEncoder(run.g.device, nil)
+		tri_encode(&run.st, enc, .Record)
+		gpu.submit_wait(run.g, enc, true)
+	}
+	weight, size, seen := tri_download(run.g, &run.st, &run.mesh) or_return
+	defer delete(weight)
+	defer delete(seen)
+	defer delete(size)
+	rs := cpu.tri_refine(&run.mesh, weight, size, seen, {prune = true, under = cpu.TRI_PRUNE_LAST, size_most = math.F64_MAX, floor = run.look.floor, next = run.look.floor}, {})
+	fmt.printfln("train: at the end %d triangles that no photo shows or only one does went, %d are left", rs.unseen + rs.faint + rs.lone, rs.tris)
+	if rs.tris == 0 do return false
+	return tri_run_buffers(run, int(run.st.ss))
+}
+
+// The held-out photos, soft and opaque.
+@(private = "file")
+tri_report :: proc(run: ^Tri_Run, when_: string, renders := "") -> bool {
+	// neither goes into the record: what a held-out photo shows of a triangle must
+	// not decide whether it is kept
+	soft := tri_score(run, .Look, "") or_return
+	hard := tri_score(run, .Opaque, renders) or_return
+	fmt.printfln(
+		"train: %s held out (%d photos) opaque, as an engine draws it: PSNR %.2f dB, SSIM %.4f  |  brightness fitted %.2f dB  |  soft, as trained: %.2f dB, %.4f%s",
+		when_, hard.photos, hard.psnr, hard.ssim, hard.fitted, soft.psnr, soft.ssim,
+		fmt.tprintf("  |  triangles cover %.1f%% of the open sky", 100 * hard.sky) if hard.sky_photos > 0 else "",
+	)
+	return true
+}
+
+@(private = "file")
+tri_score :: proc(run: ^Tri_Run, what: Tri_Encode, renders: string) -> (sc: Tri_Score, ok: bool) {
+	w, h := run.ps.w, run.ps.h
+	px := w * h
+	got := make([][4]f32, px)
+	img, tgt := make([][3]f64, px), make([][3]f64, px)
+	defer delete(got)
+	defer delete(img)
+	defer delete(tgt)
+	look := run.look
+	look.background = TRI_BACKGROUND
+	if renders != "" do os.make_directory_all(renders)
+	for i in run.held {
+		tri_set(run.g, &run.st, photo_camera(&run.ps, i, run.extent), look)
+		enc := wgpu.DeviceCreateCommandEncoder(run.g.device, nil)
+		tri_encode(&run.st, enc, what)
+		gpu.submit_wait(run.g, enc)
+		gpu.read_rows(run.g, run.st.image, got) or_return
+		// the sky and its edge black in both, as photo_score has them, and in
+		// no mean; the photo's own pixels
+		view := run.sky[i] if run.sky != nil else {}
+		se, covered: f64
+		n_sky := 0
+		own_x, own_y := make([dynamic][3]f64, 0, px), make([dynamic][3]f64, 0, px)
+		defer delete(own_x)
+		defer delete(own_y)
+		for k in 0 ..< px {
+			img[k], tgt[k] = {}, {}
+			if view.mask != nil {
+				if v := photo_sky_w(view.mask[k / w * view.h / h * view.w + k % w * view.w / w]); v < 1 {
+					if v == 0 {
+						n_sky += 1
+						covered += 1 - f64(got[k].a)
+					}
+					continue
+				}
+			}
+			for c in 0 ..< 3 {
+				img[k][c] = clamp(f64(got[k][c]), 0, 1)
+				tgt[k][c] = f64(run.rgb[i][3 * k + c]) / 255
+				se += (img[k][c] - tgt[k][c]) * (img[k][c] - tgt[k][c])
+			}
+			append(&own_x, img[k])
+			append(&own_y, tgt[k])
+		}
+		sc.psnr += 10 * math.log10(1 / max(se / f64(3 * max(len(own_x), 1)), 1e-12))
+		sc.ssim += cpu.loss_l1_ssim(img, tgt, w, h).ssim
+		if len(own_x) > 0 do sc.fitted += cpu.psnr_fitted(own_x[:], own_y[:])
+		sc.photos += 1
+		if n_sky > 0 {
+			sc.sky += covered / f64(n_sky)
+			sc.sky_photos += 1
+		}
+		if renders != "" {
+			out := make([]u8, px * 6)
+			defer delete(out)
+			for y in 0 ..< h do for x in 0 ..< w do for c in 0 ..< 3 {
+				out[3 * (2 * y * w + x) + c] = u8(clamp(got[y * w + x][c], 0, 1) * 255 + 0.5)
+				out[3 * (2 * y * w + w + x) + c] = run.rgb[i][3 * (y * w + x) + c]
+			}
+			path := fmt.ctprintf("%s/%s.png", renders, filepath.stem(filepath.base(run.ps.model.images[i].name)))
+			if stbi.write_png(path, i32(2 * w), i32(h), 3, raw_data(out), auto_cast (6 * w)) == 0 do fmt.eprintfln("photos: could not write %s", path)
+		}
+	}
+	n := f64(sc.photos)
+	sc.psnr, sc.ssim, sc.fitted = sc.psnr / n, sc.ssim / n, sc.fitted / n
+	if sc.sky_photos > 0 do sc.sky /= f64(sc.sky_photos)
+	return sc, true
+}

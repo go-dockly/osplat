@@ -59,6 +59,7 @@ import "core:slice"
 Recipe :: enum {
 	Mcmc,  // gsplat's 3DGS-MCMC (cpu/mcmc.odin), 0052
 	Brush, // Brush's (this file), 0060 onwards
+	Triangles, // no splats: a mesh that ends opaque (cpu/tri.odin, cpu/tri_mesh.odin)
 }
 
 BRUSH_LR_MEAN :: 2e-5       // times the median size, at step 1

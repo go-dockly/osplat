@@ -141,6 +141,21 @@ echo "== from COLMAP's points, 3DGS-MCMC"
 "$bin" --colmap "$D" --from-points --recipe mcmc --max-splats 50000 --train 400 --export "$work/mcmc.ply" > "$work/mcmc.log" 2>&1 || fail "mcmc: the run failed (see $work/mcmc.log)"
 expect "mcmc: training improves on the held-out photos" "after >= before + 3" before="$(psnr "before held out" "$work/mcmc.log")" after="$(psnr "after  held out" "$work/mcmc.log")"
 
+echo "== from COLMAP's points, triangles: a mesh that ends opaque"
+"$bin" --colmap "$work/clean/undistorted" --from-points --recipe triangles --max-splats 20000 --train 600 --photo-exposure --export "$work/tri.glb" --photo-renders "$work/tri_look" > "$work/tri.log" 2>&1 || fail "triangles: the run failed (see $work/tri.log)"
+tri_opaque() { grep -m1 "train: $1 held out" "$work/tri.log" | sed -E 's/.*draws it: PSNR ([0-9.]+).*/\1/'; }
+tri_soft() { grep -m1 "train: $1 held out" "$work/tri.log" | sed -E 's/.*as trained: ([0-9.]+).*/\1/'; }
+expect "triangles: what an engine draws improves, and is what was trained" "after >= before + 8 and abs(after - soft) <= 0.3" before="$(tri_opaque before)" after="$(tri_opaque "after ")" soft="$(tri_soft "after ")" # 10.5, 19.0, 19.0
+if python3 "$here/glb.py" "$work/tri.glb" > "$work/tri_glb.log" 2>&1; then pass "triangles: $(cat "$work/tri_glb.log")"; else fail "triangles: the .glb is not sound (see $work/tri_glb.log)"; fi
+[ "$(ls "$work/tri_look" | wc -l)" = 2 ] && pass "triangles: the held-out photos beside the mesh" || fail "triangles: no renders in $work/tri_look"
+for v in plain kept; do
+	f=""; [ $v = kept ] && f=--photo-sky
+	# shellcheck disable=SC2086
+	"$bin" --colmap "$sky/undistorted" --from-points --recipe triangles --max-splats 20000 --train 300 $f --export "$work/tri_sky_$v.glb" > "$work/tri_sky_$v.log" 2>&1 || fail "triangles: the $v run under a sky failed (see $work/tri_sky_$v.log)"
+done
+expect "triangles: --photo-sky leaves the sky empty" "cover <= 5 and plain >= 10 and kept <= plain / 20" kept="$(python3 "$here/glb.py" "$work/tri_sky_kept.glb" above)" plain="$(python3 "$here/glb.py" "$work/tri_sky_plain.glb" above)" cover="$(grep "after  held out" "$work/tri_sky_kept.log" | sed -E 's/.*cover ([0-9.]+)% of.*/\1/')" # m² over the box: 0.006, 19.963
+"$bin" --colmap "$D" --from-points --recipe triangles --train 1 --sh-degree 3 --export "$work/tri_no.glb" > "$work/tri_no.log" 2>&1 && fail "triangles: --sh-degree taken" || { grep -q "not with --recipe triangles" "$work/tri_no.log" && pass "triangles: --sh-degree is refused" || fail "triangles: --sh-degree refused for another reason"; }
+
 echo "== the SH written, and read back"
 # one step at a rate of nothing must give the capture back, the base colours
 # outside [0, 1] too (1.2e-7; a clamp or a band in the wrong place gives 0.7 or more)

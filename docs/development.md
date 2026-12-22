@@ -46,6 +46,7 @@ Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows
 | `sh` (default) | SH colour, its gradients, Adam & Adam-mini against `cpu/sh_train.odin` |
 | `floor` (default) | the projection & its backward through the 3D filter, every splat with a floor |
 | `lod` | the sensitivity score over 16 views against `cpu/lod.odin`: H against an f64 sum of the same gradients, the GPU's Cholesky, the cut at half, dL/dC at L1 alone, no parameter moved |
+| `tri` | triangles (`--recipe triangles`): the picture, soft & opaque, each one's weight, every vertex's gradient, Adam |
 | `trainproj` | the projection & its backward, splat by splat, four cameras |
 | `train` | the blend on the viewer's tile frames |
 | `tiles` | every raster variant, both binnings & their counts against `cpu.raster_reference` |

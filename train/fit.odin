@@ -622,11 +622,64 @@ Fit :: struct {
 // gradients; the step's image size and splat count. exposure_slots: how many
 // photos may have an exposure (slots 1 to that; slot 0 is none).
 fit_init :: proc(g: ^gpu.Device, st: ^Step, adam: cpu.Adam, exposure_slots := 0) -> (f: Fit, ok: bool) {
-	f.w, f.h, f.n = st.w, st.h, st.n
+	f = fit_loss_init(g, st.w, st.h, st.tb.image, st.tb.dl_dc, exposure_slots) or_return
+	f.n = st.n
 	f.live = st.n
 	f.adam_cfg = adam
-	px := u64(f.w * f.h)
 	nn := u64(f.n)
+	f.adam_params = wgpu.DeviceCreateBuffer(g.device, &{label = "adam params", usage = {.Uniform, .CopyDst}, size = size_of(Adam_Params)})
+	f.m = wgpu.DeviceCreateBuffer(g.device, &{label = "adam m", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})
+	f.v = wgpu.DeviceCreateBuffer(g.device, &{label = "adam v", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})
+	f.frozen = wgpu.DeviceCreateBuffer(g.device, &{label = "adam frozen", usage = {.Storage, .CopyDst}, size = frozen_bytes(f.n)})
+	f.bad = wgpu.DeviceCreateBuffer(g.device, &{label = "adam nonfinite", usage = {.Storage, .CopySrc, .CopyDst}, size = cpu.NONFINITE_BYTES})
+	{
+		zero: [cpu.NONFINITE_BYTES / 4]u32
+		wgpu.QueueWriteBuffer(g.queue, f.bad, 0, &zero, cpu.NONFINITE_BYTES)
+	}
+	f.adam_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train adam.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = ADAM_WGSL}})
+	ae := [10]wgpu.BindGroupLayoutEntry{fit_buf(0, .Uniform), fit_buf(1, .Storage), fit_buf(2, .ReadOnlyStorage), fit_buf(3, .Storage), fit_buf(4, .Storage), fit_buf(5, .ReadOnlyStorage), fit_buf(6, .ReadOnlyStorage), fit_buf(7, .ReadOnlyStorage), fit_buf(8, .Storage), fit_buf(9, .ReadOnlyStorage)}
+	f.adam_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "adam", entryCount = len(ae), entries = &ae[0]})
+	f.adam_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "adam", bindGroupLayoutCount = 1, bindGroupLayouts = &f.adam_bgl})
+	f.adam = fit_compute(g, f.adam_pl, f.adam_module, "adam")
+	ag := [10]wgpu.BindGroupEntry{
+		{binding = 0, buffer = f.adam_params, size = size_of(Adam_Params)},
+		{binding = 1, buffer = st.tp.params, size = nn * 64},
+		{binding = 2, buffer = st.tp.grads, size = nn * 64},
+		{binding = 3, buffer = f.m, size = nn * 64},
+		{binding = 4, buffer = f.v, size = nn * 64},
+		{binding = 5, buffer = f.frozen, size = frozen_bytes(f.n)},
+		{binding = 6, buffer = st.tp.culls, size = nn * 4},
+		{binding = 7, buffer = st.tp.blend_grads, size = nn * GRAD_FLOATS * 4},
+		{binding = 8, buffer = f.bad, size = cpu.NONFINITE_BYTES},
+		{binding = 9, buffer = st.tb.drawn, size = max(nn, 1) * 4},
+	}
+	f.adam_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "adam", layout = f.adam_bgl, entryCount = len(ag), entries = &ag[0]})
+	if f.adam == nil {
+		fmt.eprintln("train fit: no pipeline (the error is printed above)")
+		return f, false
+	}
+	if g.has_timestamps {
+		f.queries = wgpu.DeviceCreateQuerySet(g.device, &{label = "fit pass times", type = .Timestamp, count = 2 * len(Fit_Pass)})
+		f.resolve = wgpu.DeviceCreateBuffer(g.device, &{label = "fit timestamp resolve", usage = {.QueryResolve, .CopySrc}, size = 2 * len(Fit_Pass) * 8})
+	}
+	return f, true
+}
+
+@(private = "file")
+fit_buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
+	return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
+}
+
+@(private = "file")
+fit_compute :: proc(g: ^gpu.Device, pl: wgpu.PipelineLayout, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
+	return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = pl, compute = {module = module, entryPoint = entry}})
+}
+
+// The loss alone, of a w x h image (vec4 a pixel) into dl_dc: what loss_encode
+// needs. The triangles (train/tri.odin) have an Adam of their own.
+fit_loss_init :: proc(g: ^gpu.Device, w, h: u32, image, dl_dc: wgpu.Buffer, exposure_slots := 0) -> (f: Fit, ok: bool) {
+	f.w, f.h = w, h
+	px := u64(f.w * f.h)
 	f.loss_params = wgpu.DeviceCreateBuffer(g.device, &{label = "loss params", usage = {.Uniform, .CopyDst}, size = size_of(Loss_Params)})
 	f.lp = Loss_Params{w = f.w, h = f.h, inv_n = f32(1 / f64(3 * px)), lambda = cpu.LOSS_LAMBDA, c1 = cpu.SSIM_C1, c2 = cpu.SSIM_C2}
 	wgpu.QueueWriteBuffer(g.queue, f.loss_params, 0, &f.lp, size_of(f.lp))
@@ -646,22 +699,6 @@ fit_init :: proc(g: ^gpu.Device, st: ^Step, adam: cpu.Adam, exposure_slots := 0)
 	f.sums = wgpu.DeviceCreateBuffer(g.device, &{label = "loss sums", usage = {.Storage}, size = px * 15 * 4})
 	f.ds = wgpu.DeviceCreateBuffer(g.device, &{label = "loss partials", usage = {.Storage}, size = px * 9 * 4})
 	f.loss_out = wgpu.DeviceCreateBuffer(g.device, &{label = "loss", usage = {.Storage, .CopySrc, .CopyDst}, size = 16})
-	f.adam_params = wgpu.DeviceCreateBuffer(g.device, &{label = "adam params", usage = {.Uniform, .CopyDst}, size = size_of(Adam_Params)})
-	f.m = wgpu.DeviceCreateBuffer(g.device, &{label = "adam m", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})
-	f.v = wgpu.DeviceCreateBuffer(g.device, &{label = "adam v", usage = {.Storage, .CopySrc, .CopyDst}, size = nn * 64})
-	f.frozen = wgpu.DeviceCreateBuffer(g.device, &{label = "adam frozen", usage = {.Storage, .CopyDst}, size = frozen_bytes(f.n)})
-	f.bad = wgpu.DeviceCreateBuffer(g.device, &{label = "adam nonfinite", usage = {.Storage, .CopySrc, .CopyDst}, size = cpu.NONFINITE_BYTES})
-	{
-		zero: [cpu.NONFINITE_BYTES / 4]u32
-		wgpu.QueueWriteBuffer(g.queue, f.bad, 0, &zero, cpu.NONFINITE_BYTES)
-	}
-
-	buf :: proc(binding: u32, kind: wgpu.BufferBindingType) -> wgpu.BindGroupLayoutEntry {
-		return {binding = binding, visibility = {.Compute}, buffer = {type = kind}}
-	}
-	compute :: proc(g: ^gpu.Device, pl: wgpu.PipelineLayout, module: wgpu.ShaderModule, entry: string) -> wgpu.ComputePipeline {
-		return wgpu.DeviceCreateComputePipeline(g.device, &{label = entry, layout = pl, compute = {module = module, entryPoint = entry}})
-	}
 	// the window's weights, as the CPU's, into the shader's text
 	gw := cpu.ssim_window()
 	ws := make([dynamic]string, context.temp_allocator)
@@ -670,22 +707,22 @@ fit_init :: proc(g: ^gpu.Device, st: ^Step, adam: cpu.Adam, exposure_slots := 0)
 	code, _ = strings.replace_all(code, "RIDGE", fmt.tprintf("%.9e", cpu.EXPOSURE_RIDGE), context.temp_allocator)
 	f.loss_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train loss.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = code}})
 	le := [9]wgpu.BindGroupLayoutEntry{
-		buf(0, .Uniform), buf(1, .ReadOnlyStorage), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .Storage), buf(5, .Storage), buf(6, .Storage),
-		buf(7, .Storage), buf(8, .Storage),
+		fit_buf(0, .Uniform), fit_buf(1, .ReadOnlyStorage), fit_buf(2, .ReadOnlyStorage), fit_buf(3, .Storage), fit_buf(4, .Storage), fit_buf(5, .Storage), fit_buf(6, .Storage),
+		fit_buf(7, .Storage), fit_buf(8, .Storage),
 	}
 	f.loss_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "loss", entryCount = len(le), entries = &le[0]})
 	f.loss_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "loss", bindGroupLayoutCount = 1, bindGroupLayouts = &f.loss_bgl})
-	f.blur_h = compute(g, f.loss_pl, f.loss_module, "blur_h")
-	f.ssim = compute(g, f.loss_pl, f.loss_module, "ssim")
-	f.dblur_h = compute(g, f.loss_pl, f.loss_module, "dblur_h")
-	f.grad = compute(g, f.loss_pl, f.loss_module, "grad")
-	f.exp_stats_pipe = compute(g, f.loss_pl, f.loss_module, "exp_stats")
-	f.exp_solve = compute(g, f.loss_pl, f.loss_module, "exp_solve")
+	f.blur_h = fit_compute(g, f.loss_pl, f.loss_module, "blur_h")
+	f.ssim = fit_compute(g, f.loss_pl, f.loss_module, "ssim")
+	f.dblur_h = fit_compute(g, f.loss_pl, f.loss_module, "dblur_h")
+	f.grad = fit_compute(g, f.loss_pl, f.loss_module, "grad")
+	f.exp_stats_pipe = fit_compute(g, f.loss_pl, f.loss_module, "exp_stats")
+	f.exp_solve = fit_compute(g, f.loss_pl, f.loss_module, "exp_solve")
 	lg := [9]wgpu.BindGroupEntry{
 		{binding = 0, buffer = f.loss_params, size = size_of(Loss_Params)},
-		{binding = 1, buffer = st.tb.image, size = px * 16},
+		{binding = 1, buffer = image, size = px * 16},
 		{binding = 2, buffer = f.target, size = px * 16},
-		{binding = 3, buffer = st.tb.dl_dc, size = px * 16},
+		{binding = 3, buffer = dl_dc, size = px * 16},
 		{binding = 4, buffer = f.sums, size = px * 15 * 4},
 		{binding = 5, buffer = f.ds, size = px * 9 * 4},
 		{binding = 6, buffer = f.loss_out, size = 16},
@@ -694,31 +731,9 @@ fit_init :: proc(g: ^gpu.Device, st: ^Step, adam: cpu.Adam, exposure_slots := 0)
 	}
 	f.loss_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "loss", layout = f.loss_bgl, entryCount = len(lg), entries = &lg[0]})
 
-	f.adam_module = wgpu.DeviceCreateShaderModule(g.device, &{label = "train adam.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = ADAM_WGSL}})
-	ae := [10]wgpu.BindGroupLayoutEntry{buf(0, .Uniform), buf(1, .Storage), buf(2, .ReadOnlyStorage), buf(3, .Storage), buf(4, .Storage), buf(5, .ReadOnlyStorage), buf(6, .ReadOnlyStorage), buf(7, .ReadOnlyStorage), buf(8, .Storage), buf(9, .ReadOnlyStorage)}
-	f.adam_bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "adam", entryCount = len(ae), entries = &ae[0]})
-	f.adam_pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "adam", bindGroupLayoutCount = 1, bindGroupLayouts = &f.adam_bgl})
-	f.adam = compute(g, f.adam_pl, f.adam_module, "adam")
-	ag := [10]wgpu.BindGroupEntry{
-		{binding = 0, buffer = f.adam_params, size = size_of(Adam_Params)},
-		{binding = 1, buffer = st.tp.params, size = nn * 64},
-		{binding = 2, buffer = st.tp.grads, size = nn * 64},
-		{binding = 3, buffer = f.m, size = nn * 64},
-		{binding = 4, buffer = f.v, size = nn * 64},
-		{binding = 5, buffer = f.frozen, size = frozen_bytes(f.n)},
-		{binding = 6, buffer = st.tp.culls, size = nn * 4},
-		{binding = 7, buffer = st.tp.blend_grads, size = nn * GRAD_FLOATS * 4},
-		{binding = 8, buffer = f.bad, size = cpu.NONFINITE_BYTES},
-		{binding = 9, buffer = st.tb.drawn, size = max(nn, 1) * 4},
-	}
-	f.adam_group = wgpu.DeviceCreateBindGroup(g.device, &{label = "adam", layout = f.adam_bgl, entryCount = len(ag), entries = &ag[0]})
-	if f.blur_h == nil || f.ssim == nil || f.dblur_h == nil || f.grad == nil || f.exp_stats_pipe == nil || f.exp_solve == nil || f.adam == nil {
-		fmt.eprintln("train fit: no pipeline (the error is printed above)")
+	if f.blur_h == nil || f.ssim == nil || f.dblur_h == nil || f.grad == nil || f.exp_stats_pipe == nil || f.exp_solve == nil {
+		fmt.eprintln("train loss: no pipeline (the error is printed above)")
 		return f, false
-	}
-	if g.has_timestamps {
-		f.queries = wgpu.DeviceCreateQuerySet(g.device, &{label = "fit pass times", type = .Timestamp, count = 2 * len(Fit_Pass)})
-		f.resolve = wgpu.DeviceCreateBuffer(g.device, &{label = "fit timestamp resolve", usage = {.QueryResolve, .CopySrc}, size = 2 * len(Fit_Pass) * 8})
 	}
 	return f, true
 }

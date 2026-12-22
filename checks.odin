@@ -27,6 +27,7 @@ Check_Group :: enum {
 	Sh,        // the SH trained beside the colour (0059) against cpu/sh_train.odin
 	Floor,     // 0067: the projection and its backward through Brush's 3D filter (a floor per splat)
 	Lod,       // 0075: Brush's sensitivity score (H = Σ J Jᵀ, log det) against cpu/lod.odin
+	Tri,       // triangles (--recipe triangles): a step against cpu/tri.odin
 	Colmap,    // --colmap's photos: COLMAP's points through our view and projection, against where COLMAP saw them (CPU only)
 }
 Check_Groups :: bit_set[Check_Group]
@@ -41,6 +42,7 @@ CHECK_GROUP_NAMES := [Check_Group]string {
 	.Sh        = "sh",
 	.Floor     = "floor",
 	.Lod       = "lod",
+	.Tri       = "tri",
 	.Colmap    = "colmap",
 }
 
@@ -149,6 +151,10 @@ run_checks :: proc(g: ^gpu.Device, vw: ^viewer.Viewer, src: Source, opts: Option
 	}
 	if .Lod in C {
 		check.done("lod", train.lod_check(g, src.cloud, src.info.center, src.info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)}))
+	}
+	if .Tri in C {
+		tri_cams, tri_names := render.check_cameras(src.info.center, src.info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})
+		check.done("tri", train.tri_check(g, src.cloud, tri_cams[:], tri_names[:]))
 	}
 	if .Sh in C {
 		sh_cams, _ := render.check_cameras(src.info.center, src.info.extent, {f32(g.config.width / 2), f32(g.config.height / 2)})

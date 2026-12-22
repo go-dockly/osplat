@@ -36,6 +36,7 @@ Options :: struct {
 	sh_degree:     int,      // --sh-degree: SH trained beside the colour and written with it (0059)
 	recipe:        cpu.Recipe, // --recipe: how splats densify; --from-points: brush (default since 0066) or mcmc; a capture: mcmc
 	recipe_set:    bool,
+	tri_samples:   int,      // --tri-samples: a pixel each way at the end of --recipe triangles; 0: 2
 	min_scale:     f64,      // --min-scale-factor: Brush's 3D filter (0067); -1: Brush's 0.1
 	bake:          bool,     // --bake: OUT_baked.ply too, the SH averaged into the base colour
 	bake_repair:   int,      // --bake-repair: steps on the base colour after the SH bake (0068)
@@ -136,6 +137,12 @@ usage :: proc() {
                  (gsplat's 3DGS-MCMC, 0052). With a capture instead: mcmc, the splats the photos
                  do not need fade and move to where they are needed; the whole capture trains, its
                  count kept unless --max-splats is more
+                 Or triangles, with --from-points: no splats but a mesh of coloured triangles, soft at first
+                 and opaque at the end, for an engine to draw as it is (docs/triangles.md). --export takes
+                 OUT.glb or OUT.ply (a mesh), --max-splats is the most triangles (default 3000000), and
+                 --photo-renders DIR writes the held-out photos beside what an engine draws
+  --tri-samples N  --recipe triangles: N x N samples a pixel by the end of the run, 1, 2 (default) or 4: as the
+                 engine's anti-aliasing. 4 costs memory & time (16 samples a pixel)
   --min-scale-factor X  --recipe brush: the Mip-Splatting 3D filter, each splat's axes floored at
                  sqrt(X) px of the nearest training camera; default 0.1 (Brush's), 0: off
   --all-photos   with --colmap --train: the held-out photos train too, for a mission's final file
@@ -313,7 +320,7 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 		case "--export":
 			o.export = next(args, &i) or_return
 			lower := strings.to_lower(o.export, context.temp_allocator)
-			if !strings.has_suffix(lower, ".ply") && !strings.has_suffix(lower, ".spz") do return o, false
+			if !strings.has_suffix(lower, ".ply") && !strings.has_suffix(lower, ".spz") && !strings.has_suffix(lower, ".glb") do return o, false
 		case "--crop":
 			v := next(args, &i) or_return
 			o.crop = cpu.parse_footprint(v) or_return
@@ -385,9 +392,14 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			switch v {
 			case "mcmc": o.recipe = .Mcmc
 			case "brush": o.recipe = .Brush
+			case "triangles": o.recipe = .Triangles
 			case: return o, false
 			}
 			o.recipe_set = true
+		case "--tri-samples":
+			v := next(args, &i) or_return
+			o.tri_samples = strconv.parse_int(v) or_return
+			if o.tri_samples != 1 && o.tri_samples != 2 && o.tri_samples != 4 do return o, false
 		case "--all-photos":
 			o.all_photos = true
 		case "--resume":
@@ -469,6 +481,24 @@ is_photo_training :: proc(o: Options) -> bool {
 	return o.colmap != "" && o.train > 0 && o.check == {}
 }
 
+// --recipe triangles: what it needs, and what of the splats' it has not.
+resolve_triangles :: proc(o: ^Options) -> bool {
+	if !is_photo_training(o^) || !o.from_points || o.path != "" {
+		fmt.eprintln("triangles: --recipe triangles goes with --colmap DIR, --from-points and --train N")
+		return false
+	}
+	if lower := strings.to_lower(o.export, context.temp_allocator); !strings.has_suffix(lower, ".glb") && !strings.has_suffix(lower, ".ply") {
+		fmt.eprintln("triangles: --recipe triangles writes a mesh: --export OUT.glb (or OUT.ply)")
+		return false
+	}
+	if o.sh_degree > 0 || o.bake || o.bake_repair > 0 || o.lod.levels > 0 || o.lod.splats > 0 || o.resume || o.save_every > 0 || o.min_scale >= 0 || o.photo_lr > 0 || o.photo_exposure_from > 0 || o.photo_bake_sh || o.cut.kind != .None {
+		fmt.eprintln("triangles: not with --recipe triangles (yet): --sh-degree, --bake, --lod-*, --resume, --save-every, --min-scale-factor, --photo-lr, --photo-exposure-from, --cut")
+		return false
+	}
+	if o.tri_samples == 0 do o.tri_samples = 2
+	return true
+}
+
 // The flags that only go with others, refused with a line saying which, and
 // the defaults that depend on other flags; false if the flags cannot run.
 resolve_options :: proc(o: ^Options) -> bool {
@@ -506,6 +536,12 @@ resolve_options :: proc(o: ^Options) -> bool {
 		fmt.eprintln("photos: --photo-exposure-from N goes with --photo-exposure, with N under --train's steps")
 		return false
 	}
+	triangles := o.recipe_set && o.recipe == .Triangles
+	if !triangles && (o.tri_samples > 0 || strings.has_suffix(strings.to_lower(o.export, context.temp_allocator), ".glb")) {
+		fmt.eprintln("photos: --tri-samples and --export OUT.glb go with --recipe triangles")
+		return false
+	}
+	if triangles do return resolve_triangles(o)
 	if o.lod.splats > 0 && o.lod.levels == 0 do o.lod.levels = 1
 	if o.lod.levels > 0 {
 		if !photo_training || !o.from_points || (o.recipe_set && o.recipe != .Brush) { // brush is the default (0066, below)
