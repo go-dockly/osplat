@@ -5,3 +5,5 @@ osplat
 *.bin
 collector/collector
 collector/collector.exe
+ui/imgui/deps/
+*.a

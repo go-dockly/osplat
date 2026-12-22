@@ -13,6 +13,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../gpu"
+import "../progress"
 import "../render"
 
 run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options) {
@@ -45,6 +46,10 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 	fs := frame_stats_init()
 	defer frame_stats_destroy(&fs)
 
+	// the interface wants the surface sharp; the splats stay at the window's size
+	sharp := opts.hidpi || opts.gui
+	shown := false
+
 	was_left := false
 	last_loop := time.tick_now()
 	start := time.tick_now()
@@ -54,7 +59,9 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 
 	for !glfw.WindowShouldClose(window) {
 		free_all(context.temp_allocator)
-		glfw.PollEvents()
+		if app_idle(vw) do glfw.WaitEventsTimeout(0.1)
+		else do glfw.PollEvents()
+		app_update(window, camera, &ed)
 
 		// ---- timing: wall clock between frame starts, as sandtable's bench ----
 		now := time.tick_now()
@@ -65,14 +72,16 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		// ---- input --------------------------------------------------------
 		if input.resized {
 			input.resized = false
-			gpu.resize(g, surface_size(window, opts.hidpi))
+			gpu.resize(g, surface_size(window, sharp))
 		}
 		dt := f32(time.duration_seconds(time.tick_diff(last_loop, now)))
 		last_loop = now
 		cx, cy := glfw.GetCursorPos(window)
 		dx, dy := f32(cx - last_cursor.x), f32(cy - last_cursor.y)
 		last_cursor = {cx, cy}
-		left := glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
+		// on a panel the mouse is the interface's
+		scene_mouse := !app_has_mouse()
+		left := scene_mouse && glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
 		switch camera {
 		case .Orbit:
 			user_moved := (left && (dx != 0 || dy != 0)) || input.scroll_y != 0
@@ -93,7 +102,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 			// left drag turns (or, selecting, draws the cut); cursor moves are
 			// in window points, as is the height the pan scales by
 			shift := glfw.GetKey(window, glfw.KEY_LEFT_SHIFT) == glfw.PRESS || glfw.GetKey(window, glfw.KEY_RIGHT_SHIFT) == glfw.PRESS
-			pan := (shift && left) || glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_RIGHT) == glfw.PRESS || glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_MIDDLE) == glfw.PRESS
+			pan := (shift && left) || scene_mouse && (glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_RIGHT) == glfw.PRESS || glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_MIDDLE) == glfw.PRESS)
 			win_w, win_h := glfw.GetWindowSize(window)
 			if pan {
 				cpu.game_pan(&game, dx, dy, f32(win_h))
@@ -145,15 +154,19 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		// ---- readout ------------------------------------------------------
 		if time.tick_diff(last_readout, now) >= READOUT_EVERY {
 			last_readout = now
-			glfw.SetWindowTitle(window, window_title(g, vw, &fs, mode, camera, game, art_px, ed))
+			if !app.on do glfw.SetWindowTitle(window, window_title(g, vw, &fs, mode, camera, game, art_px, ed))
 		}
 
 		// ---- frame --------------------------------------------------------
 		w, h := f32(g.config.width), f32(g.config.height)
 		pcam: cpu.Project_Camera
+		win_w, win_h := glfw.GetWindowSize(window)
+		points := [2]f32{f32(max(win_w, 1)), f32(max(win_h, 1))}
+		scaled := camera == .Orbit && opts.gui && !opts.hidpi && points != {w, h}
 		resort := true // game camera: project and sort; otherwise reproject what was sorted
 		switch camera {
 		case .Orbit:
+			if scaled do w, h = points.x, points.y
 			near, far := cpu.clip_planes(extent, false, 0)
 			pcam = {
 				view   = cpu.orbit_view(cam),
@@ -162,7 +175,13 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 				near   = near,
 				far    = far,
 			}
-			render.depth_ensure(g, &vw.depth, g.config.width, g.config.height)
+			if scaled {
+				if vw.points.w != u32(w) || vw.points.h != u32(h) do vw.upscale.source = nil // a new texture may get the old one's address
+				render.art_ensure(g, &vw.points, u32(w), u32(h))
+				render.upscale_set(g, &vw.upscale, vw.points.color_view, vw.points.w, vw.points.h, {f32(g.config.width), f32(g.config.height)}, smooth = true) // as macOS stretches it
+			} else {
+				render.depth_ensure(g, &vw.depth, g.config.width, g.config.height)
+			}
 		case .Game:
 			pcam = cpu.game_camera(game, art_px, {w, h}, extent)
 			pcam.cut = ed.applied
@@ -196,8 +215,14 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		}
 		render.timer_begin_frame(&vw.timer)
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
-		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, resort = resort}
-		frame_stats_record(&fs, render_frame(g, vw, frame, window, opts.hidpi), start, &sw)
+		app_frame(g, vw, window, scene, opts, camera, tour.on, ed, dt)
+		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, scaled = scaled, points = points, resort = resort}
+		result := render_frame(g, vw, frame, window, sharp)
+		frame_stats_record(&fs, result, start, &sw)
+		if result == .Presented && !shown {
+			shown = true
+			progress.say({stage = "viewing"})
+		}
 	}
 
 	print_summary(g, vw, &fs, &sw, mode, camera, game, art_px, opts)

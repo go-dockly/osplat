@@ -94,7 +94,7 @@ main :: proc() {
 	defer glfw.DestroyWindow(window)
 	viewer.install_input(window)
 
-	g, gpu_ok := gpu.init(window, {vsync = opts.vsync}, viewer.surface_size(window, opts.hidpi))
+	g, gpu_ok := gpu.init(window, {vsync = opts.vsync}, viewer.surface_size(window, opts.hidpi || opts.gui))
 	if !gpu_ok do os.exit(1)
 	defer gpu.destroy(&g)
 
@@ -116,5 +116,7 @@ main :: proc() {
 	src.sh = nil
 	delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud) // the GPU has its copy
 
+	if !viewer.app_init(&g, window, opts) do os.exit(1)
+	defer viewer.app_destroy()
 	viewer.run(&g, &vw, window, src, opts)
 }

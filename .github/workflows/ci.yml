@@ -28,7 +28,10 @@ jobs:
         run: odin build . -out:osplat -o:speed
       - name: Vet
         # ospz and ozstd fail -vet themselves: vet ours only
-        run: odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow
+        run: odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui
+      - name: Vet with the interface
+        # checked against the bindings; Dear ImGui itself is not built here
+        run: odin check . -define:GUI=true -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui
       - name: Vet testdata/synth
         run: odin check testdata/synth -vet
       - name: CPU tests
@@ -36,6 +39,9 @@ jobs:
           odin test cpu
           odin test spz
           odin test workflow
+          odin test progress
+          odin test ui
+          odin test render
       - name: The collector
         run: cd collector && test -z "$(gofmt -l .)" && go vet . && go test .
 

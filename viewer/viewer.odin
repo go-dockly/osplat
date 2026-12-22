@@ -5,6 +5,7 @@ package viewer
 // with the mouse, report.odin says how fast a run was. The program loads the
 // splats and makes the window and device: install_input, init, run, destroy.
 
+import "base:runtime"
 import "core:fmt"
 import "core:time"
 
@@ -39,6 +40,7 @@ Camera_Kind :: enum {
 // keep are what was loaded, for the title, the outline and X's export.
 Options :: struct {
 	hidpi:         bool,
+	gui:           bool, // the interface (app.odin): built in, and not switched off
 	seconds:       f64, // > 0: quit after this long and print the summary
 	path:          string, // the .ply; none: the grid alone
 	draw:          Draw_Mode,
@@ -101,11 +103,20 @@ input := Input{grid = true}
 // The key, scroll and resize callbacks, into `input`.
 install_input :: proc(window: glfw.WindowHandle) {
 	glfw.SetFramebufferSizeCallback(window, proc "c" (w: glfw.WindowHandle, width, height: i32) {input.resized = true})
+	glfw.SetMouseButtonCallback(window, proc "c" (w: glfw.WindowHandle, button, action, mods: i32) {
+		context = runtime.default_context()
+		app_mouse_button(int(button), action == glfw.PRESS)
+	})
 	glfw.SetScrollCallback(window, proc "c" (w: glfw.WindowHandle, dx, dy: f64) {
+		context = runtime.default_context()
+		app_scroll(f32(dx), f32(dy))
+		if app_has_mouse() do return
 		input.scroll_x += f32(dx)
 		input.scroll_y += f32(dy)
 	})
 	glfw.SetKeyCallback(window, proc "c" (w: glfw.WindowHandle, key, scancode, action, mods: i32) {
+		context = runtime.default_context()
+		if app_has_keyboard() do return
 		// the cut's heights follow a held arrow
 		if (key == glfw.KEY_UP || key == glfw.KEY_DOWN) && (action == glfw.PRESS || action == glfw.REPEAT) {
 			step := 1 if key == glfw.KEY_UP else -1
@@ -116,7 +127,10 @@ install_input :: proc(window: glfw.WindowHandle) {
 		if action != glfw.PRESS do return
 		switch key {
 		case glfw.KEY_ESCAPE, glfw.KEY_Q:
-			glfw.SetWindowShouldClose(w, true)
+			// a slip of the finger does not stop hours of work: that has a button
+			if !app.making.running do glfw.SetWindowShouldClose(w, true)
+		case glfw.KEY_F1:
+			app.hidden = !app.hidden
 		case glfw.KEY_R:
 			input.reset = true
 		case glfw.KEY_G:
@@ -161,6 +175,7 @@ Viewer :: struct {
 	draw:          render.Draw,
 	depth:         render.Depth,
 	art:           render.Art_Target,
+	points:        render.Art_Target, // the orbit camera's picture when the surface is sharper than it (run)
 	upscale:       render.Upscale,
 	tiles:         render.Tiles, // made at the first frame's size (tiles_ensure)
 	timer:         render.Gpu_Timer,
@@ -214,6 +229,7 @@ destroy :: proc(vw: ^Viewer) {
 	render.timer_destroy(&vw.timer)
 	render.tiles_destroy(&vw.tiles)
 	render.upscale_destroy(&vw.upscale)
+	render.art_destroy(&vw.points)
 	render.art_destroy(&vw.art)
 	render.depth_destroy(&vw.depth)
 	render.draw_destroy(&vw.draw)
@@ -232,6 +248,10 @@ destroy :: proc(vw: ^Viewer) {
 // stretches it over the window, so configuring it at the window's size in
 // points gives raylib's behaviour. Resizes and moves to another display both
 // arrive through the framebuffer-size callback and come back here.
+//
+// With the interface (opts.gui) the surface is the framebuffer's size, or its
+// text would be blurred; the splats are still drawn at the window's, one
+// pixel a point, and scaled up here instead (vw.points).
 surface_size :: proc(window: glfw.WindowHandle, hidpi: bool) -> (w, h: i32) {
 	if hidpi do return glfw.GetFramebufferSize(window)
 	return glfw.GetWindowSize(window)
@@ -254,10 +274,12 @@ Frame :: struct {
 	crisp:     bool,
 	view_proj: cpu.Mat4,
 	game:      bool, // into the art target, then scaled up over the window
+	scaled:    bool, // the orbit camera into vw.points, then the same
+	points:    [2]f32, // the window's size, for the interface
 	resort:    bool, // game camera: project and sort; otherwise reproject the cached splats
 }
 
-render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowHandle, hidpi: bool) -> Frame_Result {
+render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowHandle, sharp: bool) -> Frame_Result {
 	scene, splats, project, sorter, tiles := &vw.scene, &vw.splats, &vw.project, &vw.sorter, &vw.tiles
 	draw, depth, art, upscale, timer := &vw.draw, &vw.depth, &vw.art, &vw.upscale, &vw.timer
 	mode, crisp := f.mode, f.crisp
@@ -268,7 +290,7 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 		// The surface changed under us (resize, display switch): reconfigure,
 		// skip this frame.
 		if st.texture != nil do wgpu.TextureRelease(st.texture)
-		gpu.resize(g, surface_size(window, hidpi))
+		gpu.resize(g, surface_size(window, sharp))
 		return .Reconfigured
 	case .Occluded:
 		return .Occluded
@@ -296,9 +318,11 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 	if mode == .Tiles && tiles.raster != nil do render.tiles_encode(tiles, enc, timer)
 
 	// the orbit camera draws on the surface; the game camera into the art
-	// target, which a second pass lays over the window
+	// target, which a second pass lays over the window, as does the orbit
+	// camera on a surface sharper than its picture
 	color_view, depth_view := target, depth.view
 	if f.game do color_view, depth_view = art.color_view, art.depth.view
+	else if f.scaled do color_view, depth_view = vw.points.color_view, vw.points.depth.view
 	bg := render.BACKGROUND
 	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
 		timestampWrites = render.timer_writes(timer, .Draw),
@@ -328,7 +352,7 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 	}
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)
-	if f.game {
+	if f.game || f.scaled {
 		up := wgpu.CommandEncoderBeginRenderPass(enc, &{
 			colorAttachmentCount = 1,
 			colorAttachments = &wgpu.RenderPassColorAttachment{
@@ -343,6 +367,7 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 		wgpu.RenderPassEncoderEnd(up)
 		wgpu.RenderPassEncoderRelease(up)
 	}
+	if app.on do render.mesh_draw(g, &app.mesh, enc, target, g.config.width, g.config.height, f.points)
 	render.timer_encode(timer, enc, project.args, tiles.pair_args if mode == .Tiles else nil)
 
 	cmd := wgpu.CommandEncoderFinish(enc, nil)

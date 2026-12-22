@@ -37,6 +37,7 @@ That is osplat doing it all. To train in Brush & have osplat repair its model, a
 | | |
 |---|---|
 | [workflow.md](docs/workflow.md) | **the guide**: film, make, judge, improve, add a video |
+| [gui.md](docs/gui.md) | the interface: build it in, use it, replace its toolkit |
 | [setup.md](docs/setup.md) | toolchain, macOS & Linux |
 | [commands.md](docs/commands.md) | `make`'s steps, each task by hand, keys |
 | [footage.md](docs/footage.md) | choosing among footage from many sources |

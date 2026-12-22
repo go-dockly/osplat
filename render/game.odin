@@ -52,7 +52,7 @@ UPSCALE_WGSL :: `
 struct U {
 	offset: vec2<f32>, // the picture's top-left corner, window pixels
 	scale: f32,        // window pixels per picture pixel
-	_pad: f32,
+	between: f32,      // not 0: smoothed between the picture's pixels
 	background: vec4<f32>,
 	// the cut's overlay: the ground point (x, z) under window pixel w is
 	// g0 + w.x gx + w.y gy (an orthographic view: affine)
@@ -111,6 +111,15 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 	let size = vec2<f32>(textureDimensions(image));
 	var col = u.background.rgb;
 	if (all(q >= vec2<f32>(0.0)) && all(q < size)) { col = textureLoad(image, vec2<i32>(q), 0).rgb; }
+	if (u.between != 0.0) {
+		let p = clamp((pos.xy - u.offset) / u.scale - 0.5, vec2<f32>(0.0), size - 1.0);
+		let a = vec2<i32>(p);
+		let b = min(a + 1, vec2<i32>(size) - 1);
+		let f = fract(p);
+		let above = mix(textureLoad(image, a, 0).rgb, textureLoad(image, vec2<i32>(b.x, a.y), 0).rgb, f.x);
+		let below = mix(textureLoad(image, vec2<i32>(a.x, b.y), 0).rgb, textureLoad(image, b, 0).rgb, f.x);
+		col = mix(above, below, f.y);
+	}
 	if (u.cut_kind != 0u && u.cut_look != 0u) {
 		if (u.cut_look == 2u && m < 1.0) { col = mix(col, CUT_FILL, 0.3); }
 		var edge = abs(m - 1.0) / w; // pixels from the bottom's outline
@@ -125,7 +134,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 Upscale_Params :: struct {
 	offset:     [2]f32,
 	scale:      f32,
-	_pad:       f32,
+	between:    f32,
 	background: [4]f32,
 	g0, gx, gy: [2]f32,
 	cut_centre: [2]f32,
@@ -236,8 +245,9 @@ upscale_init :: proc(g: ^gpu.Device) -> (u: Upscale, ok: bool) {
 	return u, true
 }
 
-// Lays `source` (w x h) over a window of `win` pixels for this frame.
-upscale_set :: proc(g: ^gpu.Device, u: ^Upscale, source: wgpu.TextureView, w, h: u32, win: [2]f32, overlay: Cut_Overlay = {}) {
+// Lays `source` (w x h) over a window of `win` pixels for this frame: its
+// pixels as squares, the game's look, or `smooth`.
+upscale_set :: proc(g: ^gpu.Device, u: ^Upscale, source: wgpu.TextureView, w, h: u32, win: [2]f32, overlay: Cut_Overlay = {}, smooth := false) {
 	if u.source != source {
 		if u.group != nil do wgpu.BindGroupRelease(u.group)
 		e := [2]wgpu.BindGroupEntry{
@@ -250,7 +260,7 @@ upscale_set :: proc(g: ^gpu.Device, u: ^Upscale, source: wgpu.TextureView, w, h:
 	offset, scale := cpu.cover(win, {f32(w), f32(h)})
 	bg := BACKGROUND
 	params := Upscale_Params{
-		offset = offset, scale = scale, background = {f32(bg.r) / 255, f32(bg.g) / 255, f32(bg.b) / 255, 1},
+		offset = offset, scale = scale, between = 1 if smooth else 0, background = {f32(bg.r) / 255, f32(bg.g) / 255, f32(bg.b) / 255, 1},
 		g0 = overlay.g0, gx = overlay.gx, gy = overlay.gy,
 		cut_centre = overlay.cut.centre, cut_half = overlay.cut.half,
 		cut_kind = u32(overlay.cut.kind), cut_look = overlay.look,

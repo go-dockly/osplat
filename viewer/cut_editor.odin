@@ -6,6 +6,7 @@ package viewer
 // load and is shown as an outline.
 
 import "core:fmt"
+import "core:path/filepath"
 import "core:strings"
 
 import "../cpu"
@@ -20,6 +21,7 @@ Cut_Editor :: struct {
 	heights:   [2]f32,       // the bottom and top a new cut gets: the last ones set
 	drag:      cpu.Cut_Drag,
 	dragging:  bool,
+	said:      string,       // what the last export came to, for the interface to show and free
 }
 
 cut_editor_init :: proc(opts: Options, scene: Scene) -> (ed: Cut_Editor) {
@@ -78,7 +80,10 @@ cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, scene: Scene) -> (resort
 		ed.sel.contain = !ed.sel.contain
 		fmt.printfln("cut: %s (Enter applies)", "whole splats only: a splat's visible extent must fit inside" if ed.sel.contain else "by the splat's centre")
 	}
-	if input.export do cut_editor_export(ed^, opts, scene)
+	if input.export {
+		delete(ed.said)
+		ed.said = cut_editor_export(ed^, opts, scene)
+	}
 	if ed.selecting && ed.sel.kind != .None && (input.top_steps != 0 || input.bottom_steps != 0) {
 		if !ed.sel.heights do ed.sel.heights, ed.sel.bottom, ed.sel.top = true, ed.heights.x, ed.heights.y
 		cpu.cut_move_height(&ed.sel, true, 0.25 * f32(input.top_steps))
@@ -102,10 +107,10 @@ cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, scene: Scene) -> (resort
 // X: what is on screen: the cut applied live, and --cut, --crop and --keep
 // if the file was pruned at load. <source>_cut.ply and .spz from a .ply,
 // _cut.spz from a .spz.
-cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) {
+cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) -> (said: string) {
 	if ed.applied.kind == .None && opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
 		fmt.println("export: nothing cut or pruned (B, draw, Enter; or --cut, --crop, --keep)")
-		return
+		return strings.clone("Nothing is trimmed yet.")
 	}
 	base := cpu.export_path(opts.path)
 	spz_out := fmt.tprintf("%s.spz", strings.trim_suffix(base, ".ply"))
@@ -113,7 +118,19 @@ cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) {
 		trimmed := strings.trim_suffix(strings.trim_suffix(opts.path, ".spz"), ".SPZ")
 		spz_out = fmt.tprintf("%s_cut.spz", trimmed)
 	}
-	spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, live = ed.applied})
+	if !spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, live = ed.applied}) {
+		return strings.clone("It could not be saved: the terminal says why.")
+	}
+	return fmt.aprintf("Saved beside the original as %s%s.", filepath.base(spz_out), " and .ply" if scene.is_ply else "")
+}
+
+// The drawn cut's bottom and top at these heights, as near as they may come
+// to each other.
+cut_editor_heights :: proc(ed: ^Cut_Editor, bottom, top: f32) {
+	if !ed.sel.heights do ed.sel.heights, ed.sel.bottom, ed.sel.top = true, ed.heights.x, ed.heights.y
+	cpu.cut_move_height(&ed.sel, true, top - ed.sel.top)
+	cpu.cut_move_height(&ed.sel, false, bottom - ed.sel.bottom)
+	ed.heights = {ed.sel.bottom, ed.sel.top}
 }
 
 // The cut over the picture and how: filled while drawing (2), else the cut

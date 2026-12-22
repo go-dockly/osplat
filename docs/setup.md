@@ -11,7 +11,9 @@
   ```
 - **GLFW**: system lib (`brew install glfw`).
 - For `make`: `brew install ffmpeg colmap go` (COLMAP 4; Go only builds `collector/`, once).
-- **ospz & ozstd** ([algo-boyz/ospz](https://github.com/algo-boyz/ospz), [algo-boyz/ozstd](https://github.com/algo-boyz/ozstd)) checked out beside osplat, for `.spz` files. Only `spz/` uses them. They fail `-vet`, so vet with `-vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow`.
+- **ospz & ozstd** ([algo-boyz/ospz](https://github.com/algo-boyz/ospz), [algo-boyz/ozstd](https://github.com/algo-boyz/ozstd)) checked out beside osplat, for `.spz` files. Only `spz/` uses them. They fail `-vet`, so vet with `-vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui`.
+
+- For [the interface](gui.md), if wanted: `ui/imgui/build.sh` once (git, python3, a C++ compiler), then build with `-define:GUI=true`.
 
 ## Linux
 

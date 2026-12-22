@@ -46,6 +46,7 @@ It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandta
 | `V` | orbit or game cam |
 | `P` | draw mode: tiles, Gaussians, points, none |
 | `C`, `G`, `R` | crisp, grid, reset |
+| `F1` | hides the interface, in a build with [one](gui.md) |
 | `Esc`, `Q` | quit |
 
 Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°.

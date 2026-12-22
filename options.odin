@@ -42,6 +42,7 @@ Options :: struct {
 	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
 	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
 	train:         int,      // --train: steps of repair against the capture before --keep (train.repair.odin); -1: none
+	no_gui:        bool,           // --no-gui: keys and mouse only, in a build with the interface
 	help:          bool,           // -h, --help: the usage, and exit 0
 }
 
@@ -53,6 +54,8 @@ usage :: proc() {
   --size WxH     window size in points, default 1280x720
   --vsync        cap at the display's refresh (default: uncapped, to measure)
   --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
+  --no-gui       leave out the interface of a build with -define:GUI=true, for the frame times in the title;
+                 --seconds, --sweep and --check leave it out by themselves (F1 hides it)
   --seconds S    quit after S seconds and print the frame-time summary
   --check [G,..] compare GPU stages with their CPU references, print one line each, then quit (keep
                  running with --seconds); groups: step, fit, sh and floor (the default), trainproj, train, lod,
@@ -171,6 +174,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 		switch a {
 		case "--vsync":
 			o.vsync = true
+		case "--no-gui":
+			o.no_gui = true
 		case "--hidpi":
 			o.hidpi = true
 		case "--check":
@@ -440,6 +445,8 @@ resolve_options :: proc(o: ^Options) -> bool {
 		}
 		o.vsync = true // a screen saver: no tearing, no fan at full tilt
 	}
+	o.gui = viewer.GUI && !o.no_gui && o.check == {} && o.train < 0 && o.seconds == 0 && o.sweep == 0
+	if o.gui do o.vsync = true // as many frames as are seen
 	if o.all_photos && !photo_training {
 		fmt.eprintln("photos: --all-photos goes with --colmap DIR and --train N")
 		return false

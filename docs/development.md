@@ -4,8 +4,8 @@
 
 ```
 odin build . -out:osplat -o:speed                                   # -define:WGPU_DEBUG=true reports validation errors
-odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow  # vet
-odin test cpu && odin test spz && odin test workflow                # no GPU
+odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui  # vet; -define:GUI=true too
+for p in cpu spz workflow progress ui render; do odin test $p; done         # no GPU
 (cd collector && go test .)                                         # the preparation's
 testdata/run.sh ./osplat                                            # the photo paths on generated fixtures (needs numpy, Pillow)
 ```
@@ -18,10 +18,13 @@ Each folder is one Odin package; a package imports only the ones below it in thi
 |---|---|
 | `.` (main) | the program: `main.odin` runs the stages in order; `options.odin` (flags and which go together), `load.odin`, `training.odin`, `checks.odin` |
 | `viewer/` | the window: input, the frame, the loop, the cut drawn with the mouse, the run's summary; its `Options` & `Scene` are embedded in the program's |
-| `workflow/` | `osplat make`: the steps from a video, each its own process |
+| `ui/imgui/` | [the interface](gui.md) in Dear ImGui, & its bindings; only compiled with `-define:GUI=true` |
+| `ui/` | what the interface shows & may be asked, without a toolkit |
+| `workflow/` | `osplat make`: the steps from a video, each its own process; a process run beside a window |
 | `train/` | training on the GPU: blend, projection, step, loss & Adam, SH, Brush's refine, repair, photos, the sensitivity score, export |
 | `render/` | the viewer's passes: splats, grid, draw, project, sort, scan, tiles, the game camera's target, the GPU timer |
 | `gpu/` | the device & surface, and the buffer helpers every pass uses |
+| `progress/` | the lines that say how far a run is |
 | `check/` | `--check`'s output: detail lines, headlines, the summary |
 | `spz/` | `.spz` load and export through ospz; `--export` & `X`: a cut's records copied to `.ply` or `.spz` |
 | `cpu/` | the f64 references every GPU stage is checked against, and everything that needs no GPU (loading, cameras, cuts, recipes); its tests |
