@@ -96,7 +96,7 @@ load_source :: proc(opts: Options) -> Source {
 
 		// Pruning, in place: the crop, then the share kept. The framing
 		// follows what is left.
-		if !is_photo_training(opts) && (opts.cut.kind != .None || opts.crop != nil || opts.keep < 1) {
+		if !is_photo_training(opts) && (opts.cut.kind != .None || opts.crop != nil || cpu.clean_active(opts.clean) || opts.keep < 1) {
 			before := len(cloud)
 			full := cloud // the allocation, to free
 			kept := cloud
@@ -110,6 +110,11 @@ load_source :: proc(opts: Options) -> Source {
 			}
 			if opts.crop != nil do kept = cpu.crop(kept, opts.crop)
 			cropped := len(kept)
+			if cpu.clean_active(opts.clean) {
+				faint, large: int
+				kept, faint, large = cpu.clean(kept, opts.clean)
+				fmt.printfln("clean: %d splats, %d fainter than %g and %d longer than %g m dropped", cropped, faint, opts.clean.min_opacity, large, opts.clean.max_size)
+			}
 			// --train draws its targets from what --keep is about to compact away
 			if opts.train >= 0 && opts.keep < 1 do train_full = slice.clone(kept)
 			threshold: f32

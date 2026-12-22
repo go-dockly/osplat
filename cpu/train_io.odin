@@ -1,13 +1,14 @@
 package cpu
 
 // Training's way in and out: the views a capture is trained from (--train),
-// and the trained splats written back as a 3DGS .ply (SH degree 0), which
-// load_ply and ospz read like any capture.
+// and the trained splats written back as a 3DGS .ply (with their SH, if they
+// were trained with any), which load_ply and ospz read like any capture.
 
 import "base:intrinsics"
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:slice"
 import "core:strings"
 
 // 0073: a capture's splats as training starts from them, from the .ply's f32
@@ -111,13 +112,21 @@ train_capture_destroy :: proc(c: ^Train_Capture, allocator := context.allocator)
 	c^ = {}
 }
 
+// training's rest[3 k + c] (RUB) to a file's f_rest, channel by channel (RDF):
+// the inverse of sh_rest_rdf_to_rub
+sh_rest_rub_to_rdf :: proc(rest: []f32, coeffs: int, out: []f32) {
+	for k in 0 ..< coeffs do for c in 0 ..< 3 do out[c * coeffs + k] = SH_RDF_TO_RUB[k] * rest[3 * k + c]
+}
+
 // A record of the file's frame (RDF) from training's parameters (RUB): the
 // inverse of pack_splat's conversion, before its clamps and quantisation.
 // The colour is clamped to [0, 1] (0072): Brush's recipe leaves it free in
-// training, and the file is drawn with base colour only, which the viewer
-// and sandtable hold in 8 bits.
-raw_from_train :: proc(s: Train_Splat) -> Raw_Splat {
-	c := [3]f64{clamp(s.colour[0], 0, 1), clamp(s.colour[1], 0, 1), clamp(s.colour[2], 0, 1)}
+// training, and a file with base colour only is drawn with it, which the
+// viewer and sandtable hold in 8 bits. free: as trained, for a file with SH,
+// whose colour is base + bands.
+raw_from_train :: proc(s: Train_Splat, free := false) -> Raw_Splat {
+	c := s.colour
+	if !free do for &x in c do x = clamp(x, 0, 1)
 	return {
 		pos     = {f32(s.pos.x), -f32(s.pos.y), -f32(s.pos.z)},
 		dc      = {f32((c[0] - 0.5) / f64(SH_C0)), f32((c[1] - 0.5) / f64(SH_C0)), f32((c[2] - 0.5) / f64(SH_C0))},
@@ -127,36 +136,68 @@ raw_from_train :: proc(s: Train_Splat) -> Raw_Splat {
 	}
 }
 
-TRAIN_PLY_PROPERTIES :: [?]string {
-	"x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
-	"scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3",
+// Trained splats to a 3DGS .ply, binary little-endian, one float a property,
+// a chunk at a time: x y z, f_dc_0..2, f_rest_0.. (with SH of degree 1 to 3:
+// 9, 24 or 45, channel by channel), opacity, scale_0..2, rot_0..3.
+Train_Ply :: struct {
+	f:      ^os.File,
+	coeffs: int, // SH coefficients a channel past the DC; 0: base colour only
 }
 
-// Binary little-endian, one float per property; "" or the error.
-write_train_ply :: proc(path: string, splats: []Train_Splat) -> string {
-	props := TRAIN_PLY_PROPERTIES
+train_ply_begin :: proc(path: string, count, sh_degree: int) -> (w: Train_Ply, err: string) {
+	w.coeffs = sh_train_coeffs(sh_degree)
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "ply\nformat binary_little_endian 1.0\ncomment trained by osplat (--train)\n")
-	fmt.sbprintf(&b, "element vertex %d\n", len(splats))
-	for p in props do fmt.sbprintf(&b, "property float %s\n", p)
+	fmt.sbprintf(&b, "element vertex %d\n", count)
+	for p in ([]string{"x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2"}) do fmt.sbprintf(&b, "property float %s\n", p)
+	for k in 0 ..< 3 * w.coeffs do fmt.sbprintf(&b, "property float f_rest_%d\n", k)
+	for p in ([]string{"opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"}) do fmt.sbprintf(&b, "property float %s\n", p)
 	strings.write_string(&b, "end_header\n")
-	header := strings.to_string(b)
-	stride := len(props) * 4
-	data := make([]u8, len(header) + len(splats) * stride)
-	defer delete(data)
-	copy(data, header)
-	rec := ([^]f32)(&data[len(header)]) if len(splats) > 0 else nil
-	for s, i in splats {
-		r := raw_from_train(s)
-		v := [len(props)]f32{
-			r.pos[0], r.pos[1], r.pos[2], r.dc[0], r.dc[1], r.dc[2], r.opacity,
-			r.scale[0], r.scale[1], r.scale[2], r.rot[0], r.rot[1], r.rot[2], r.rot[3],
-		}
-		// unaligned after the header: copy bytes
-		copy(([^]u8)(rec)[i * stride:][:stride], ([^]u8)(&v)[:stride])
+	oerr: os.Error
+	w.f, oerr = os.create(path)
+	if oerr != nil do return w, fmt.tprint(oerr)
+	header := transmute([]u8)strings.to_string(b)
+	if n, werr := os.write(w.f, header); werr != nil || n != len(header) {
+		os.close(w.f)
+		return w, "write failed"
 	}
-	if err := os.write_entire_file(path, data); err != nil do return fmt.tprint(err)
+	return w, ""
+}
+
+// rest: SH_TRAIN_FLOATS a splat, training's layout; not read without SH
+train_ply_write :: proc(w: Train_Ply, splats: []Train_Splat, rest: []f32) -> string {
+	nr := 3 * w.coeffs
+	stride := 14 + nr
+	data := make([]f32, len(splats) * stride)
+	defer delete(data)
+	for s, i in splats {
+		r := raw_from_train(s, w.coeffs > 0)
+		o := data[i * stride:][:stride]
+		copy(o[0:3], r.pos[:])
+		copy(o[3:6], r.dc[:])
+		if nr > 0 do sh_rest_rub_to_rdf(rest[i * SH_TRAIN_FLOATS:][:SH_TRAIN_FLOATS], w.coeffs, o[6:][:nr])
+		t := o[6 + nr:]
+		t[0] = r.opacity
+		copy(t[1:4], r.scale[:])
+		copy(t[4:8], r.rot[:])
+	}
+	bytes := slice.to_bytes(data)
+	if n, err := os.write(w.f, bytes); err != nil || n != len(bytes) do return "write failed (disk full?)"
 	return ""
+}
+
+train_ply_end :: proc(w: Train_Ply) -> string {
+	if err := os.close(w.f); err != nil do return fmt.tprint(err)
+	return ""
+}
+
+// All at once; "" or the error.
+write_train_ply :: proc(path: string, splats: []Train_Splat, rest: []f32 = nil, sh_degree := 0) -> string {
+	w, err := train_ply_begin(path, len(splats), sh_degree)
+	if err != "" do return err
+	werr := train_ply_write(w, splats, rest)
+	cerr := train_ply_end(w)
+	return werr if werr != "" else cerr
 }
 
 TRAIN_VIEW_HOLD_OUT :: 8 // every 8th view is held out of training

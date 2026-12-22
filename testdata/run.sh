@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The paths a real capture is needed for otherwise: COLMAP's cameras, judging
 # and training on photos, training from COLMAP's points (both recipes, SH,
-# the LOD cut, the bake's repair), a run broken off and resumed, and the GPU
+# the LOD cut, the bake's repair), a capture trained on by MCMC, a run broken off and resumed, and the GPU
 # checks on a synthetic scene. Each step prints PASS or FAIL with what it
 # measured; the exit code is the number that failed.
 #
@@ -110,11 +110,35 @@ resume_test capture 200 250 "$bin" --colmap "$D" "$work/scene/scene.ply" --photo
 echo "== from COLMAP's points, Brush's recipe: SH, refines, the 3D filter, the LOD cut, the bake's repair, resumed"
 MIN_GAIN=4 # 14.8 to 21.4
 resume_test brush 200 450 "$bin" --colmap "$D" --from-points --sh-degree 3 --max-splats 50000 --train 500 --save-every 200 --lod-splats 600 --lod-refine-steps 100 --bake-repair 50
+[ -f "$work/brush_cut_baked.ply" ] && pass "brush: the baked file written beside the one with SH" || fail "brush: no brush_cut_baked.ply"
 grep -q "lod 1/1" "$work/brush_cut.resumed.log" && pass "brush: the LOD cut ran after the resume" || fail "brush: no LOD cut"
 
 echo "== from COLMAP's points, 3DGS-MCMC"
 "$bin" --colmap "$D" --from-points --recipe mcmc --max-splats 50000 --train 400 --export "$work/mcmc.ply" > "$work/mcmc.log" 2>&1 || fail "mcmc: the run failed (see $work/mcmc.log)"
 expect "mcmc: training improves on the held-out photos" "after >= before + 3" before="$(psnr "before held out" "$work/mcmc.log")" after="$(psnr "after  held out" "$work/mcmc.log")"
+
+echo "== the SH written, and read back"
+# one step at a rate of nothing must give the capture back, the base colours
+# outside [0, 1] too (1.2e-7; a clamp or a band in the wrong place gives 0.7 or more)
+python3 "$here/ply.py" wild "$work/sh/scene.ply" "$work/wild.ply"
+for r in "" "--recipe mcmc"; do
+	# shellcheck disable=SC2086
+	"$bin" --colmap "$work/sh/undistorted" --train 1 --photo-lr 1e-9 --sh-degree 3 $r --export "$work/wild_out.ply" "$work/wild.ply" > "$work/wild.log" 2>&1 || fail "sh: the run failed (see $work/wild.log)"
+	expect "sh: a capture through training${r:+ ($r)}" "diff < 1e-5" diff="$(python3 "$here/ply.py" diff "$work/wild.ply" "$work/wild_out.ply")"
+done
+"$bin" --colmap "$work/sh/undistorted" --from-points --sh-degree 3 --max-splats 50000 --train 300 --export "$work/shp.ply" > "$work/shp.log" 2>&1 || fail "sh: the run from points failed (see $work/shp.log)"
+"$bin" --colmap "$work/sh/undistorted" --train 0 --photo-sh "$work/shp.ply" > "$work/shp_judge.log" 2>&1
+expect "sh: the file scores what training did" "abs(file - log) <= 0.1" log="$(psnr "after  held out" "$work/shp.log")" file="$(psnr "view-dependent colour" "$work/shp_judge.log")"
+
+echo "== a capture with floaters and holes, 3DGS-MCMC, then the floaters dropped"
+# 12.5 dB to 26.4, the air 24.3 to 1.9; training it without --recipe mcmc gives 25.5 and 3.4
+python3 "$here/ply.py" dirty "$work/scene/scene.ply" "$work/dirty.ply"
+"$bin" --colmap "$D" --recipe mcmc --train 1000 --export "$work/refit.ply" "$work/dirty.ply" > "$work/refit.log" 2>&1 || fail "refit: the run failed (see $work/refit.log)"
+"$bin" --min-opacity 0.05 --max-size 2 --export "$work/refit_clean.ply" "$work/refit.ply" > "$work/refit_clean.log" 2>&1 || fail "refit: the export failed (see $work/refit_clean.log)"
+"$bin" --colmap "$D" --train 0 "$work/refit_clean.ply" > "$work/refit_judge.log" 2>&1
+expect "refit" "after >= 25.9 and air_after <= 2.7 and clean >= after - 0.3" \
+	before="$(psnr "before held out" "$work/refit.log")" after="$(psnr "after  held out" "$work/refit.log")" clean="$(psnr "held-out photos" "$work/refit_judge.log")" \
+	air_before="$(python3 "$here/ply.py" floaters "$work/dirty.ply")" air_after="$(python3 "$here/ply.py" floaters "$work/refit_clean.ply")"
 
 echo "== the default cap fits the device"
 "$bin" --colmap "$D" --from-points --train 1 --export "$work/cap.ply" > "$work/cap.log" 2>&1 || fail "cap: the run failed (see $work/cap.log)"

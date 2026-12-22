@@ -21,7 +21,7 @@ package train
 // set-up and goes on from its step. The flags that shape training (the
 // fingerprint: --train N, the recipe, the cap, the photos and their size, the
 // cut, the rates, ...) must be those it was written with; the --lod-* and
-// --bake-repair stages after training may differ. The scores before
+// --bake stages after training may differ. The scores before
 // training are the saved ones (not taken again). When the run ends and its
 // export is written, OUT.resume is removed.
 //
@@ -97,8 +97,8 @@ resume_sizes :: proc() -> [8]u32 {
 resume_fingerprint :: proc(run: ^Photo_Run) -> string {
 	o := run.o
 	return fmt.tprintf(
-		"steps=%d recipe=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
-		o.steps, o.recipe, run.n, len(run.splats), run.n_train, o.sh_degree, o.colmap_dir, run.w, run.h, len(run.m.images),
+		"steps=%d recipe=%v densify=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
+		o.steps, o.recipe, run.mcmc, run.n, len(run.splats), run.n_train, o.sh_degree, o.colmap_dir, run.w, run.h, len(run.m.images),
 		o.cut, o.lr_scale, o.exposure, o.bake_path, o.opacity_reg, o.noise_lr, o.min_scale_factor, o.all_photos, o.capture,
 	)
 }

@@ -30,7 +30,7 @@ On Linux (the dev sandbox): build Odin at same commit (needs `llvm-18-dev`), use
 ```
 odin build . -out:osplat -o:speed                                   # -define:WGPU_DEBUG=true reports validation errors
 odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer  # vet
-odin test cpu && odin test spz                                      # 133 tests, no GPU
+odin test cpu && odin test spz                                      # 136 tests, no GPU
 testdata/run.sh ./osplat                                            # the photo paths on generated fixtures (needs numpy, Pillow)
 ./osplat cloud.ply                                                  # view .ply or .spz
 ./osplat --help                                                     # every flag
@@ -46,7 +46,9 @@ testdata/run.sh ./osplat                                            # the photo 
 | Judge capture on held-out photos | `./osplat --colmap DIR --train 0 FILE` |
 | Render the held-out photos as Brush's eval does | `./osplat --colmap DIR --train 0 --photo-sh --photo-renders R FILE` |
 | Train a capture further on photos | `./osplat --colmap DIR --cut "…" --photo-lr 0.1 --photo-bake-sh --train 5000 --export OUT.ply FILE` |
-| Train a scene from COLMAP points | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --bake-repair 3000 --export OUT.ply` |
+| Train a scene from COLMAP points | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --bake-repair 3000 --export OUT.ply` (`OUT.ply` with its SH, `OUT_baked.ply` without for sandtable) |
+| Train a Brush export on, floaters recycled (3DGS-MCMC) | `./osplat --colmap DIR --recipe mcmc --sh-degree 3 --bake-repair 1000 --train 10000 --export OUT.ply export.ply` |
+| Drop the floaters | `./osplat --min-opacity 0.05 --max-size 2 --cut "…" --export OUT_clean.ply OUT.ply` |
 | Go on with a run that broke off (flat battery, crash) | the same command plus `--resume` |
 | Train, then cut it to the scene count by Brush's score & repair | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --lod-splats 3000000 --bake-repair 3000 --export OUT.ply` |
 | Check GPU against CPU | `./osplat --check FILE` |
@@ -74,7 +76,7 @@ Beside the packages: `testdata/` makes what CI tests the photo paths on (`photo_
 
 ## CI
 
-Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows/ci.yml`; the toolchain as in Setup, in `.github/actions/setup`): build, vet & the CPU tests; `--check all` on `assets/lizard.spz` (about 7 minutes); and `testdata/run.sh`: `--check colmap` on a clean model & one with a photo posed 3° off, judging on held-out photos (with SH, & the bake), training a capture with a cut & exposure, both recipes from COLMAP's points (SH, refine, 3D filter, LOD cut, bake repair), a run killed at a save & resumed against an unbroken one, the default cap on a small device, and `--check all` on a 200 K synthetic scene.
+Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows/ci.yml`; the toolchain as in Setup, in `.github/actions/setup`): build, vet & the CPU tests; `--check all` on `assets/lizard.spz` (about 7 minutes); and `testdata/run.sh`: `--check colmap` on a clean model & one with a photo posed 3° off, judging on held-out photos (with SH, & the bake), training a capture with a cut & exposure, both recipes from COLMAP's points (SH, refine, 3D filter, LOD cut, bake repair), a run killed at a save & resumed against an unbroken one, a capture's SH through training & back, a capture with floaters trained on by MCMC & cleaned, the default cap on a small device, and `--check all` on a 200 K synthetic scene.
 
 ## The viewer
 
@@ -94,6 +96,7 @@ The raster costs about 2.3 ns / tile pair in every view, so fewer splats is the 
 - **Game cam** (`--camera game`). It is orthographic view into a 448 x 256 art target at supersampling 2, with its cull margin & re-sort rule (every 2.30° of azimuth, 2% of zoom or half the margin of pan). Between re-sorts a `reproject` kernel moves the sorted splats in place.
 - **Tour** (`--tour`, `T`, `cpu/tour.odin`). The orbit cam flies round the `--cut` (or the scene) by itself: an oval half following the cut's shape, half a circle framing all of it; speed, distance, height (18° to 32° up) & aim drift on sines of unrelated periods, so no lap repeats. A drag or the wheel takes over; after 12 s untouched it glides back onto the rail from where you left it. Turns on `--vsync`.
 - **Prune** (`--crop`, `--keep F`). `--keep` keeps the share F with the highest opacity × footprint.
+- **Clean** (`--min-opacity O`, `--max-size M`, `cpu/prune.odin`). Drops splats fainter than O & those longer than M metres (the blobs that stand in for sky), as the collector's `align-ply` does, but without its transform: use these on anything trained on an aligned `recon/undistorted`.
 - **Cut** (`--cut`, `B`). A box or cylinder on the ground keeps the splats inside, by centre or (`contain`, `I`) by their whole visible extent.
 - **Export** From a `.ply` the kept records are copied byte for byte, so every property & the SH survive. ospz writes `.spz`.
 - **Readout** title shows fps & frame times. On exit come a `summary:` line (mean, p50, p95, p99) & `gpu` lines per pass from timestamp queries. A hidden window gets no frames: keep it in front while timing. `--sweep S` times every raster variant. `--stats` counts what the raster loaded, walked & blended.
@@ -108,11 +111,13 @@ The training chain runs on GPU in f32 & each stage has a CPU reference in f64 th
 | Blend | `train/blend.odin`, `cpu/blend.odin` | forward & backward on the tile lists, alpha clamped to 0.999 (Brush's, 0070), an f32 `atomicAdd` per fragment; per splat whether it drew (0069) |
 | Step | `train/step.odin`, `cpu/train_step.odin` | project, compact by a scan (so the order is the CPU's), depth sort, bin, tile sort, forward, backward, project back: eight timed passes |
 | Loss & Adam | `train/fit.odin`, `cpu/loss.odin` | 0.8 L1 + 0.2 (1 − SSIM) as 3DGS; torch's Adam, a per-splat frozen mask, a live count |
-| SH | `train/sh.odin`, `cpu/sh_train.odin` | `--sh-degree N`: view-dependent colour trained beside the base colour, baked into it at export |
+| SH | `train/sh.odin`, `cpu/sh_train.odin` | `--sh-degree N`: view-dependent colour trained beside the base colour & written with it (`f_rest`, as Brush's files); `--bake` also writes `OUT_baked.ply`, the SH averaged into the base colour |
 
 **Prune & repair** (`--keep F --train N`, `train/repair.odin`). The kept splats are trained against renders of the capture before pruning, from 96 views round `--view`, every 8th held out. The repaired 17.5% beats the unrepaired 50% by 6.4 dB at twice the frame rate.
 
 **On photos** (`--colmap DIR`, `train/photos.odin`, `train/photos_train.odin`). COLMAP's poses convert to viewer's frame; reprojection error slightly better 1.415 px against COLMAP's 1.431. Every 8th photo by name is held out & photos posed worse than 4px are left out. Scores PSNR & SSIM on the held-out photos, base colour only unless said. `--all-photos` trains on the held-out photos, for a scene's final file; their scores are then training scores. `--train 0` judges a capture. `--train N` trains it: every splat draws, only those inside `--cut` train & checkpoint `OUT_5000.ply` is written.
+
+**A capture trained on by MCMC** (`--recipe mcmc` with a file). Without it, training moves & recolours the splats a capture has. With it, 3DGS-MCMC's regularisers fade what the photos do not need & every 100 steps the splats that died are moved onto live ones, so a floater's slot goes back to the scene. The count stays the capture's (`--max-splats N` lets it grow), the position's rate & noise are a trained capture's, 1/10 of a fresh start's; no `--cut` (cut the result). With `--sh-degree` the base colour is not clamped to [0, 1], since a capture's may be outside under its SH. On the photo fixture with 30% of its splats deleted & 1,000 floaters added, 3,000 steps: held out 12.51 → 28.03 dB, against 26.49 without `--recipe mcmc`; dropping the floaters left (`--min-opacity 0.05 --max-size 2`) then costs 0.02 dB. That is a scene damaged on purpose, judged on two photos. `--photo-lr` is the trade: a capture that is already exact loses at full rate whatever the recipe (45.3 dB to 37.2 without, 35.4 with, 900 steps) & less at 0.1 (41.2 & 40.8), but at 0.1 the damaged one is hardly cleaned (22.9 dB after 1,000 steps, against 26.4 at 1). Try 1 & 0.3 on a new capture. A capture trained on every photo (Brush without `--eval-split-every 8`) has seen the held-out ones: its score before is too high, so compare runs with each other, not with before.
 
 ### From COLMAP points: Brush's recipe
 

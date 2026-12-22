@@ -26,6 +26,15 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 	src, opts := src, opts
 	if opts.from_points && !opts.max_splats_set do fit_splat_cap(g, &src, &opts)
 	if opts.train > 0 {
+		cap := opts.max_splats
+		if opts.recipe_set && !opts.from_points {
+			// a capture keeps its count unless --max-splats asks for more
+			if opts.max_splats_set && cap < len(src.cloud) {
+				fmt.eprintfln("photos: the capture holds %d splats, more than --max-splats %d: cut or --keep it first", len(src.cloud), cap)
+				os.exit(2)
+			}
+			cap = max(cap, len(src.cloud))
+		}
 		ok := train.photo_train(g, src.cloud, src.info.extent, {
 			colmap_dir       = opts.colmap,
 			long_side        = size,
@@ -35,12 +44,14 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 			lr_scale         = opts.photo_lr if opts.photo_lr > 0 else 1,
 			exposure         = opts.photo_exposure,
 			bake_path        = bake,
-			max_splats       = opts.max_splats,
+			from_points      = opts.from_points,
+			max_splats       = cap,
 			opacity_reg      = opts.mcmc_opacity_reg,
 			noise_lr         = opts.mcmc_noise_lr,
 			sh_degree        = opts.sh_degree,
 			recipe           = opts.recipe,
 			min_scale_factor = max(opts.min_scale, 0),
+			bake             = opts.bake,
 			bake_repair      = opts.bake_repair,
 			all_photos       = opts.all_photos,
 			capture          = opts.path if src.is_ply else "",

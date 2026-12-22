@@ -103,7 +103,7 @@ cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, scene: Scene) -> (resort
 // if the file was pruned at load. <source>_cut.ply and .spz from a .ply,
 // _cut.spz from a .spz.
 cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) {
-	if ed.applied.kind == .None && opts.cut.kind == .None && opts.crop == nil && opts.keep >= 1 {
+	if ed.applied.kind == .None && opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
 		fmt.println("export: nothing cut or pruned (B, draw, Enter; or --cut, --crop, --keep)")
 		return
 	}
@@ -113,7 +113,7 @@ cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) {
 		trimmed := strings.trim_suffix(strings.trim_suffix(opts.path, ".spz"), ".SPZ")
 		spz_out = fmt.tprintf("%s_cut.spz", trimmed)
 	}
-	spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, keep = opts.keep, live = ed.applied})
+	spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, live = ed.applied})
 }
 
 // The cut over the picture and how: filled while drawing (2), else the cut

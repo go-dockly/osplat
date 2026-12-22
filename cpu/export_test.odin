@@ -149,3 +149,31 @@ export_keeps_the_share_the_viewer_keeps :: proc(t: ^testing.T) {
 		testing.expect(t, bytes.contains(out[:h.data_offset], transmute([]u8)string("--crop \"-4.5,-10;")), "the header names the crop")
 	}
 }
+
+// --min-opacity and --max-size: the faint and the long dropped, the export
+// and the viewer's load keeping the same splats.
+@(test)
+export_drops_floaters :: proc(t: ^testing.T) {
+	records := [][]f64{
+		rec(0, 1, 0, 11),              // opaque, 5 cm
+		rec(1, 1, 0, 12, -3.5),        // opacity 0.03: a floater
+		rec(2, 1, 0, 13, 5, 1.0),      // 2.7 m long
+		rec(3, 1, 0, 14, -2.5, 0.5),   // opacity 0.08, 1.6 m
+	}
+	src, dst := temp("floaters_src"), temp("floaters_dst")
+	testing.expect(t, os.write_entire_file(src, make_ply(PROPS, records)) == nil)
+	defer os.remove(src)
+	defer os.remove(dst)
+	c := Clean{min_opacity = 0.05, max_size = 2}
+	info, err := export_ply(src, dst, {clean = c})
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, info.kept, 2)
+	loaded, _, lerr, _ := load_ply(src, context.temp_allocator)
+	testing.expect_value(t, lerr, Ply_Error.None)
+	kept, faint, large := clean(loaded, c)
+	testing.expect_value(t, faint, 1)
+	testing.expect_value(t, large, 1)
+	again, _, _, _ := load_ply(dst, context.temp_allocator)
+	testing.expect_value(t, len(again), len(kept))
+	for p, i in again do testing.expect(t, p == kept[i], "the export and the load keep other splats")
+}

@@ -146,3 +146,51 @@ train_capture_load :: proc(t: ^testing.T) {
 	p, _ := pack_splat(raw_from_train(s))
 	testing.expect(t, p.rgba == packed[0].rgba)
 }
+
+// A capture with SH written by train_ply_* reads back as the same
+// parameters and coefficients, a base colour outside [0, 1] included, at
+// every degree.
+@(test)
+train_ply_keeps_sh :: proc(t: ^testing.T) {
+	rng := rand.create(21)
+	context.random_generator = rand.default_random_generator(&rng)
+	path := fmt.tprintf("%s/osplat_train_ply_keeps_sh.ply", os.temp_directory(context.temp_allocator) or_else "/tmp")
+	defer os.remove(path)
+	for degree in 0 ..= 3 {
+		splats := make([]Train_Splat, 50, context.temp_allocator)
+		rest := make([]f32, 50 * SH_TRAIN_FLOATS, context.temp_allocator)
+		used := 3 * sh_train_coeffs(degree)
+		for &s, i in splats {
+			s = {pos = {f64(i), 2, 3}, log_scale = {-3, -2, -1}, rot = {0, 0, 0, 1}, opacity_logit = 1}
+			for &c in s.colour do c = rand.float64_range(-0.5, 1.5) if degree > 0 else rand.float64()
+			for k in 0 ..< used do rest[i * SH_TRAIN_FLOATS + k] = f32(rand.float64_range(-1, 1))
+		}
+		testing.expect_value(t, write_train_ply(path, splats, rest, degree), "")
+		c, err := load_ply_train(path, context.temp_allocator)
+		testing.expect_value(t, err, "")
+		testing.expect_value(t, c.degree, degree)
+		testing.expect_value(t, len(c.splats), len(splats))
+		for s, i in c.splats {
+			for k in 0 ..< 3 do testing.expectf(t, abs(s.colour[k] - splats[i].colour[k]) < 1e-6, "degree %d splat %d colour %v, %v", degree, i, s.colour, splats[i].colour)
+			if degree > 0 do for k in 0 ..< SH_TRAIN_FLOATS do testing.expectf(t, c.rest[i * SH_TRAIN_FLOATS + k] == rest[i * SH_TRAIN_FLOATS + k], "degree %d splat %d coefficient %d", degree, i, k)
+		}
+	}
+}
+
+// With free_colour a base colour outside [0, 1] stays; without, it is clamped.
+@(test)
+adam_free_colour :: proc(t: ^testing.T) {
+	for free in ([]bool{false, true}) {
+		a := adam_default(1)
+		a.free_colour = free
+		p, q, g, m, v: [TRAIN_PARAMS]f64
+		p[11], p[12] = 1.3, -0.2
+		q = p
+		adam_step(a, 1, p[:], g[:], m[:], v[:])
+		m, v = {}, {}
+		mcmc_adam_step(a, {}, 1, 1, q[:], g[:], m[:], v[:], nil, nil)
+		want := [2]f64{1.3, -0.2} if free else [2]f64{1, 0}
+		testing.expectf(t, p[11] == want[0] && p[12] == want[1], "free %v: adam_step left %v", free, p[11:13])
+		testing.expectf(t, q[11] == want[0] && q[12] == want[1], "free %v: mcmc_adam_step left %v", free, q[11:13])
+	}
+}

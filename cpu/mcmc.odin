@@ -338,7 +338,7 @@ mcmc_adam_step :: proc(a: Adam, mc: Mcmc, t: int, live: int, params, grads, m, v
 				m[k] = a.beta1 * m[k] + (1 - a.beta1) * g[j]
 				v[k] = a.beta2 * v[k] + (1 - a.beta2) * g[j] * g[j]
 				p[j] -= lr[j] * (m[k] / bc1) / (math.sqrt(v[k] / bc2) + a.eps)
-				if j >= 11 do p[j] = clamp(p[j], 0, 1) // as adam_step
+				if j >= 11 && !a.free_colour do p[j] = clamp(p[j], 0, 1) // as adam_step
 			}
 			if a.brush_colour do adam_colour_mini(a, t, p[11:14], g[11:14], m[i * P + 11:][:3], v[i * P + 11:][:3])
 		}

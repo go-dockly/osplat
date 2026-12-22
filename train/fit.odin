@@ -313,7 +313,7 @@ struct Adam_Params {
 	noise_kind: u32,   // 0: MCMC's (cpu.mcmc_noise), 1: Brush's (cpu.brush_noise, 0061)
 	noise_clamp: f32,  // Brush's: each axis within +- this
 	brush_colour: u32, // 0072, cpu.Adam.brush_colour: the colour by Adam-mini (one v over its channels), unclamped
-	_p0: u32,
+	free_colour: u32,  // cpu.Adam.free_colour: per channel, not clamped
 	_p1: u32,
 	_p2: u32,
 }
@@ -435,7 +435,7 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 			m[c] = vec4<f32>(mj, m[c].w);
 			v[c] = vec4<f32>(vs, vs, vs, v[c].w);
 			params[c] = vec4<f32>(params[c].xyz - SH_C0 * A.lr[3].xyz * (mj / A.bc1) / (sqrt(vs / A.bc2) + A.eps), params[c].w);
-		} else {
+		} else if (A.free_colour == 0u) {
 			// the colour in [0, 1], as cpu.adam_step: what 8 bits hold
 			params[c] = vec4<f32>(clamp(params[c].xyz, vec3<f32>(0.0), vec3<f32>(1.0)), params[c].w);
 		}
@@ -529,7 +529,8 @@ Adam_Params :: struct {
 	noise_kind:    u32,
 	noise_clamp:   f32,
 	brush_colour:  u32, // 0072
-	_p:            [3]u32,
+	free_colour:   u32,
+	_pad:          [2]u32,
 }
 #assert(size_of(Adam_Params) == 144)
 
@@ -723,7 +724,7 @@ fit_set_step :: proc(g: ^gpu.Device, f: ^Fit, t: int) {
 		noise = f32(cpu.mcmc_noise_factor(f.mcmc, f.adam_cfg.lr_position)),
 		step = u32(t), seed = f.mcmc.seed,
 		noise_kind = 1 if f.mcmc.brush_noise else 0, noise_clamp = f32(f.mcmc.noise_clamp),
-		brush_colour = u32(f.adam_cfg.brush_colour),
+		brush_colour = u32(f.adam_cfg.brush_colour), free_colour = u32(f.adam_cfg.free_colour),
 	}
 	wgpu.QueueWriteBuffer(g.queue, f.adam_params, 0, &a, size_of(a))
 }

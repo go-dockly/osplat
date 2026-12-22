@@ -22,6 +22,10 @@ Adam :: struct {
 	// osplat clamps to [0, 1] at export. Otherwise per channel, and
 	// clamped to [0, 1] after each step.
 	brush_colour: bool,
+	// SH trained beside a capture's colour: per channel as 3DGS, but not
+	// clamped. The colour drawn is base + bands (clamped at 0 there), so a
+	// base outside [0, 1] is right for a capture that has SH.
+	free_colour:  bool,
 }
 
 // 3DGS's rates, the position's scaled by the scene's extent as its spatial
@@ -62,7 +66,7 @@ adam_step :: proc(a: Adam, t: int, params, grads, m, v: []f64) {
 		m[i] = a.beta1 * m[i] + (1 - a.beta1) * g
 		v[i] = a.beta2 * v[i] + (1 - a.beta2) * g * g
 		params[i] -= lr[i % TRAIN_PARAMS] * (m[i] / bc1) / (math.sqrt(v[i] / bc2) + a.eps)
-		if i % TRAIN_PARAMS >= 11 do params[i] = clamp(params[i], 0, 1)
+		if i % TRAIN_PARAMS >= 11 && !a.free_colour do params[i] = clamp(params[i], 0, 1)
 	}
 }
 

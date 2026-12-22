@@ -29,10 +29,11 @@ Options :: struct {
 	from_points:   bool,     // --from-points: train from COLMAP's points3D.txt, densifying (cpu/brush.odin, cpu/mcmc.odin)
 	max_splats:    int,      // --max-splats: the cap of --from-points (default cpu.BRUSH_MAX_SPLATS, or MCMC_MAX_SPLATS)
 	max_splats_set: bool,    // given: kept as given; the default is lowered to what the device binds
-	sh_degree:     int,      // --sh-degree: SH trained beside the colour, baked into it at export (0059)
-	recipe:        cpu.Recipe, // --recipe: --from-points' training recipe, brush (default since 0066) or mcmc
+	sh_degree:     int,      // --sh-degree: SH trained beside the colour and written with it (0059)
+	recipe:        cpu.Recipe, // --recipe: how splats densify; --from-points: brush (default since 0066) or mcmc; a capture: mcmc
 	recipe_set:    bool,
 	min_scale:     f64,      // --min-scale-factor: Brush's 3D filter (0067); -1: Brush's 0.1
+	bake:          bool,     // --bake: OUT_baked.ply too, the SH averaged into the base colour
 	bake_repair:   int,      // --bake-repair: steps on the base colour after the SH bake (0068)
 	all_photos:    bool,     // --all-photos: the held-out photos train too (0069)
 	save_every:    int,      // --save-every: OUT.resume every N training steps (0: train.PHOTO_SCORE_EVERY)
@@ -74,8 +75,10 @@ usage :: proc() {
                  12 s untouched; T stops and starts it. Turns on --vsync
   --tour-lap S   seconds a lap, default 36
   --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
-  --export OUT     with --cut, --crop or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
+  --export OUT     with --cut, --crop, --min-opacity, --max-size or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
+  --min-opacity O  drop the floaters: splats fainter than O (0 to 1); 0.05 for sandtable
+  --max-size M   drop splats longer than M metres: the blobs that stand in for sky; 2 for sandtable
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --train N      repair what --keep left: N steps against renders of the capture before --keep
                  from 96 views (every 8th held out to judge it), then open the viewer on the
@@ -102,9 +105,11 @@ usage :: proc() {
                  (cut it afterwards: --cut ... --export with the trained file)
   --max-splats N --from-points' cap, default 10000000 (Brush's; 3000000 with --recipe mcmc), lowered to
                  what the device binds in one buffer (64 bytes a splat, 180 with --sh-degree)
-  --recipe NAME  --from-points' recipe: brush (Brush's, the default since 0066: rates, start, noise,
+  --recipe NAME  --from-points: brush (Brush's, the default since 0066: rates, start, noise,
                  refine, background, Adam-mini for the SH; the README's "Brush's recipe") or mcmc
-                 (gsplat's 3DGS-MCMC, 0052)
+                 (gsplat's 3DGS-MCMC, 0052). With a capture instead: mcmc, the splats the photos
+                 do not need fade and move to where they are needed; the whole capture trains, its
+                 count kept unless --max-splats is more
   --min-scale-factor X  --recipe brush: the Mip-Splatting 3D filter, each splat's axes floored at
                  sqrt(X) px of the nearest training camera; default 0.1 (Brush's), 0: off
   --all-photos   with --colmap --train: the held-out photos train too, for a mission's final file
@@ -113,20 +118,22 @@ usage :: proc() {
                  the whole training state, so a run that breaks off can go on (--resume); removed at the end
   --resume       go on from OUT.resume: the same command line as the run that wrote it, plus --resume;
                  the steps already trained are not trained again (train/resume.odin)
-  --bake-repair N  with --sh-degree: after the bake, N more steps on the base colour and opacity
+  --bake         with --sh-degree: also write OUT_baked.ply, the SH averaged into the base colour over the
+                 training cameras, for sandtable, which draws no SH
+  --bake-repair N  --bake, then N more steps on the base colour and opacity
                  alone against the photos (geometry frozen), to win back what the bake loses
   --lod-levels N   with --from-points --recipe brush: after training, N times cut the splats by Brush's
                  sensitivity score (lod.rs: log det of Σ J Jᵀ over the training photos, J the L1 loss's
                  gradient of position and log scale) and repair, as Brush's --lod-levels (0075); each level
-                 before its cut is written to OUT_lodK.ply (not baked); OUT is the last
+                 before its cut is written to OUT_lodK.ply; OUT is the last
   --lod-keep F     the share kept a level, default 0.5 (Brush's --lod-decimation-keep 50)
   --lod-splats N   instead: one cut straight to N splats (the game's count), held at N through the repair
   --lod-refine-steps N  repair steps a level, default 5000 (Brush's); growth off, refine on, as Brush
   --lod-score S    sensitivity (default, Brush's) or footprint (--keep's opacity x footprint): the cut's score
   --sh-degree N  with --colmap --train: SH up to degree N (1 to 3) trained beside the colour (one degree
-                 more every 1,000 steps), baked into base colour at --export; scored before and after the bake
-  --mcmc-opacity-reg X  --from-points' opacity regulariser, default 0.01 (0: none)
-  --mcmc-noise-lr X     --from-points' position noise, default 5e5 (0: none)
+                 more every 1,000 steps) and written with it (f_rest); a capture's own SH is where it starts
+  --mcmc-opacity-reg X  the mcmc recipe's opacity regulariser, default 0.01 (0: none)
+  --mcmc-noise-lr X     the mcmc recipe's position noise, default 5e5 (0: none)
   --raster NAME  the tile raster: b256s4 (default), b128s4, b64s4, b256s8, b128s8, b64s8, b256all, b128all, b64all
   --bin MODE     folded (default: the project pass stored each splat's tiles) or count (binning works them out)
   --sweep S      tiles mode: time every raster variant, then the other binning, S seconds each, print a table and quit
@@ -280,6 +287,14 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.keep = strconv.parse_f32(v) or_return
 			if !(o.keep > 0 && o.keep <= 1) do return o, false
+		case "--min-opacity":
+			v := next(args, &i) or_return
+			o.clean.min_opacity = strconv.parse_f32(v) or_return
+			if !(o.clean.min_opacity >= 0 && o.clean.min_opacity < 1) do return o, false
+		case "--max-size":
+			v := next(args, &i) or_return
+			o.clean.max_size = strconv.parse_f32(v) or_return
+			if !(o.clean.max_size > 0) do return o, false
 		case "--colmap":
 			o.colmap = next(args, &i) or_return
 			if strings.has_prefix(o.colmap, "--") {
@@ -327,6 +342,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.save_every = strconv.parse_int(v) or_return
 			if o.save_every < 1 do return o, false
+		case "--bake":
+			o.bake = true
 		case "--bake-repair":
 			v := next(args, &i) or_return
 			o.bake_repair = strconv.parse_int(v) or_return
@@ -434,8 +451,8 @@ resolve_options :: proc(o: ^Options) -> bool {
 		fmt.eprintln("photos: --resume and --save-every go with training on photos: --colmap DIR, --train N and --export OUT")
 		return false
 	}
-	if o.bake_repair > 0 && (!photo_training || o.sh_degree == 0) {
-		fmt.eprintln("photos: --bake-repair repairs the SH bake: it goes with --colmap DIR, --train N and --sh-degree N")
+	if (o.bake || o.bake_repair > 0) && (!photo_training || o.sh_degree == 0) {
+		fmt.eprintln("photos: --bake and --bake-repair write the SH baked into the base colour: they go with --colmap DIR, --train N and --sh-degree N")
 		return false
 	}
 	if o.from_points {
@@ -458,15 +475,25 @@ resolve_options :: proc(o: ^Options) -> bool {
 		fmt.eprintln("photos: --min-scale-factor is --from-points' (--recipe brush)")
 		return false
 	} else if o.recipe_set {
-		fmt.eprintln("photos: --recipe is --from-points' recipe")
-		return false
+		if !photo_training || o.path == "" {
+			fmt.eprintln("photos: --recipe goes with training on photos: --colmap DIR --train N, with --from-points or a capture")
+			return false
+		}
+		if o.recipe == .Brush {
+			fmt.eprintln("photos: Brush's recipe starts from COLMAP's points (--from-points); a capture trains on with --recipe mcmc, or without --recipe (no splat moved or added)")
+			return false
+		}
+		if o.cut.kind != .None {
+			fmt.eprintln("photos: --recipe mcmc trains the whole capture: no --cut (cut the trained file afterwards)")
+			return false
+		}
 	} else if o.max_splats > 0 {
-		fmt.eprintln("photos: --max-splats is --from-points' cap")
+		fmt.eprintln("photos: --max-splats is the cap of --from-points or --recipe mcmc")
 		return false
 	}
 	if photo_training {
-		if o.keep < 1 || o.crop != nil {
-			fmt.eprintln("photos: --keep and --crop do not go with training on photos: --cut says which splats train, and every splat draws")
+		if o.keep < 1 || o.crop != nil || cpu.clean_active(o.clean) {
+			fmt.eprintln("photos: --keep, --crop, --min-opacity and --max-size do not go with training on photos: --cut says which splats train, and every splat draws")
 			return false
 		}
 		if o.export == "" {

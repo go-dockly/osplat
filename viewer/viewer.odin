@@ -53,6 +53,7 @@ Options :: struct {
 	tour_lap:      f32,    // --tour-lap: seconds a lap
 	cut:           cpu.Cut,  // --cut: a rectangle or ellipse on the ground to keep (B draws one)
 	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
+	clean:         cpu.Clean, // --min-opacity, --max-size: the floaters dropped
 	keep:          f32,      // share of the most important splats kept, 0 < keep <= 1
 	raster:        render.Raster_Variant, // the tile raster's batch and sub-tiles
 	bin:           render.Bin_Variant,    // where binning gets each splat's tiles

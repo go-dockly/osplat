@@ -21,6 +21,7 @@ import "core:os"
 import "vendor:glfw"
 
 import "check"
+import "cpu"
 import "gpu"
 import "render"
 import "spz"
@@ -61,11 +62,11 @@ main :: proc() {
 	// --export reads the source itself: no load, no window (not with --train:
 	// then it writes the trained splats)
 	if opts.export != "" && opts.train < 0 {
-		if opts.cut.kind == .None && opts.crop == nil && opts.keep >= 1 {
-			fmt.eprintln("export: give what to keep with --cut, --crop or --keep")
+		if opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
+			fmt.eprintln("export: give what to keep with --cut, --crop, --min-opacity, --max-size or --keep")
 			os.exit(1)
 		}
-		if !spz.export_cut(opts.path, opts.export, {cut = opts.cut, crop = opts.crop, keep = opts.keep}) do os.exit(1)
+		if !spz.export_cut(opts.path, opts.export, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep}) do os.exit(1)
 		os.exit(0)
 	}
 

@@ -5,7 +5,7 @@ package train
 // --cut train and the rest stay frozen (fit_freeze: Adam skips them),
 // so the neighbours the photos see still cover and colour them. Only the
 // splats inside the cut are written, with base colour only (sandtable draws
-// no SH). Which splats train is fixed at the start: one that moves out of
+// no SH; with --sh-degree their SH too). Which splats train is fixed at the start: one that moves out of
 // the cut still trains and is still written.
 //
 // The photos are train/photos.odin's: every 8th by name held out, the badly posed
@@ -47,6 +47,19 @@ package train
 // cap (cpu.mcmc_refine), and written back. No cut: the whole scene trains and
 // is written. The position's rate is 3DGS's whole schedule, 1.6e-4 to 1.6e-6
 // times the cameras' radius.
+//
+// --recipe mcmc with a capture (max_splats > 0, not from_points): the same
+// densification on splats that are already trained. The regularisers fade
+// what the photos do not need, floaters first, and every refine moves the
+// splats that died (opacity at or under 0.005) onto live ones, where the
+// scene is. The position keeps a trained capture's slow schedule, and the
+// noise with it. The count stays the capture's unless --max-splats asks for
+// more.
+//
+// What is written with --sh-degree N: OUT.ply holds the base colour as
+// trained and the SH beside it, as Brush's export; the checkpoints and LOD
+// levels too. --bake (or --bake-repair N) also writes OUT_baked.ply, the SH
+// averaged into the base colour, for sandtable, which draws no SH.
 
 import "core:fmt"
 import "core:math"
@@ -199,6 +212,13 @@ checkpoint_path :: proc(export: string, s: int) -> string {
 	return fmt.tprintf("%s_%d%s", export[:len(export) - len(ext)], s, ext)
 }
 
+// OUT.ply's baked twin: OUT_baked.ply
+@(private = "file")
+baked_path :: proc(export: string) -> string {
+	ext := filepath.ext(export)
+	return fmt.tprintf("%s_baked%s", export[:len(export) - len(ext)], ext)
+}
+
 // photo_train's flags, as the command line gives them (see the usage); the
 // caller sets every field.
 Photo_Train_Options :: struct {
@@ -210,13 +230,15 @@ Photo_Train_Options :: struct {
 	lr_scale:         f64,         // every Adam rate times this; 1: as trained
 	exposure:         bool,        // --photo-exposure: a gain and offset per photo
 	bake_path:        string,      // the .ply whose SH become the base colour (--photo-bake-sh); "": none
-	max_splats:       int,         // --from-points' cap
+	from_points:      bool,        // the splats are COLMAP's points, not a capture
+	max_splats:       int,         // > 0: densify up to this (--from-points, or --recipe mcmc on a capture)
 	opacity_reg:      f64,         // -1: the recipe's default
 	noise_lr:         f64,         // -1: the recipe's default
 	sh_degree:        int,         // --sh-degree: SH trained beside the colour, 0: none
-	recipe:           cpu.Recipe,  // --from-points' recipe
+	recipe:           cpu.Recipe,  // the recipe that densifies
 	min_scale_factor: f64,         // --recipe brush's 3D filter; 0: off
-	bake_repair:      int,         // --bake-repair: steps after the SH bake
+	bake:             bool,        // --bake: OUT_baked.ply too, the SH averaged into the base colour
+	bake_repair:      int,         // --bake-repair: steps after the SH bake (implies bake)
 	all_photos:       bool,        // --all-photos: the held-out photos train too
 	capture:          string,      // the source .ply, if it is one
 	lod:              Lod_Options, // --lod-*: cuts after training
@@ -246,7 +268,7 @@ Photo_Run :: struct {
 	step_photo:         []i32,              // the photo each step trained on (0057)
 
 	// the splats
-	mcmc, brush, mini:  bool,               // --from-points; Brush's recipe; its Adam-mini over SH
+	mcmc, brush, mini:  bool,               // densifies; Brush's recipe; its Adam-mini over SH
 	live, n, n_train:   int,                // drawn, slots (the cap), training
 	frozen:             []bool,
 	params:             []Splat_32,
@@ -360,12 +382,16 @@ photo_train :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: 
 	photo_report("after ", run.after, run.tafter, &run.before, &run.tbefore, run.masks != nil)
 	photo_clip_line(run.g, &run.st, &run.ps, run.held[:], run.extent) or_return
 	if run.o.lod.levels > 0 do photo_run_lod(run) or_return
-	if run.st.sh != nil do photo_run_bake(run) or_return
 	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, scoring and the log included)", run.o.steps, run.secs, 1000 * run.secs / f64(run.o.steps))
 	if run.clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than the capacity %d: their images were clipped", run.clipped, run.st.capacity)
 	if run.mcmc do fmt.printfln("train: %d live splats of the cap %d", run.st.tp.live, run.n)
 	photo_nonfinite_log(run.g, &run.f, &run.ps, run.step_photo, run.extent, &run.nf_last, &run.nf_reported, true)
-	photo_write(run.g, &run.st, run.frozen, run.n_train, run.o.export) or_return
+	photo_write(run, run.o.export) or_return
+	if run.st.sh != nil && (run.o.bake || run.o.bake_repair > 0) {
+		photo_run_bake(run) or_return
+		run.st.sh = nil // in the base colour now
+		photo_write(run, baked_path(run.o.export)) or_return
+	}
 	// done: nothing left to resume
 	if rp := resume_path(run.o.export); os.exists(rp) && os.remove(rp) == nil do fmt.printfln("train: %s removed: the run is done", rp)
 	return true
@@ -438,7 +464,9 @@ photo_run_photos :: proc(run: ^Photo_Run) -> bool {
 		return false
 	}
 	if run.mcmc {
-		fmt.printfln("photos: %d splats from COLMAP's points train, densifying up to %d (%s)", run.live, run.n, "Brush's recipe" if run.o.recipe == .Brush else "3DGS-MCMC")
+		from := "from COLMAP's points" if run.o.from_points else "of the capture"
+		if run.n > run.live do fmt.printfln("photos: %d splats %s train, densifying up to %d (%s)", run.live, from, run.n, "Brush's recipe" if run.o.recipe == .Brush else "3DGS-MCMC")
+		else do fmt.printfln("photos: all %d splats %s train, the dead moved to where they are needed, none added (3DGS-MCMC; --max-splats N adds)", run.live, from)
 	} else if run.n_train < run.n {
 		fmt.printfln("photos: %d of %d splats inside the cut train (%.1f%%); the rest draw, frozen", run.n_train, run.n, 100 * f64(run.n_train) / f64(run.n))
 	} else {
@@ -520,7 +548,7 @@ photo_run_step :: proc(run: ^Photo_Run) -> bool {
 	// forward pass per photo (a step past its capacity draws a clipped image;
 	// the log says if one did).
 	capacity: u32
-	if run.mcmc {
+	if run.o.from_points {
 		limit := run.g.limits.maxStorageBufferBindingSize / 4
 		capacity = u32(min(u64(run.n) * PHOTO_MCMC_PAIRS_PER_SPLAT, limit, u64(max(u32))))
 		fmt.printfln("photos: tile pairs: capacity %d (%d per splat of the cap, binding limit %d)", capacity, PHOTO_MCMC_PAIRS_PER_SPLAT, limit)
@@ -545,8 +573,10 @@ photo_run_step :: proc(run: ^Photo_Run) -> bool {
 		for k in 0 ..< len(run.all) do most = max(most, int(pa[k * 4 + 2]))
 		wgpu.BufferUnmap(prb)
 		limit := run.g.limits.maxStorageBufferBindingSize / 4
-		capacity = u32(min(u64(f64(most) * PHOTO_PAIRS_HEADROOM), limit, u64(max(u32))))
-		fmt.printfln("photos: at most %d tile pairs a photo; capacity %d (%.2fx, binding limit %d); %.1f s", most, capacity, PHOTO_PAIRS_HEADROOM, limit, time.duration_seconds(time.tick_since(t0)))
+		// room for the splats --recipe mcmc may add
+		grow := f64(run.n) / f64(max(run.live, 1))
+		capacity = u32(min(u64(f64(most) * PHOTO_PAIRS_HEADROOM * grow), limit, u64(max(u32))))
+		fmt.printfln("photos: at most %d tile pairs a photo; capacity %d (%.2fx, binding limit %d); %.1f s", most, capacity, PHOTO_PAIRS_HEADROOM * grow, limit, time.duration_seconds(time.tick_since(t0)))
 	}
 
 	run.st = step_init(run.g, u32(run.n), run.w, run.h, capacity) or_return
@@ -561,6 +591,8 @@ photo_run_step :: proc(run: ^Photo_Run) -> bool {
 			k := cpu.sh_train_coeffs(min(run.o.sh_degree, run.cap_degree))
 			for i in 0 ..< run.live do for j in 3 * k ..< cpu.SH_TRAIN_FLOATS do run.cap_sh[i * cpu.SH_TRAIN_FLOATS + j] = 0
 			wgpu.QueueWriteBuffer(run.g.queue, run.shs.sh, 0, raw_data(run.cap_sh), uint(len(run.cap_sh) * 4))
+			// the scores before training draw it too
+			sh_set_step(run.g, run.st.sh, run.st.tp.live, min(run.o.sh_degree, run.cap_degree), 0, cpu.adam_default(1), 1, false)
 		}
 	}
 	// 0062, --recipe brush: Brush's refine record, logged at the refine lines
@@ -664,11 +696,13 @@ photo_run_optimizer :: proc(run: ^Photo_Run) -> bool {
 		run.adam.lr_colour = 0
 		sh_set_mini(run.st.sh, cpu.BRUSH_LR_COEFFS_DC * run.o.lr_scale)
 	}
+	// a capture's base colour under its SH may be outside [0, 1]
+	run.adam.free_colour = !run.brush && run.st.sh != nil && !run.o.from_points
 	run.adam.lr_log_scale *= run.o.lr_scale
 	run.adam.lr_rotation *= run.o.lr_scale
 	run.adam.lr_opacity *= run.o.lr_scale
 	run.adam.lr_colour *= run.o.lr_scale
-	run.lr0 = (PHOTO_MCMC_LR_POSITION_START if run.mcmc else PHOTO_LR_POSITION_START) * run.radius * run.o.lr_scale
+	run.lr0 = (PHOTO_MCMC_LR_POSITION_START if run.o.from_points else PHOTO_LR_POSITION_START) * run.radius * run.o.lr_scale
 	run.lr1 = PHOTO_LR_POSITION_END * run.radius * run.o.lr_scale
 	if run.brush {
 		run.lr0 = cpu.brush_lr_position(1, run.o.steps, run.median_size) * run.o.lr_scale
@@ -747,12 +781,12 @@ photo_run_begin :: proc(run: ^Photo_Run) {
 	run.nf_reported = false
 	if run.mini {
 		fmt.printfln(
-			"train: SH up to degree %d from step 1 (Brush's), Adam-mini: one v a splat over the base colour and the bands; the base colour at %.2e of SH's DC (%.2e in RGB), the bands at %.2e; baked into base colour at the end (the checkpoints are not baked)",
+			"train: SH up to degree %d from step 1 (Brush's), Adam-mini: one v a splat over the base colour and the bands; the base colour at %.2e of SH's DC (%.2e in RGB), the bands at %.2e; written with the splats",
 			run.o.sh_degree, cpu.BRUSH_LR_COEFFS_DC * run.o.lr_scale, run.st.sh.lr_base, cpu.brush_lr_sh_rest() * run.o.lr_scale,
 		)
 	} else if run.st.sh != nil {
 		fmt.printfln(
-			"train: SH up to degree %d (one more every %d steps, from 0), at the colour's rate x%.3g; baked into base colour at the end (the checkpoints are not baked)",
+			"train: SH up to degree %d (one more every %d steps, from 0), at the colour's rate x%.3g; written with the splats",
 			run.o.sh_degree, cpu.SH_TRAIN_UP_EVERY, cpu.SH_TRAIN_LR_SHARE,
 		)
 	}
@@ -925,7 +959,7 @@ photo_run_train :: proc(run: ^Photo_Run, first: int) -> bool {
 			sc := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent)
 			tc := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent)
 			photo_report(fmt.tprintf("step %d", s + 1), sc, tc, &run.before, &run.tbefore, run.masks != nil)
-			if !photo_write(run.g, &run.st, run.frozen, run.n_train, checkpoint_path(run.o.export, s + 1)) do return false
+			if !photo_write(run, checkpoint_path(run.o.export, s + 1)) do return false
 		}
 		// after the step's refine and checkpoint: what the next step starts from
 		if (s + 1) % save_every == 0 && s + 1 < run.o.steps && !resume_save(run, s + 1) do return false
@@ -944,8 +978,8 @@ photo_run_lod_level :: proc(run: ^Photo_Run, level: int) -> (more, ok: bool) {
 		fmt.printfln("train: lod %d: %d splats, at or under the target %d: nothing to cut", level, splats_now, target)
 		return false, true
 	}
-	if !photo_write(run.g, &run.st, run.frozen, run.n_train, lod_path(run.o.export, level - 1)) do return false, false
-	fmt.printfln("train: lod %d/%d: level %d written to %s (base colour as trained, not baked)", level, run.o.lod.levels, level - 1, lod_path(run.o.export, level - 1))
+	if !photo_write(run, lod_path(run.o.export, level - 1)) do return false, false
+	fmt.printfln("train: lod %d/%d: level %d written to %s", level, run.o.lod.levels, level - 1, lod_path(run.o.export, level - 1))
 	tsc := time.tick_now()
 	sens, sok := photo_lod_scores(run.g, &run.st, &run.f, &run.ps, run.used[:], run.rgb, run.extent, run.tgt)
 	if !sok do return false, false
@@ -1131,6 +1165,7 @@ photo_run_bake_repair :: proc(run: ^Photo_Run, baked: Photo_Score) {
 	// scale and rotation at rate 0), no noise, no refine; the step goes
 	// on counting for Adam's bias correction.
 	run.st.sh = nil
+	run.f.adam_cfg.free_colour = false // drawn without bands: what 8 bits hold
 	run.f.adam_cfg.lr_position, run.f.adam_cfg.lr_log_scale, run.f.adam_cfg.lr_rotation = 0, 0, 0
 	if run.mini do run.f.adam_cfg.lr_colour = cpu.BRUSH_LR_COEFFS_DC * cpu.SH_C0_64 * run.o.lr_scale // Adam-mini had it
 	run.f.mcmc.noise_lr = 0
@@ -1194,28 +1229,28 @@ photo_report :: proc(when_: string, s, t: Photo_Score, before, tbefore: ^Photo_S
 	}
 }
 
-// the parameters back; the cut's written to export
+// The trained splats (the cut's, not the free slots) written to path, with
+// their SH if they have any.
 @(private = "file")
-photo_write :: proc(g: ^gpu.Device, st: ^Step, frozen: []bool, n_train: int, export: string) -> bool {
-	n := int(st.tp.live)
-	size := u64(n) * 64
-	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo params readback", usage = {.MapRead, .CopyDst}, size = size})
-	defer gpu.release_buffer(rb)
-	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, 0, size)
-	gpu.submit_wait(g, enc)
-	if !gpu.map_wait(g, rb, size) do return false
-	all := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(n), Splat_32)
-	out := make([]Splat_32, min(n_train, n))
+photo_write :: proc(run: ^Photo_Run, path: string) -> bool {
+	FL :: cpu.SH_TRAIN_FLOATS
+	n := int(run.st.tp.live)
+	out := make([]Splat_32, n)
 	defer delete(out)
+	gpu.read_rows(run.g, run.st.tp.params, out) or_return
+	rest: []f32
+	defer delete(rest)
+	if run.st.sh != nil do rest = sh_read(run.g, run.st.sh.sh, u32(n)) or_return
 	j := 0
-	for p, k in all do if !frozen[k] && p.opacity_logit > cpu.BRUSH_FREE_LOGIT + 1 { // 0063: not a free slot
+	for k in 0 ..< n {
+		p := out[k]
+		if run.frozen[k] || p.opacity_logit <= cpu.BRUSH_FREE_LOGIT + 1 do continue // 0063: a free slot
+		cpu.brush_floor_fold((^cpu.Record)(&p)) // 0067: the file holds plain splats that draw the same
 		out[j] = p
-		cpu.brush_floor_fold((^cpu.Record)(&out[j])) // 0067: the file holds plain splats that draw the same
+		if rest != nil && j != k do copy(rest[j * FL:][:FL], rest[k * FL:][:FL])
 		j += 1
 	}
-	wgpu.BufferUnmap(rb)
-	return export_trained(out[:j], export)
+	return export_trained(out[:j], path, rest[:j * FL] if rest != nil else nil, run.o.sh_degree if rest != nil else 0)
 }
 
 // the spread of the photos' exposures so far: mean gain and offset over the channels
@@ -1449,20 +1484,13 @@ photo_refine :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, gen: rand.Generator, mo
 	live := int(st.tp.live)
 	n := int(st.n)
 	k := min(n, live + live / 20 + 2) // the live and all a refine adds
-	size := u64(k) * 64
-	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "refine readback", usage = {.MapRead, .CopyDst}, size = 3 * size})
-	defer gpu.release_buffer(rb)
-	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, st.tp.params, 0, rb, 0, size)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, f.m, 0, rb, size, size)
-	wgpu.CommandEncoderCopyBufferToBuffer(enc, f.v, 0, rb, 2 * size, size)
-	gpu.submit_wait(g, enc)
-	if !gpu.map_wait(g, rb, 3 * size) do return rs, false
-	all := wgpu.BufferGetConstMappedRangeSlice(rb, 0, uint(3 * k), cpu.Record)
-	recs := slice.clone(all)
+	recs := make([]cpu.Record, 3 * k)
 	defer delete(recs)
-	wgpu.BufferUnmap(rb)
 	p, m, v := recs[:k], recs[k:][:k], recs[2 * k:][:k]
+	// a readback a buffer: at 9 M splats the three together are 1.7 GB
+	gpu.read_rows(g, st.tp.params, p[:live]) or_return
+	gpu.read_rows(g, f.m, m[:live]) or_return
+	gpu.read_rows(g, f.v, v[:live]) or_return
 	rs = cpu.mcmc_refine(p, m, v, live, n, gen, moves)
 	assert(rs.live <= k)
 	if median_size != nil {
