@@ -161,9 +161,8 @@ func runStatus(args []string) error {
 
 func datasetStatus(input, dataset string) string {
 	if m, err := readManifest(filepath.Join(dataset, "manifest.json")); err == nil {
-		interval, _ := time.ParseDuration(m.Interval)
-		if ok, why := datasetCurrent(input, dataset, interval); !ok {
-			return why
+		if missing := missingVideos(input, m); len(missing) > 0 {
+			return fmt.Sprintf("%d new video(s)", len(missing))
 		}
 	} else {
 		return "new dataset"
@@ -176,4 +175,32 @@ func datasetStatus(input, dataset string) string {
 		return "no finished reconstruction"
 	}
 	return "ready"
+}
+
+// missingVideos are those under input that the manifest has none of the same
+// name for. By name, not path: a dataset made from home/videos is the same
+// one asked for as home, and calling its videos new would make its
+// reconstruction again.
+func missingVideos(input string, m Manifest) []string {
+	have := map[string]bool{}
+	for _, s := range m.Sources {
+		have[filepath.Base(filepath.FromSlash(s.Path))] = true
+	}
+	var missing []string
+	_ = filepath.WalkDir(input, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != input && strings.EqualFold(d.Name(), "historical") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if videoExtensions[strings.ToLower(filepath.Ext(path))] && !have[d.Name()] {
+			missing = append(missing, path)
+		}
+		return nil
+	})
+	return missing
 }

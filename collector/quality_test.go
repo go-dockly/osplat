@@ -91,6 +91,7 @@ func TestDatasetStatus(t *testing.T) {
 	writeJSON(filepath.Join(ds, "recon", "state.json"), reconstructState{Mapping: "x", Undistor: "y"})
 	is(in, "ready")
 	is(filepath.Join(in, "a.mp4"), "ready")
+	is(dir, "ready") // the folder above the videos
 	os.WriteFile(filepath.Join(in, "b.mp4"), nil, 0o644)
 	is(in, "1 new video(s)")
 }
