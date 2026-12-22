@@ -15,7 +15,7 @@ package cpu
 import "core:math"
 import "core:math/linalg"
 
-TOUR_LAP :: f32(96)        // seconds a lap at the mean speed (--tour-lap)
+TOUR_LAP :: f32(36)        // seconds a lap at the mean speed (--tour-lap)
 TOUR_IDLE :: f32(12)       // seconds without a drag or wheel before the tour goes on
 TOUR_GLIDE :: f32(5)       // seconds to glide from where the camera is onto the rail
 TOUR_SPEED_SWING :: f32(0.35) // radians the angle leads and lags by: ±17% of the speed
