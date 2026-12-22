@@ -103,13 +103,13 @@ cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, scene: Scene) -> (resort
 	return
 }
 
-// X: what is on screen: the cut applied live, and --cut, --crop and --keep
+// X: what is on screen: without what was deleted by hand (eraser.odin), the cut applied live, and --cut, --crop and --keep
 // if the file was pruned at load. <source>_cut.ply and .spz from a .ply,
 // _cut.spz from a .spz.
-cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) -> (said: string) {
-	if ed.applied.kind == .None && !cpu.clean_active(ed.clean) && opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
-		fmt.println("export: nothing cut or pruned (B, draw, Enter; or --cut, --crop, --keep)")
-		return strings.clone("Nothing is hidden yet: there is nothing to save.")
+cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene, er: Eraser) -> (said: string, ok: bool) {
+	if er.deleted == 0 && ed.applied.kind == .None && !cpu.clean_active(ed.clean) && opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
+		fmt.println("export: nothing cut, deleted or pruned (B, draw, Enter; E, click, Backspace; or --cut, --crop, --keep)")
+		return strings.clone("Nothing is hidden yet: there is nothing to save."), false
 	}
 	base := cpu.export_path(opts.path)
 	spz_out := fmt.tprintf("%s.spz", strings.trim_suffix(base, ".ply"))
@@ -117,10 +117,10 @@ cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) -> (said:
 		trimmed := strings.trim_suffix(strings.trim_suffix(opts.path, ".spz"), ".SPZ")
 		spz_out = fmt.tprintf("%s_cut.spz", trimmed)
 	}
-	if !spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, live = ed.applied, live_clean = ed.clean}) {
-		return strings.clone("It could not be saved: the terminal says why.")
+	if !spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, live = ed.applied, live_clean = ed.clean, marks = eraser_marks(er)}) {
+		return strings.clone("It could not be saved: the terminal says why."), false
 	}
-	return fmt.aprintf("Saved beside the original as %s%s.", filepath.base(spz_out), " and .ply" if scene.is_ply else "")
+	return fmt.aprintf("Saved beside the original as %s%s.", filepath.base(spz_out), " and .ply" if scene.is_ply else ""), true
 }
 
 // The drawn cut's bottom and top at these heights, as near as they may come

@@ -85,6 +85,7 @@ Scene :: struct {
 	grid:       bool,
 	haze:       Haze,
 	cut:        Cut,
+	erase:      Erase,
 	savable:    bool, // something is hidden, so there is something to save
 }
 
@@ -97,6 +98,20 @@ Haze :: struct {
 	largest_max: f32, // the most worth offering
 	highest:     f32, // hidden higher than this over the ground, metres; highest_max: no limit
 	highest_max: f32,
+}
+
+// Click to remove.
+Erase :: struct {
+	on:       bool,
+	possible: bool,
+	selected: int, // splats, lit up
+	deleted:  int, // since the file was opened
+	undo:     bool, // there is a deletion to bring back
+	alike:    f32, // how alike in colour what is selected must be, per cent
+	alike_min: f32,
+	far:      f32, // metres from the click it may reach
+	far_max:  f32,
+	note:     string, // on the last click; "": nothing to say
 }
 
 Cut :: struct {
@@ -131,6 +146,10 @@ Command :: enum {
 	Cut_Whole,
 	Cut_Apply,
 	Cut_Clear,
+	Erase, // on or off
+	Erase_Delete,
+	Erase_Undo,
+	Erase_Clear,
 	Save, // what is not hidden, to a file of its own
 }
 
@@ -145,12 +164,17 @@ Set_Haze :: struct {
 	faintest, largest, highest: f32,
 }
 
+Set_Erase :: struct {
+	alike, far: f32,
+}
+
 Action :: union {
 	Command,
 	Set_Quality,
 	Set_Clips,
 	Set_Cut_Heights,
 	Set_Haze,
+	Set_Erase,
 }
 
 // "2 h 5 min", "4 min", "20 s"

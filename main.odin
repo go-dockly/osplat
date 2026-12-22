@@ -114,9 +114,12 @@ main :: proc() {
 	}
 	delete(src.sh)
 	src.sh = nil
-	delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud) // the GPU has its copy
+	// the GPU has its copy; ours is for click to remove. What was just trained
+	// is not what is in the file, so there is nothing to remove it from
+	defer delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud)
+	shown := src.cloud if opts.path != "" && opts.train < 0 else nil
 
 	if !viewer.app_init(&g, window, src, opts) do os.exit(1)
 	defer viewer.app_destroy()
-	viewer.run(&g, &vw, window, src, opts)
+	viewer.run(&g, &vw, window, shown, src, opts)
 }

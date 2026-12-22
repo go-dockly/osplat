@@ -159,6 +159,10 @@ No new training; seconds of work.
 
 Still slow? Add `--keep 0.5`: the half that shows most stays. Fewer splats is what makes the viewer faster.
 
+### Remove what floats
+
+No new training. `./osplat home.ply`, press `E` (or *Remove by clicking*), click a floater; click again on the same spot if the wall behind it lights up instead. `Backspace` deletes, `Cmd+Z` undoes, `X` saves to `home_cut.ply`. The original is never changed. [Every key](commands.md#keys).
+
 ### Add a video
 
 For places inside the scene that are hazy because too little was filmed.

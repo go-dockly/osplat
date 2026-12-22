@@ -221,3 +221,25 @@ export_drops_what_hangs_free :: proc(t: ^testing.T) {
 	header, _ := export_header("ply\nelement vertex 5\nend_header\n", 1, {clean = {attached = 0.75}})
 	testing.expect(t, header == "ply\ncomment cleaned by osplat: --attached 0.75\nelement vertex 1\nend_header\n", header)
 }
+
+// What was deleted by hand goes, by its place among the splats the load kept
+// (not among the file's), and before the cut applied live.
+@(test)
+deleted_by_hand_goes :: proc(t: ^testing.T) {
+	splats: [6]Packed_Splat
+	for &p, i in splats do p = {pos = {f32(i), 0, 0}, rgba = 255 << 24, rot = {0, 0, 0, 1}, scale = {0.1, 0.1, 0.1, 0}}
+	splats[1].rgba = 5 << 24
+	loaded := []bool{true, true, false, true, true, true}
+	marks := []Marks{{}, {.Deleted}, {.Selected}, {}} // of 0, 3, 4, 5
+	f := Export_Filter{clean = {min_opacity = 0.05}, marks = marks, live = {kind = .Rect, half = {4.5, 1}}}
+	keep, ok := export_select(splats[:], loaded, f)
+	defer delete(keep)
+	testing.expect(t, ok)
+	for want, i in ([6]bool{true, false, false, false, true, false}) do testing.expectf(t, keep[i] == want, "splat %d", i)
+	f.marks = marks[:3]
+	other, same := export_select(splats[:], loaded, f)
+	defer delete(other)
+	testing.expect(t, !same, "marks of another file")
+	header, _ := export_header("ply\nelement vertex 6\nend_header\n", 2, {marks = marks})
+	testing.expect(t, header == "ply\ncomment cleaned by osplat: 1 splats removed by hand\nelement vertex 2\nend_header\n", header)
+}

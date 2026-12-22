@@ -171,7 +171,8 @@ scene :: proc(v: ^ui.View, out: ^Actions) {
 	text("Clean up")
 	haze(s.haze, out)
 	im.Spacing()
-	cut(s, out)
+	erase(s.erase, out)
+	if !s.erase.on do cut(s, out) // one tool at a time
 	if s.savable && !s.cut.drawing {
 		if go_on("Save what is left") do append(out, ui.Command.Save)
 		tip("To a new file beside this one. The original stays as it is.")
@@ -206,6 +207,41 @@ haze :: proc(h: ui.Haze, out: ^Actions) {
 		tip("To the right hides more.")
 	}
 	if changed do append(out, ui.Set_Haze{h.hidden, h.faintest, h.largest, h.highest})
+}
+
+@(private = "file")
+erase :: proc(e: ui.Erase, out: ^Actions) {
+	if !e.possible do return
+	if !e.on {
+		if wide("Remove by clicking...", 1) do append(out, ui.Command.Erase)
+		tip("Click on what floats in the air and delete it.")
+		if e.note != "" do coloured_wrapped(WARN, e.note)
+		return
+	}
+	if e.selected == 0 {
+		wrapped("Click on what should go. Click again on the same spot for what is in front of it.")
+	} else {
+		text(fmt.tprintf("%s splats selected", ui.splat_count(e.selected)))
+		wrapped("Shift-click adds,\nAlt-click takes away.")
+	}
+	alike, far := e.alike, e.far
+	im.SetNextItemWidth(130)
+	changed := im.SliderFloat("how alike", &alike, e.alike_min, 99, "%.0f %%", {.NoInput})
+	tip("The colours it takes. To the left takes more.")
+	im.SetNextItemWidth(130)
+	changed |= im.SliderFloat("how far", &far, e.far_max / 500, e.far_max, "%.2f m", {.Logarithmic, .NoInput})
+	tip("From where you clicked. To the right takes more.")
+	if changed do append(out, ui.Set_Erase{alike, far})
+	if e.note != "" do coloured_wrapped(WARN, e.note)
+	if e.selected > 0 {
+		if go_on("Delete") do append(out, ui.Command.Erase_Delete)
+		tip("Or press Backspace.")
+	}
+	im.BeginDisabled(!e.undo)
+	if wide("Undo", 2) do append(out, ui.Command.Erase_Undo)
+	im.EndDisabled()
+	im.SameLine()
+	if wide("Done", 1) do append(out, ui.Command.Erase)
 }
 
 @(private = "file")
@@ -268,6 +304,13 @@ wrapped :: proc(s: string) {
 	im.PushTextWrapPos()
 	text(s)
 	im.PopTextWrapPos()
+}
+
+@(private = "file")
+coloured_wrapped :: proc(c: im.Vec4, s: string) {
+	im.PushStyleColorVec4(.Text, c)
+	wrapped(s)
+	im.PopStyleColor()
 }
 
 @(private = "file")

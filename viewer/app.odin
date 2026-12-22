@@ -113,12 +113,12 @@ app_has_keyboard :: proc() -> bool {
 
 // Before the frame's input is used: what was asked for last frame, and what
 // the processes said since.
-app_update :: proc(window: glfw.WindowHandle, camera: Camera_Kind, ed: ^Cut_Editor) {
+app_update :: proc(window: glfw.WindowHandle, camera: Camera_Kind, ed: ^Cut_Editor, er: ^Eraser) {
 	if !app.on do return
 	later := len(app.later) // app_do may add to it
-	for i in 0 ..< later do app_do(app.later[i], window, camera, ed, again = true)
+	for i in 0 ..< later do app_do(app.later[i], window, camera, ed, er, again = true)
 	remove_range(&app.later, 0, later)
-	for a in app.actions do app_do(a, window, camera, ed)
+	for a in app.actions do app_do(a, window, camera, ed, er)
 	clear(&app.actions)
 	if ed.said != "" {
 		app_say(ed.said)
@@ -137,7 +137,7 @@ app_say :: proc(s: string) {
 }
 
 @(private = "file")
-app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed: ^Cut_Editor, again := false) {
+app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed: ^Cut_Editor, er: ^Eraser, again := false) {
 	switch v in a {
 	case ui.Set_Quality:
 		app.start.quality = ui.Quality(v)
@@ -151,6 +151,8 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed:
 		h.hidden, h.faintest, h.largest, h.highest = v.hidden, v.faintest, v.largest, v.highest
 		ed.clean = {min_opacity = h.faintest, max_size = h.largest, below = app.ground + h.highest, capped = h.highest < h.highest_max} if h.hidden else {}
 		ed.changed = true
+	case ui.Set_Erase:
+		eraser_set(er, v.alike, v.far, ed.applied, ed.clean)
 	case ui.Command:
 		// a cut is drawn from above, the tour flies the other camera: go
 		// there first, and ask again next frame
@@ -192,6 +194,10 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed:
 			input.apply = true
 			if ed.selecting do input.select = true // drawn and hidden: done drawing
 		case .Cut_Clear:  ed.sel, ed.applied, ed.selecting, ed.changed = {}, {}, false, true
+		case .Erase:        input.erase = true
+		case .Erase_Delete: eraser_delete(er, ed.applied, ed.clean)
+		case .Erase_Undo:   eraser_undo(er)
+		case .Erase_Clear:  eraser_clear(er)
 		case .Save:
 			// the window stands still while it writes, so say so a frame before
 			if again {
@@ -408,7 +414,7 @@ app_opening :: proc(window: glfw.WindowHandle) {
 // ---- the frame
 
 // The interface for this frame, into app.mesh.
-app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options, camera: Camera_Kind, touring: bool, ed: Cut_Editor, dt: f32) {
+app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options, camera: Camera_Kind, touring: bool, ed: Cut_Editor, er: Eraser, dt: f32) {
 	if !app.on do return
 	render.mesh_clear(&app.mesh)
 	if app.hidden do return
@@ -416,9 +422,13 @@ app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene:
 	v := ui.View{screen = app.screen, notice = app.notice, start = app.start, work = app.work}
 	if app.screen == .Scene {
 		v.scene = {
-			name = filepath.base(opts.path), splats = int(vw.splats.count), touring = touring,
+			name = filepath.base(opts.path), splats = int(vw.splats.count) - er.deleted, touring = touring,
 			has_colour = vw.project.sh_degree > 0, colour = vw.project.sh_on, above = camera == .Game, grid = input.grid,
-			haze = app.haze, savable = ed.applied.kind != .None || app.haze.hidden,
+			haze = app.haze, savable = ed.applied.kind != .None || app.haze.hidden || er.deleted > 0,
+			erase = {
+				on = er.on, possible = er.cloud != nil, selected = er.selected, deleted = er.deleted, undo = len(er.undo) > 0,
+				alike = eraser_alike(er), alike_min = 100 * (1 - ERASE_UNLIKE_MAX), far = er.far, far_max = er.far_max, note = er.note,
+			},
 			cut = {
 				drawing = ed.selecting, ellipse = ed.shape == .Ellipse, drawn = ed.sel.kind != .None && (ed.selecting || ed.sel != opts.cut), // a --cut is in the file shown already
 				applied = ed.applied.kind != .None, current = ed.sel == ed.applied, whole = ed.sel.contain,

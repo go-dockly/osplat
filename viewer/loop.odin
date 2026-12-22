@@ -16,7 +16,8 @@ import "../gpu"
 import "../progress"
 import "../render"
 
-run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options) {
+// cloud: the splats shown, for click to remove; nil if they are not opts.path's.
+run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu.Packed_Splat, scene: Scene, opts: Options) {
 	mode := opts.draw
 	art_px := art_px_of(opts)
 
@@ -41,6 +42,8 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 	camera := opts.camera
 	sorted_view: cpu.Game_Sorted // the view the cached splats were sorted for
 	ed := cut_editor_init(opts, scene)
+	er := eraser_init(cloud, extent)
+	defer eraser_destroy(&er)
 	sw := sweep_init(opts)
 	defer sweep_destroy(&sw)
 	fs := frame_stats_init()
@@ -61,7 +64,12 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		free_all(context.temp_allocator)
 		if app_idle(vw) do glfw.WaitEventsTimeout(0.1)
 		else do glfw.PollEvents()
-		app_update(window, camera, &ed)
+		app_update(window, camera, &ed, &er)
+		if er.unsaved && !er.warned && glfw.WindowShouldClose(window) {
+			glfw.SetWindowShouldClose(window, false)
+			er.warned = true
+			eraser_say(&er, "What you deleted is not saved. Save it, or close again to lose it.")
+		}
 
 		// ---- timing: wall clock between frame starts, as sandtable's bench ----
 		now := time.tick_now()
@@ -82,10 +90,28 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		// on a panel the mouse is the interface's
 		scene_mouse := !app_has_mouse()
 		left := scene_mouse && glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
+		input_moved({f32(cx), f32(cy)})
+		if input.erase {
+			input.erase = false
+			if camera != .Orbit do input.switch_camera = true
+			eraser_switch(&er, !er.on)
+			tour.on &&= !er.on
+		}
+		if er.on && (input.tour || input.switch_camera && camera == .Orbit) do eraser_switch(&er, false)
+		if input.escape {
+			input.escape = false
+			if er.on && er.selected > 0 do eraser_clear(&er)
+			else if er.on do eraser_switch(&er, false)
+			else if !app.making.running do glfw.SetWindowShouldClose(window, true) // a slip of the finger does not stop hours of work: that has a button
+		}
+		if er.on && camera == .Orbit do eraser_keys(&er, ed.applied, ed.clean)
+		input.undo = false
 		switch camera {
 		case .Orbit:
-			user_moved := (left && (dx != 0 || dy != 0)) || input.scroll_y != 0
-			if left do cpu.orbit_drag(&cam, dx, dy)
+			// while removing, what may still be a click does not turn the camera
+			turning := left && (!er.on || input.dragged)
+			user_moved := (turning && (dx != 0 || dy != 0)) || input.scroll_y != 0
+			if turning do cpu.orbit_drag(&cam, dx, dy)
 			if input.scroll_y != 0 do cpu.orbit_zoom(&cam, input.scroll_y)
 			if input.tour {
 				if tour.on {
@@ -123,7 +149,12 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		}
 		if input.export {
 			delete(ed.said)
-			ed.said = cut_editor_export(ed, opts, scene)
+			saved: bool
+			ed.said, saved = cut_editor_export(ed, opts, scene, er)
+			if saved {
+				er.unsaved = false
+				eraser_say(&er, "")
+			}
 		}
 		if input.tour && camera != .Orbit do fmt.println("tour: T flies the orbit camera (V)")
 		input.tour = false
@@ -162,7 +193,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		// ---- readout ------------------------------------------------------
 		if time.tick_diff(last_readout, now) >= READOUT_EVERY {
 			last_readout = now
-			if !app.on do glfw.SetWindowTitle(window, window_title(g, vw, &fs, mode, camera, game, art_px, ed))
+			if !app.on do glfw.SetWindowTitle(window, window_title(g, vw, &fs, mode, camera, game, art_px, ed, er))
 		}
 
 		// ---- frame --------------------------------------------------------
@@ -199,6 +230,13 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		}
 		// what is hidden live is hidden from both cameras
 		pcam.cut, pcam.clean = ed.applied, ed.clean
+		if click, clicked := input.click.?; clicked {
+			input.click = nil
+			if er.on && camera == .Orbit do eraser_click(&er, pcam, click.at * pcam.screen / points, click.shift, click.alt)
+		}
+		if vw.project.pipeline != nil && eraser_sync(g, &vw.project, &er) && camera == .Game {
+			sorted_view, resort = {}, true // what is deleted leaves the sorted splats
+		}
 		vw.timer.record = time.tick_diff(start, now) > WARM_UP
 		if camera == .Game && vw.timer.record {
 			fs.game_frames += 1
@@ -224,7 +262,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 		}
 		render.timer_begin_frame(&vw.timer)
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
-		app_frame(g, vw, window, scene, opts, camera, tour.on, ed, dt)
+		app_frame(g, vw, window, scene, opts, camera, tour.on, ed, er, dt)
 		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, scaled = scaled, points = points, resort = resort}
 		result := render_frame(g, vw, frame, window, sharp)
 		frame_stats_record(&fs, result, start, &sw)

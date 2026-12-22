@@ -55,13 +55,16 @@ Cull :: enum {
 	Off_Screen, // the quad does not touch the target
 	Cut,        // outside the cut (cpu/cut.odin)
 	Clean,      // too faint, too large or too high (cpu/prune.odin)
+	Deleted,    // by hand (cpu/pick.odin)
 }
 
 // cull_off_screen false: the reproject pass (render/project.odin), which refreshes
 // splats already chosen and keeps them whether or not they reach the view.
-project_splat :: proc(p: Packed_Splat, cam: Project_Camera, cull_off_screen := true) -> (out: Projected, cull: Cull) {
+project_splat :: proc(p: Packed_Splat, cam: Project_Camera, cull_off_screen := true, marks: Marks = {}) -> (out: Projected, cull: Cull) {
+	if .Deleted in marks do return out, .Deleted
 	if !inside_cut_splat(cam.cut, p) do return out, .Cut
 	if clean_drops(cam.clean, p) do return out, .Clean
+	rgba := lit(p.rgba) if .Selected in marks else p.rgba
 	mean := [4]f32{p.pos.x, p.pos.y, p.pos.z, 1}
 	tv := cam.view * mean
 	clip := cam.proj * tv
@@ -107,7 +110,7 @@ project_splat :: proc(p: Packed_Splat, cam: Project_Camera, cull_off_screen := t
 		disc := max(0, mid * mid - det)
 		radius = clamp(3 * math.sqrt(mid + math.sqrt(disc)), 0.5, 1024)
 	case .Brush:
-		radius = f32(footprint_brush(f64(c00), f64(c11), f64(p.rgba >> 24) / 255))
+		radius = f32(footprint_brush(f64(c00), f64(c11), f64(rgba >> 24) / 255))
 	}
 
 	out.ndc = {clip.x / clip.w, clip.y / clip.w}
@@ -119,7 +122,7 @@ project_splat :: proc(p: Packed_Splat, cam: Project_Camera, cull_off_screen := t
 	if cull_off_screen && (abs(px.x) - radius > reach.x || abs(px.y) - radius > reach.y) do return out, .Off_Screen
 
 	out.radius = radius
-	out.rgba = p.rgba
+	out.rgba = rgba
 	out.depth = depth
 	return out, .Visible
 }

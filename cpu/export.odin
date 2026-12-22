@@ -23,7 +23,7 @@ import "core:strings"
 import "core:time"
 
 // What the viewer kept: the load's --cut, --crop and --keep, in that order,
-// then the cut applied live in the window (Enter).
+// then what was deleted by hand and the cut applied live in the window (Enter).
 Export_Filter :: struct {
 	cut:  Cut,
 	crop: [][2]f32, // at least 3 points; nil: none
@@ -31,13 +31,15 @@ Export_Filter :: struct {
 	live: Cut,
 	live_clean: Clean, // the floaters hidden live, with it
 	clean: Clean,   // --min-opacity, --max-size, --below: after the crop, before keep
+	marks: []Marks, // of the splats the load kept, in their order: the deleted go (cpu/pick.odin); nil: none
 }
 
 // Which splats an export keeps: `loaded[i]` says whether the loader kept
-// splat i (its packed form is splats[i]). Returns a mask in `allocator`.
-export_select :: proc(splats: []Packed_Splat, loaded: []bool, f: Export_Filter, allocator := context.allocator) -> []bool {
+// splat i (its packed form is splats[i]). Returns a mask in `allocator`; ok is
+// false if f.marks are not those of this file's splats.
+export_select :: proc(splats: []Packed_Splat, loaded: []bool, f: Export_Filter, allocator := context.allocator) -> (keep: []bool, ok: bool) #optional_ok {
 	n := len(splats)
-	keep := make([]bool, n, allocator)
+	keep = make([]bool, n, allocator)
 	tried := make([dynamic]int, 0, n, context.temp_allocator)
 	for p, i in splats {
 		if !loaded[i] do continue
@@ -55,9 +57,17 @@ export_select :: proc(splats: []Packed_Splat, loaded: []bool, f: Export_Filter, 
 	} else {
 		for c in cand do keep[c] = true
 	}
+	if f.marks != nil {
+		k := 0
+		for &v in keep do if v {
+			if k < len(f.marks) && .Deleted in f.marks[k] do v = false
+			k += 1
+		}
+		if k != len(f.marks) do return keep, false
+	}
 	if f.live.kind != .None do for p, i in splats do if keep[i] && !inside_cut_splat(f.live, p) do keep[i] = false
 	if clean_active(f.live_clean) do for p, i in splats do if clean_drops(f.live_clean, p) do keep[i] = false
-	return keep
+	return keep, true
 }
 
 Export_Info :: struct {
@@ -99,8 +109,9 @@ export_ply :: proc(src, dst: string, filter: Export_Filter) -> (info: Export_Inf
 			packed[first + i], loaded[first + i] = p, drop == .Kept
 		}
 	}
-	keep := export_select(packed, loaded, filter)
+	keep, same := export_select(packed, loaded, filter)
 	defer delete(keep)
+	if !same do return info, "the file has changed since it was opened"
 	for k in keep do if k do info.kept += 1
 
 	header, herr := export_header(string(head[:h.data_offset]), info.kept, filter)
@@ -153,6 +164,9 @@ export_header :: proc(src_header: string, count: int, f: Export_Filter) -> (stri
 				if c.capped do fmt.sbprintf(&b, "comment cleaned by osplat: --below %g\n", c.below)
 				if c.attached > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: --attached %g\n", c.attached)
 			}
+			by_hand := 0
+			for m in f.marks do if .Deleted in m do by_hand += 1
+			if by_hand > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: %d splats removed by hand\n", by_hand)
 			if f.keep > 0 && f.keep < 1 do fmt.sbprintf(&b, "comment pruned by osplat: --keep %g\n", f.keep)
 			fmt.sbprintf(&b, "element vertex %d\n", count)
 			found = true

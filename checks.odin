@@ -168,6 +168,11 @@ run_checks :: proc(g: ^gpu.Device, vw: ^viewer.Viewer, src: Source, opts: Option
 		faint_cam, large_cam, high_cam := cams[0], cams[0], cams[0]
 		high_cam.clean = {below = src.info.center.y, capped = true}
 		faint_cam.clean.min_opacity, large_cam.clean.max_size = cpu.clean_medians(src.cloud)
+		// what a click selected and deleted (cpu/pick.odin), with the view's colour where there is one
+		marks := make([]cpu.Marks, len(src.cloud))
+		defer delete(marks)
+		for &m, i in marks do m = {.Deleted} if i % 7 == 0 else {.Selected, .Before} if i % 5 == 0 else {}
+		check.done("view projection marks", render.project_check(g, &vw.project, src.cloud, {cams[0], cams[1], at}, {"marks", "marks in", "marks top"}, src.sh if vw.splats.sh_degree > 0 else nil, marks))
 		check.done("view projection clean", render.project_check(g, &vw.project, src.cloud, {faint_cam, large_cam, high_cam}, {"faint", "large", "high"}))
 	}
 	// the reproject kernel; the game's tiles are drawn from what it leaves

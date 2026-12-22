@@ -48,9 +48,25 @@ It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandta
 | `P` | draw mode: tiles, Gaussians, points, none |
 | `C`, `G`, `R` | crisp, grid, reset |
 | `F1` | hides the interface, in a build with [one](gui.md) |
+| `E` | click to remove, below on/off (orbit cam) |
+| `X` | saves what is left to `NAME_cut` |
 | `Esc`, `Q` | quit |
 
 Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°.
+
+**Click to remove** (`E`, orbit cam only; a drag still turns it):
+
+| | Does |
+|---|---|
+| click | selects what gives that spot most of its colour, & what hangs together with it |
+| again on the same spot | what is in front of it: haze before a wall |
+| `Shift` + click, `Alt` + click | adds, takes away |
+| `Left`, `Right` | how alike in colour |
+| `Up`, `Down` | how far it reaches |
+| `Backspace` | deletes |
+| `Cmd+Z`, `Ctrl+Z` | the last deletion back |
+| `X` | saves what is left to a new file |
+| `Esc` | clears the selection, then leaves |
 
 **Drawing a cut** (game cam only, so `V` first):
 

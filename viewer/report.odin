@@ -105,7 +105,7 @@ frame_stats_record :: proc(fs: ^Frame_Stats, result: Frame_Result, start: time.T
 
 // The window title: the last half second's frame times and GPU times per
 // pass (both windows start again), the camera and the cut, the counts.
-window_title :: proc(g: ^gpu.Device, vw: ^Viewer, fs: ^Frame_Stats, mode: Draw_Mode, camera: Camera_Kind, game: cpu.Game, art_px: [2]f32, ed: Cut_Editor) -> cstring {
+window_title :: proc(g: ^gpu.Device, vw: ^Viewer, fs: ^Frame_Stats, mode: Draw_Mode, camera: Camera_Kind, game: cpu.Game, art_px: [2]f32, ed: Cut_Editor, er: Eraser) -> cstring {
 	s := cpu.rolling_summary(&fs.recent)
 	cpu.rolling_clear(&fs.recent)
 	gpu_parts := make([dynamic]string, context.temp_allocator)
@@ -116,6 +116,7 @@ window_title :: proc(g: ^gpu.Device, vw: ^Viewer, fs: ^Frame_Stats, mode: Draw_M
 	}
 	cam_part := fmt.tprintf("orbit SH %d", vw.project.sh_degree) if vw.project.sh_on else "orbit"
 	if camera == .Game do cam_part = fmt.tprintf("game az %.0f h %.3g, %dx%d px%s", game.azimuth, game.view_height, i32(art_px.x), i32(art_px.y), cut_editor_status(ed))
+	cam_part = fmt.tprintf("%s%s", cam_part, eraser_status(er))
 	return fmt.ctprintf(
 		"osplat  %.0f fps  %.2f ms  p95 %.2f  |  %s  %v%s  |  gpu ms: %s  |  %.1f M pairs  |  %.2f of %.2f M %s  |  %dx%d %v  %v  |  %d errors",
 		s.mean_fps, s.mean_ms, s.p95_ms, cam_part, mode, " crisp" if input.crisp && mode == .Gaussians else "", strings.join(gpu_parts[:], "  ", context.temp_allocator),

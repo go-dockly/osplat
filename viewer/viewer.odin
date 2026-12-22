@@ -97,8 +97,20 @@ Input :: struct {
 	crisp:    bool, // C toggles it
 	tour:     bool, // T: the tour on or off
 	sh:       bool, // H: the view-dependent colour on or off
+	erase:    bool, // E: click to remove, on or off
+	undo:     bool, // Cmd+Z, Ctrl+Z: its last deletion back
+	escape:   bool, // Esc: clears its selection, leaves it, else quits
+	click:    Maybe(Click), // the left button, down and up on one spot of the scene
+	pressed:  bool,   // it is down, since
+	press_at: [2]f32, // here
+	dragged:  bool,   // and the mouse has moved: no click any more
 }
 input := Input{grid = true}
+
+Click :: struct {
+	at:         [2]f32, // points
+	shift, alt: bool,
+}
 
 // The key, scroll and resize callbacks, into `input`.
 install_input :: proc(window: glfw.WindowHandle) {
@@ -106,6 +118,17 @@ install_input :: proc(window: glfw.WindowHandle) {
 	glfw.SetMouseButtonCallback(window, proc "c" (w: glfw.WindowHandle, button, action, mods: i32) {
 		context = runtime.default_context()
 		app_mouse_button(int(button), action == glfw.PRESS)
+		// from the events: a tap on a trackpad can be shorter than a frame
+		if button != glfw.MOUSE_BUTTON_LEFT do return
+		x, y := glfw.GetCursorPos(w)
+		at := [2]f32{f32(x), f32(y)}
+		if action == glfw.PRESS {
+			input.pressed, input.dragged, input.press_at = !app_has_mouse(), false, at
+		} else {
+			input_moved(at)
+			if input.pressed && !input.dragged do input.click = Click{input.press_at, mods & glfw.MOD_SHIFT != 0, mods & glfw.MOD_ALT != 0}
+			input.pressed = false
+		}
 	})
 	glfw.SetScrollCallback(window, proc "c" (w: glfw.WindowHandle, dx, dy: f64) {
 		context = runtime.default_context()
@@ -125,8 +148,18 @@ install_input :: proc(window: glfw.WindowHandle) {
 			return
 		}
 		if action != glfw.PRESS do return
+		if mods & (glfw.MOD_SUPER | glfw.MOD_CONTROL) != 0 {
+			// by what is printed on the key: a German Z is where the American Y is
+			name := glfw.GetKeyName(key, scancode)
+			if name == "z" || name == "" && key == glfw.KEY_Z do input.undo = true
+			return
+		}
 		switch key {
-		case glfw.KEY_ESCAPE, glfw.KEY_Q:
+		case glfw.KEY_ESCAPE:
+			input.escape = true
+		case glfw.KEY_E:
+			input.erase = true
+		case glfw.KEY_Q:
 			// a slip of the finger does not stop hours of work: that has a button
 			if !app.making.running do glfw.SetWindowShouldClose(w, true)
 		case glfw.KEY_F1:
@@ -163,6 +196,12 @@ install_input :: proc(window: glfw.WindowHandle) {
 			input.turn_steps += 1
 		}
 	})
+}
+
+// The mouse is here now: past CLICK_SLOP from where the button went down it is a drag.
+input_moved :: proc(at: [2]f32) {
+	d := at - input.press_at
+	if input.pressed && max(abs(d.x), abs(d.y)) > CLICK_SLOP do input.dragged = true
 }
 
 // The passes the viewer draws with, made once a cloud is on the GPU; the

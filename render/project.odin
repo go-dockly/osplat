@@ -59,7 +59,7 @@ struct Params {
 	max_size: f32,
 	below: f32,       // nothing over this y, if capped
 	capped: u32,
-	_p0: u32,
+	marked: u32,      // 1: some splat is selected or deleted by hand
 }
 
 struct Projected {
@@ -99,6 +99,18 @@ struct Splat_Sh {
 	rest: array<u32, 12>, // unpack4x8snorm, rest[3 k + c]
 }
 @group(0) @binding(9) var<storage, read> sh: array<Splat_Sh>;
+// cpu.Marks, a byte a splat: 1 selected, 2 deleted
+@group(0) @binding(10) var<storage, read> marks: array<u32>;
+
+fn mark_of(i: u32) -> u32 {
+	if (P.marked == 0u) { return 0u; }
+	return (marks[i >> 2u] >> (8u * (i & 3u))) & 3u;
+}
+
+// cpu.lit
+fn lit(rgba: u32) -> u32 {
+	return pack4x8unorm(mix(unpack4x8unorm(rgba), vec4<f32>(1.0, 0.1, 0.75, 1.0), vec4<f32>(0.75, 0.75, 0.75, 0.3)));
+}
 
 // cpu.splat_sh_seen: splat i's colour from this camera, its opacity as it was
 fn seen(i: u32, rgba: u32) -> u32 {
@@ -152,9 +164,12 @@ fn cut_measure(p: vec2<f32>) -> f32 {
 	return sqrt(dot(q, q));
 }
 
-fn project_one(s: Splat, cull_screen: bool) -> Result {
+fn project_one(s: Splat, mark: u32, cull_screen: bool) -> Result {
 	var r: Result;
 	r.visible = false;
+	if ((mark & 2u) != 0u) { return r; }
+	var rgba = s.rgba;
+	if ((mark & 1u) != 0u) { rgba = lit(rgba); }
 	if (P.cut_kind != 0u) {
 		if (cut_measure(vec2<f32>(s.pos[0], s.pos[2])) > 1.0) { return r; }
 		if (P.cut_heights != 0u && (s.pos[1] < P.cut_y.x || s.pos[1] > P.cut_y.y)) { return r; }
@@ -236,7 +251,7 @@ fn project_one(s: Splat, cull_screen: bool) -> Result {
 		radius = clamp(3.0 * sqrt(mid + sqrt(disc)), 0.5, 1024.0);
 	} else {
 		// cpu.footprint_brush (--footprint brush, 0071)
-		let o = f32(s.rgba >> 24u) / 255.0;
+		let o = f32(rgba >> 24u) / 255.0;
 		radius = 0.0;
 		if (o * 255.0 > 1.0) { radius = sqrt(2.0 * log(255.0 * o) * max(c00, c11)); }
 	}
@@ -248,7 +263,7 @@ fn project_one(s: Splat, cull_screen: bool) -> Result {
 	if (cull_screen && (px.x - radius > reach.x || px.y - radius > reach.y)) { return r; }
 
 	r.visible = true;
-	r.p = Projected(ndc, c11 * inv, -c01 * inv, c00 * inv, radius, s.rgba, depth);
+	r.p = Projected(ndc, c11 * inv, -c01 * inv, c00 * inv, radius, rgba, depth);
 	r.tz = tz;
 	return r;
 }
@@ -281,12 +296,13 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 	// 2D dispatch: more than 65,535 groups of 256 would be over 16.7 M splats
 	let i = gid.x + gid.y * nwg.x * WG;
 	if (i >= P.count) { return; }
-	let r = project_one(splats[i], true);
+	let mark = mark_of(i);
+	let r = project_one(splats[i], mark, true);
 	if (!r.visible) { return; }
 
 	let slot = atomicAdd(&args.instance_count, 1u);
 	projected[slot] = r.p;
-	if (P.sh_degree != 0u) { projected[slot].rgba = seen(i, r.p.rgba); }
+	if (P.sh_degree != 0u && mark == 0u) { projected[slot].rgba = seen(i, r.p.rgba); }
 	// cpu.depth_key: 16 bits, log scale between the planes, far first
 	let dk = clamp(-r.tz, P.near, P.far);
 	let tk = log(dk / P.near) / log(P.far / P.near);
@@ -317,10 +333,11 @@ fn reproject_args() {
 fn reproject(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
 	let j = gid.x + gid.y * nwg.x * WG;
 	if (j >= atomicLoad(&args.instance_count)) { return; }
-	let r = project_one(splats[src[j]], false);
+	let mark = mark_of(src[j]);
+	let r = project_one(splats[src[j]], mark, false);
 	if (r.visible) {
 		projected[j] = r.p;
-		if (P.sh_degree != 0u) { projected[j].rgba = seen(src[j], r.p.rgba); }
+		if (P.sh_degree != 0u && mark == 0u) { projected[j].rgba = seen(src[j], r.p.rgba); }
 		rects[j] = tile_rect_of(r.p);
 	} else {
 		projected[j] = Projected(vec2<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0u, 0.0);
@@ -351,7 +368,7 @@ Project_Params :: struct {
 	max_size:      f32,
 	below:         f32,
 	capped:        u32,
-	_pad:          u32,
+	marked:        u32,
 }
 #assert(size_of(Project_Params) == 240)
 
@@ -364,6 +381,8 @@ Project :: struct {
 	values:    wgpu.Buffer,
 	src:       wgpu.Buffer,
 	rects:     wgpu.Buffer, // per slot, the tiles it touches (see the shader)
+	marks:     wgpu.Buffer, // cpu.Marks a splat, padded to whole words
+	marked:    bool,        // any of them set (project_set_marks)
 	args:      wgpu.Buffer, // drawIndirect arguments: 4 vertices, `visible` instances; reset with each project pass
 	dispatch:  wgpu.Buffer, // the reproject kernel's indirect workgroup counts
 	module:    wgpu.ShaderModule,
@@ -396,6 +415,7 @@ project_init :: proc(g: ^gpu.Device, s: ^Splats) -> (p: Project, ok: bool) {
 	p.values = wgpu.DeviceCreateBuffer(g.device, &{label = "values", usage = {.Storage, .CopySrc}, size = n * 4})
 	p.src = wgpu.DeviceCreateBuffer(g.device, &{label = "src", usage = {.Storage, .CopySrc}, size = n * 4})
 	p.rects = wgpu.DeviceCreateBuffer(g.device, &{label = "tile rects", usage = {.Storage}, size = n * 8})
+	p.marks = wgpu.DeviceCreateBuffer(g.device, &{label = "marks", usage = {.Storage, .CopyDst}, size = marks_bytes(p.count)})
 	p.args = wgpu.DeviceCreateBuffer(g.device, &{label = "draw args", usage = {.Storage, .Indirect, .CopySrc, .CopyDst}, size = 16})
 	p.dispatch = wgpu.DeviceCreateBuffer(g.device, &{label = "reproject dispatch", usage = {.Storage, .Indirect}, size = 16})
 
@@ -409,9 +429,9 @@ project_init :: proc(g: ^gpu.Device, s: ^Splats) -> (p: Project, ok: bool) {
 	storage :: proc(binding: u32, read_only := false) -> wgpu.BindGroupLayoutEntry {
 		return {binding = binding, visibility = {.Compute}, buffer = {type = .ReadOnlyStorage if read_only else .Storage}}
 	}
-	layout_entries := [9]wgpu.BindGroupLayoutEntry{
+	layout_entries := [10]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Compute}, buffer = {type = .Uniform}},
-		storage(1, true), storage(2), storage(3), storage(4), storage(5), storage(6), storage(8), storage(9, true),
+		storage(1, true), storage(2), storage(3), storage(4), storage(5), storage(6), storage(8), storage(9, true), storage(10, true),
 	}
 	p.layout = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "project", entryCount = len(layout_entries), entries = &layout_entries[0]})
 	p.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "project", bindGroupLayoutCount = 1, bindGroupLayouts = &p.layout})
@@ -428,7 +448,7 @@ project_init :: proc(g: ^gpu.Device, s: ^Splats) -> (p: Project, ok: bool) {
 		fmt.eprintln("project: no pipeline (the error is printed above)")
 		return p, false
 	}
-	entries := [9]wgpu.BindGroupEntry{
+	entries := [10]wgpu.BindGroupEntry{
 		{binding = 0, buffer = p.params, size = size_of(Project_Params)},
 		{binding = 1, buffer = s.buffer, size = s.bytes},
 		{binding = 2, buffer = p.projected, size = n * size_of(cpu.Projected)},
@@ -438,6 +458,7 @@ project_init :: proc(g: ^gpu.Device, s: ^Splats) -> (p: Project, ok: bool) {
 		{binding = 6, buffer = p.args, size = 16},
 		{binding = 8, buffer = p.rects, size = n * 8},
 		{binding = 9, buffer = s.sh, size = s.sh_bytes},
+		{binding = 10, buffer = p.marks, size = marks_bytes(p.count)},
 	}
 	p.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "project", layout = p.layout, entryCount = len(entries), entries = &entries[0]})
 	args_bind := [2]wgpu.BindGroupEntry{
@@ -474,6 +495,7 @@ project_set_camera :: proc(g: ^gpu.Device, p: ^Project, cam: cpu.Project_Camera,
 		max_size  = cam.clean.max_size,
 		below     = cam.clean.below,
 		capped    = u32(cam.clean.capped),
+		marked    = u32(p.marked),
 	}
 	params.cut_u, params.cut_v = cpu.cut_axes(cam.cut.angle)
 	wgpu.QueueWriteBuffer(g.queue, p.params, 0, &params, size_of(params))
@@ -482,6 +504,26 @@ project_set_camera :: proc(g: ^gpu.Device, p: ^Project, cam: cpu.Project_Camera,
 	// Queue writes land before the next submit, so this resets every frame.
 	zero := [4]u32{4, 0, 0, 0}
 	wgpu.QueueWriteBuffer(g.queue, p.args, 0, &zero, size_of(zero))
+}
+
+@(private = "file")
+marks_bytes :: proc(count: u32) -> u64 {
+	return (u64(count) + 3) &~ 3
+}
+
+// What is selected and deleted by hand, from the next project pass on; nil:
+// nothing. One of cpu.Marks a splat.
+project_set_marks :: proc(g: ^gpu.Device, p: ^Project, marks: []cpu.Marks) {
+	p.marked = marks != nil
+	if marks == nil do return
+	assert(len(marks) == int(p.count))
+	whole := len(marks) &~ 3
+	if whole > 0 do wgpu.QueueWriteBuffer(g.queue, p.marks, 0, raw_data(marks), uint(whole))
+	if whole < len(marks) { // a write is whole words
+		last: [4]cpu.Marks
+		copy(last[:], marks[whole:])
+		wgpu.QueueWriteBuffer(g.queue, p.marks, u64(whole), &last, 4)
+	}
 }
 
 // Where the visible count sits in `args`.
@@ -525,7 +567,7 @@ project_destroy :: proc(p: ^Project) {
 	if p.pl != nil do wgpu.PipelineLayoutRelease(p.pl)
 	if p.layout != nil do wgpu.BindGroupLayoutRelease(p.layout)
 	if p.module != nil do wgpu.ShaderModuleRelease(p.module)
-	for b in ([]wgpu.Buffer{p.params, p.projected, p.keys, p.values, p.src, p.rects, p.args, p.dispatch}) {
+	for b in ([]wgpu.Buffer{p.params, p.projected, p.keys, p.values, p.src, p.rects, p.marks, p.args, p.dispatch}) {
 		if b != nil {
 			wgpu.BufferDestroy(b)
 			wgpu.BufferRelease(b)
@@ -542,7 +584,10 @@ project_destroy :: proc(p: ^Project) {
 
 CHECK_SAMPLE :: 65536 // projected splats compared per camera
 
-project_check :: proc(g: ^gpu.Device, p: ^Project, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string, sh: []cpu.Splat_Sh = nil) -> (all_ok: bool) {
+project_check :: proc(g: ^gpu.Device, p: ^Project, cloud: []cpu.Packed_Splat, cams: []cpu.Project_Camera, names: []string, sh: []cpu.Splat_Sh = nil, marks: []cpu.Marks = nil) -> (all_ok: bool) {
+	project_set_marks(g, p, marks)
+	defer project_set_marks(g, p, nil)
+	mark :: proc(marks: []cpu.Marks, i: int) -> cpu.Marks {return marks[i] if marks != nil else {}}
 	// sh: the view-dependent colour too, else the base colour, exactly
 	was_on := p.sh_on
 	p.sh_on = sh != nil
@@ -586,7 +631,7 @@ project_check :: proc(g: ^gpu.Device, p: ^Project, cloud: []cpu.Packed_Splat, ca
 		keys := ([^]u32)(&bytes[16 + k * size_of(cpu.Projected) + k * 4])[:n]
 
 		cpu_visible := 0
-		for s in cloud do if _, c := cpu.project_splat(s, cam); c == .Visible do cpu_visible += 1
+		for s, i in cloud do if _, c := cpu.project_splat(s, cam, marks = mark(marks, i)); c == .Visible do cpu_visible += 1
 
 		e: struct {
 			ndc, depth, radius, conic: f64, // max abs (ndc, depth) and relative (radius, conic) errors
@@ -598,7 +643,9 @@ project_check :: proc(g: ^gpu.Device, p: ^Project, cloud: []cpu.Packed_Splat, ca
 				continue
 			}
 			s := cloud[src[i]]
-			want, c := cpu.project_splat(s, cam)
+			m := mark(marks, int(src[i]))
+			want, c := cpu.project_splat(s, cam, marks = m)
+			if c == .Deleted do e.rgba += 1
 			if c != .Visible {
 				e.culled += 1 // on the edge of a cull test: the GPU's rounding kept it
 				continue
@@ -612,7 +659,10 @@ project_check :: proc(g: ^gpu.Device, p: ^Project, cloud: []cpu.Packed_Splat, ca
 			cr: f64
 			for j in 0 ..< 3 do cr = max(cr, f64(abs(w.conic[j] - want.conic[j]) / cn))
 			e.conic = max(e.conic, cr)
-			if p.sh_on && !cam.ortho {
+			if .Selected in m {
+				// mixed in f32 on both sides: a step apart is the same
+				for ch in 0 ..< 4 do if abs(i32(w.rgba >> u32(8 * ch) & 255) - i32(want.rgba >> u32(8 * ch) & 255)) > 1 do e.rgba += 1
+			} else if p.sh_on && !cam.ortho {
 				c := cpu.splat_sh_seen(sh[src[i]], int(p.sh_degree), s.pos, cpu.camera_eye(cam.view))
 				bad := w.rgba >> 24 != want.rgba >> 24
 				for ch in 0 ..< 3 do if abs(f64(w.rgba >> u32(8 * ch) & 255) - 255 * min(c[ch], 1)) > 0.6 do bad = true // the rounding's half, and f32's

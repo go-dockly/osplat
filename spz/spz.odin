@@ -121,8 +121,9 @@ export_spz :: proc(src, dst: string, filter: cpu.Export_Filter) -> (kept, total:
 		p, drop := cpu.pack_splat(r)
 		packed[i], loaded[i] = p, drop == .Kept
 	}
-	keep := cpu.export_select(packed, loaded, filter)
+	keep, same := cpu.export_select(packed, loaded, filter)
 	defer delete(keep)
+	if !same do return 0, total, "the file has changed since it was opened"
 
 	out := cloud // the same arrays, compacted in place
 	for i in 0 ..< total {
