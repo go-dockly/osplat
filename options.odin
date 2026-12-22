@@ -9,44 +9,15 @@ import "core:strings"
 import "cpu"
 import "render"
 import "train"
-
-// What the render pass draws of the splats. Comparing frame times between
-// the modes measures the draw when the GPU's own render-pass timestamps
-// cannot be trusted (see render/project.odin, on_timer_mapped).
-Draw_Mode :: enum {
-	Tiles,     // the compute tile rasteriser (render/tiles.odin), soft only
-	Gaussians, // the hardware draw: one quad per visible splat
-	Points,    // one point per splat, all of them (the step 2 stand-in)
-	None,      // project only
-}
-
-Camera_Kind :: enum {
-	Orbit, // sandtable's free camera, perspective, at the window's size
-	Game,  // sandtable's game camera, orthographic, at the art target's size
-}
+import "viewer"
 
 Options :: struct {
+	using view_opts: viewer.Options, // what is shown and how (viewer/viewer.odin)
 	width, height: i32,
 	vsync:         bool,
-	hidpi:         bool,
-	seconds:       f64, // > 0: quit after this long and print the summary
-	path:          string, // the .ply; none: the grid alone
 	check:         Check_Groups, // compare these GPU stages with their CPU references at start (checks.odin)
 	verbose:       bool,   // every check's detail lines, and the set-up lines
-	draw:          Draw_Mode,
-	crisp:         bool,
-	no_sort:       bool,   // draw in the project pass's order, to measure the sort
-	camera:        Camera_Kind,
-	art:           [2]i32, // the game camera's art target, art pixels
-	ss:            i32,    // and its supersampling
-	view:          Maybe(render.Stored_View), // a sandtable level's "view"
-	turn:          f32,    // game camera: degrees a second it turns by itself
-	tour:          bool,   // --tour: the orbit camera flies round the cut by itself (cpu/tour.odin)
-	tour_lap:      f32,    // --tour-lap: seconds a lap
-	cut:           cpu.Cut,  // --cut: a rectangle or ellipse on the ground to keep (B draws one)
 	export:        string,   // --export: write the cut's records of the source to this .ply and quit
-	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
-	keep:          f32,      // share of the most important splats kept, 0 < keep <= 1
 	colmap:        string,   // --colmap: a COLMAP text model of the photos (cpu/colmap.odin)
 	photo_size:    int,      // --photo-size: the photos' long side for training (train/photos.odin)
 	photo_lr:      f64,      // --photo-lr: every Adam rate of training on photos times this (default 1)
@@ -70,10 +41,6 @@ Options :: struct {
 	mcmc_opacity_reg: f64,   // --mcmc-opacity-reg: -1 for cpu.MCMC_OPACITY_REG
 	mcmc_noise_lr: f64,      // --mcmc-noise-lr: -1 for cpu.MCMC_NOISE_LR
 	train:         int,      // --train: steps of repair against the capture before --keep (train.repair.odin); -1: none
-	raster:        render.Raster_Variant, // the tile raster's batch and sub-tiles
-	bin:           render.Bin_Variant,    // where binning gets each splat's tiles
-	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
-	stats:         bool,           // count what the raster did in the last frame (tiles_count)
 	help:          bool,           // -h, --help: the usage, and exit 0
 }
 
@@ -298,7 +265,7 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 		case "--sweep":
 			v := next(args, &i) or_return
 			o.sweep = strconv.parse_f64(v) or_return
-			if o.sweep <= SWEEP_SETTLE do return o, false
+			if o.sweep <= viewer.SWEEP_SETTLE do return o, false
 		case "--cut":
 			v := next(args, &i) or_return
 			o.cut = cpu.parse_cut(v) or_return

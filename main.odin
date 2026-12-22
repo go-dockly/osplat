@@ -7,12 +7,11 @@ package main
 //
 //   options.odin    the flags, and which go together (resolve_options)
 //   checks.odin     --check: COLMAP's cameras first, the GPU stages later
-//   export.odin     --export without --train: the source's records, cut
 //   load.odin       the .ply, .spz or COLMAP points, pruned
 //   training.odin   training on photos, or repairing what --keep left
-//   viewer*.odin    the window: passes, input, the loop, the run's summary
 //
-// The work itself is in the packages: render (the viewer's passes), train
+// The work itself is in the packages: viewer (the window: input, the loop,
+// the run's summary), spz (.spz files, and --export's copy), render (the viewer's passes), train
 // (training on the GPU), gpu (the device), check (--check's output) and cpu
 // (the f64 references and everything that needs no GPU).
 
@@ -24,7 +23,9 @@ import "vendor:glfw"
 import "check"
 import "gpu"
 import "render"
+import "spz"
 import "train"
+import "viewer"
 
 main :: proc() {
 	opts, ok := parse_options(os.args[1:])
@@ -64,7 +65,7 @@ main :: proc() {
 			fmt.eprintln("export: give what to keep with --cut, --crop or --keep")
 			os.exit(1)
 		}
-		if !export_cut(opts.path, opts.export, {cut = opts.cut, crop = opts.crop, keep = opts.keep}) do os.exit(1)
+		if !spz.export_cut(opts.path, opts.export, {cut = opts.cut, crop = opts.crop, keep = opts.keep}) do os.exit(1)
 		os.exit(0)
 	}
 
@@ -87,27 +88,27 @@ main :: proc() {
 		os.exit(1)
 	}
 	defer glfw.DestroyWindow(window)
-	install_input(window)
+	viewer.install_input(window)
 
-	g, gpu_ok := gpu.init(window, {vsync = opts.vsync}, surface_size(window, opts.hidpi))
+	g, gpu_ok := gpu.init(window, {vsync = opts.vsync}, viewer.surface_size(window, opts.hidpi))
 	if !gpu_ok do os.exit(1)
 	defer gpu.destroy(&g)
 
-	vw: Viewer
+	vw: viewer.Viewer
 	scene_ok: bool
 	vw.scene, scene_ok = render.grid_init(&g)
 	if !scene_ok do os.exit(1)
-	defer viewer_destroy(&vw)
+	defer viewer.destroy(&vw)
 
 	if opts.colmap != "" && opts.train >= 0 && len(src.cloud) > 0 do judge_or_train_on_photos(&g, src, opts)
 	if opts.train >= 0 && len(src.cloud) > 0 do repair_and_show(&g, &src, opts, window)
 
-	if !viewer_init(&g, &vw, src.cloud, opts) do os.exit(1)
+	if !viewer.init(&g, &vw, src.cloud, opts) do os.exit(1)
 	if opts.check != {} && vw.splats.count > 0 {
 		all_ok := run_checks(&g, &vw, src, opts)
 		if checks_only do os.exit(0 if all_ok else 1)
 	}
 	delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud) // the GPU has its copy
 
-	run_viewer(&g, &vw, window, src, opts)
+	viewer.run(&g, &vw, window, src, opts)
 }

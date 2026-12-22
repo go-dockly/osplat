@@ -1,7 +1,9 @@
-package main
+package viewer
 
 // The viewer: the window's input, the passes a frame runs, and the frame
-// itself. The loop that drives them is viewer_loop.odin.
+// itself. The loop that drives them is loop.odin; cut_editor.odin draws a cut
+// with the mouse, report.odin says how fast a run was. The program loads the
+// splats and makes the window and device: install_input, init, run, destroy.
 
 import "core:fmt"
 import "core:time"
@@ -9,14 +11,63 @@ import "core:time"
 import "vendor:glfw"
 import "vendor:wgpu"
 
-import "cpu"
-import "gpu"
-import "render"
+import "../cpu"
+import "../gpu"
+import "../render"
 
 // How often the window title's readout refreshes, and how long the start is
 // left out of the exit summary (shader compiles, first surface acquire).
 READOUT_EVERY :: 500 * time.Millisecond
 WARM_UP :: time.Second
+
+// What the render pass draws of the splats. Comparing frame times between
+// the modes measures the draw when the GPU's own render-pass timestamps
+// cannot be trusted (see render/project.odin, on_timer_mapped).
+Draw_Mode :: enum {
+	Tiles,     // the compute tile rasteriser (render/tiles.odin), soft only
+	Gaussians, // the hardware draw: one quad per visible splat
+	Points,    // one point per splat, all of them (the step 2 stand-in)
+	None,      // project only
+}
+
+Camera_Kind :: enum {
+	Orbit, // sandtable's free camera, perspective, at the window's size
+	Game,  // sandtable's game camera, orthographic, at the art target's size
+}
+
+// What to show and how; the program's own flags embed it. path, cut, crop and
+// keep are what was loaded, for the title, the outline and X's export.
+Options :: struct {
+	hidpi:         bool,
+	seconds:       f64, // > 0: quit after this long and print the summary
+	path:          string, // the .ply; none: the grid alone
+	draw:          Draw_Mode,
+	crisp:         bool,
+	no_sort:       bool,   // draw in the project pass's order, to measure the sort
+	camera:        Camera_Kind,
+	art:           [2]i32, // the game camera's art target, art pixels
+	ss:            i32,    // and its supersampling
+	view:          Maybe(render.Stored_View), // a sandtable level's "view"
+	turn:          f32,    // game camera: degrees a second it turns by itself
+	tour:          bool,   // --tour: the orbit camera flies round the cut by itself (cpu/tour.odin)
+	tour_lap:      f32,    // --tour-lap: seconds a lap
+	cut:           cpu.Cut,  // --cut: a rectangle or ellipse on the ground to keep (B draws one)
+	crop:          [][2]f32, // footprint (x, z) to keep, at least 3 points; nil: all
+	keep:          f32,      // share of the most important splats kept, 0 < keep <= 1
+	raster:        render.Raster_Variant, // the tile raster's batch and sub-tiles
+	bin:           render.Bin_Variant,    // where binning gets each splat's tiles
+	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
+	stats:         bool,           // count what the raster did in the last frame (tiles_count)
+	check_tiles:   bool,           // --check compares the tile raster: compile every variant and its counting build
+}
+
+// What the viewer needs to know of the splats loaded, beside the splats.
+Scene :: struct {
+	info:            cpu.Load_Info,
+	ground_y:        f32,    // the ground plane the cut is drawn on: the 5th percentile of height
+	default_heights: [2]f32, // a new cut's bottom and top
+	is_ply:          bool,   // a .ply, whose records an export copies; false: a .spz or COLMAP's points
+}
 
 // Input gathered by GLFW callbacks between frames.
 Input :: struct {
@@ -110,11 +161,11 @@ Viewer :: struct {
 }
 
 // The game camera's art target in pixels: art pixels times the supersampling.
-viewer_art_px :: proc(opts: Options) -> [2]f32 {
+art_px_of :: proc(opts: Options) -> [2]f32 {
 	return {f32(opts.art.x * opts.ss), f32(opts.art.y * opts.ss)}
 }
 
-viewer_init :: proc(g: ^gpu.Device, vw: ^Viewer, cloud: []cpu.Packed_Splat, opts: Options) -> bool {
+init :: proc(g: ^gpu.Device, vw: ^Viewer, cloud: []cpu.Packed_Splat, opts: Options) -> bool {
 	if len(cloud) > 0 {
 		splats_ok: bool
 		vw.splats, splats_ok = render.splats_init(g, cloud, vw.scene.uniforms)
@@ -140,9 +191,9 @@ viewer_init :: proc(g: ^gpu.Device, vw: ^Viewer, cloud: []cpu.Packed_Splat, opts
 	if !upscale_ok do return false
 	// the raster variants to compile: all of them to check or sweep them
 	vw.want_variants = {opts.raster}
-	if opts.check & {.Tiles, .Train} != {} || opts.sweep > 0 do vw.want_variants = ~bit_set[render.Raster_Variant]{}
+	if opts.check_tiles || opts.sweep > 0 do vw.want_variants = ~bit_set[render.Raster_Variant]{}
 	// the counting build of each of them: to check it, or to count with it
-	vw.want_stats = opts.check & {.Tiles, .Train} != {} || opts.stats
+	vw.want_stats = opts.check_tiles || opts.stats
 	input.crisp = opts.crisp
 	// with a cloud the grid starts hidden: in tiles mode it is drawn over the image
 	input.grid = vw.splats.count == 0
@@ -151,7 +202,7 @@ viewer_init :: proc(g: ^gpu.Device, vw: ^Viewer, cloud: []cpu.Packed_Splat, opts
 }
 
 // In the reverse of the order made, as the defers in main once did.
-viewer_destroy :: proc(vw: ^Viewer) {
+destroy :: proc(vw: ^Viewer) {
 	render.timer_destroy(&vw.timer)
 	render.tiles_destroy(&vw.tiles)
 	render.upscale_destroy(&vw.upscale)

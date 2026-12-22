@@ -15,6 +15,7 @@ import "cpu"
 import "gpu"
 import "render"
 import "train"
+import "viewer"
 
 Check_Group :: enum {
 	View,      // project pass (orbit, inside, ortho, game margin, cut, whole), depth sort, reproject
@@ -80,8 +81,8 @@ check_summary :: proc(groups: Check_Groups) -> bool {
 
 // --check with a cloud: each group asked for, GPU against CPU, on cameras
 // framed round the cloud; true if all passed.
-run_checks :: proc(g: ^gpu.Device, vw: ^Viewer, src: Source, opts: Options) -> bool {
-	art_px := viewer_art_px(opts)
+run_checks :: proc(g: ^gpu.Device, vw: ^viewer.Viewer, src: Source, opts: Options) -> bool {
+	art_px := viewer.art_px_of(opts)
 	C := opts.check
 	check.begin()
 	cams, names := render.check_cameras(src.info.center, src.info.extent, {f32(g.config.width), f32(g.config.height)})

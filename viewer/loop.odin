@@ -1,8 +1,8 @@
-package main
+package viewer
 
 // The viewer's loop, until the window closes or --seconds is up: input
-// moves the camera and the cut (viewer_cut.odin), the title's readout
-// refreshes, a frame is drawn; then the run's summary (viewer_report.odin).
+// moves the camera and the cut (cut_editor.odin), the title's readout
+// refreshes, a frame is drawn; then the run's summary (report.odin).
 
 import "core:fmt"
 import "core:os"
@@ -11,21 +11,21 @@ import "core:time"
 import "vendor:glfw"
 import "vendor:wgpu"
 
-import "cpu"
-import "gpu"
-import "render"
+import "../cpu"
+import "../gpu"
+import "../render"
 
-run_viewer :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, src: Source, opts: Options) {
+run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options) {
 	mode := opts.draw
-	art_px := viewer_art_px(opts)
+	art_px := art_px_of(opts)
 
 	// Frame the cloud as sandtable's frame_camera does; with no cloud, a
 	// 10 m scene around the origin.
 	center, extent := cpu.Vec3{}, f32(10)
-	if vw.splats.count > 0 do center, extent = src.info.center, src.info.extent
+	if vw.splats.count > 0 do center, extent = scene.info.center, scene.info.extent
 	cam := cpu.orbit_frame(center, extent)
 	// --tour, T: round the cut (or the bounds), from where the camera is
-	tour := cpu.Tour_State{tour = cpu.tour_init(opts.cut, center, extent, src.ground_y, src.default_heights[1] - 1, opts.tour_lap)}
+	tour := cpu.Tour_State{tour = cpu.tour_init(opts.cut, center, extent, scene.ground_y, scene.default_heights[1] - 1, opts.tour_lap)}
 	if opts.tour {
 		cpu.tour_start(&tour, cam)
 		tour_line(tour.tour, opts.cut.kind != .None)
@@ -39,7 +39,7 @@ run_viewer :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, src: 
 	game := game_start(center, extent, opts.view)
 	camera := opts.camera
 	sorted_view: cpu.Game_Sorted // the view the cached splats were sorted for
-	ed := cut_editor_init(opts, src)
+	ed := cut_editor_init(opts, scene)
 	sw := sweep_init(opts)
 	defer sweep_destroy(&sw)
 	fs := frame_stats_init()
@@ -98,14 +98,14 @@ run_viewer :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, src: 
 			if pan {
 				cpu.game_pan(&game, dx, dy, f32(win_h))
 			} else if ed.selecting && left {
-				cut_editor_drag(&ed, game, {f32(cx), f32(cy)}, {f32(win_w), f32(win_h)}, art_px, src.ground_y, pressed = !was_left)
+				cut_editor_drag(&ed, game, {f32(cx), f32(cy)}, {f32(win_w), f32(win_h)}, art_px, scene.ground_y, pressed = !was_left)
 			} else if left {
 				cpu.game_drag_turn(&game, dx)
 			}
 			if !left do ed.dragging = false
 			cpu.game_wheel(&game, input.scroll_x, input.scroll_y)
 			if input.turn_steps != 0 do cpu.game_turn(&game, 90 * f32(input.turn_steps))
-			if cut_editor_keys(&ed, opts, src) do sorted_view = {} // the sorted splats were chosen with the other cut
+			if cut_editor_keys(&ed, opts, scene) do sorted_view = {} // the sorted splats were chosen with the other cut
 			if opts.turn != 0 do cpu.game_turn(&game, opts.turn * dt)
 		}
 		if input.tour && camera != .Orbit do fmt.println("tour: T flies the orbit camera (V)")
@@ -182,7 +182,7 @@ run_viewer :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, src: 
 		// draws, so the art target is always what goes over the window
 		if camera == .Game {
 			shown, look := cut_editor_overlay(ed, opts)
-			overlay := render.cut_overlay(shown, look, game, {w, h}, art_px, src.ground_y)
+			overlay := render.cut_overlay(shown, look, game, {w, h}, art_px, scene.ground_y)
 			render.upscale_set(g, &vw.upscale, vw.art.color_view, vw.art.w, vw.art.h, {w, h}, overlay)
 		}
 		render.timer_begin_frame(&vw.timer)

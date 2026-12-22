@@ -1,4 +1,4 @@
-package main
+package viewer
 
 // What a viewer run measures and says: the frame times, the --sweep
 // schedule, the window title's readout, and the summary at the end.
@@ -7,9 +7,9 @@ import "core:fmt"
 import "core:strings"
 import "core:time"
 
-import "cpu"
-import "gpu"
-import "render"
+import "../cpu"
+import "../gpu"
+import "../render"
 
 // How long each sweep phase settles (pipeline switch, readbacks of the
 // phase before) before it is recorded.

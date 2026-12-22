@@ -3,7 +3,7 @@ name: ci
 # Every push and pull request, headless on Linux: lavapipe (Mesa's CPU
 # Vulkan) under Xvfb is ok for checks, useless for timing. Three jobs side
 # by side:
-#   build     build, vet over every package, the 128 CPU tests
+#   build     build, vet over every package, the CPU tests
 #   check     --check all on assets/lizard.spz (about 7 minutes on lavapipe)
 #   fixtures  testdata/run.sh: COLMAP's cameras, training on photos, from
 #             COLMAP's points, a run resumed, --check all on a synthetic scene
@@ -28,7 +28,7 @@ jobs:
         run: odin build . -out:osplat -o:speed
       - name: Vet
         # ospz and ozstd fail -vet themselves: vet ours only
-        run: odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train
+        run: odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer
       - name: Vet testdata/synth
         run: odin check testdata/synth -vet
       - name: CPU tests

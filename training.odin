@@ -12,6 +12,7 @@ import "vendor:glfw"
 import "cpu"
 import "gpu"
 import "train"
+import "viewer"
 
 // --colmap with --train 0: the cloud against the photos (train/photos.odin);
 // with --train N, trained on them (train/photos_train.odin). Never returns.
@@ -87,7 +88,7 @@ fit_splat_cap :: proc(g: ^gpu.Device, src: ^Source, opts: ^Options) {
 repair_and_show :: proc(g: ^gpu.Device, src: ^Source, opts: Options, window: glfw.WindowHandle) {
 	full := src.train_full if src.train_full != nil else src.cloud
 	if src.train_full == nil do fmt.println("train: nothing pruned, so the targets are these splats themselves")
-	trained, train_ok := train.repair(g, full, src.cloud, viewer_art_px(opts), opts.train, opts.view)
+	trained, train_ok := train.repair(g, full, src.cloud, viewer.art_px_of(opts), opts.train, opts.view)
 	delete(src.train_full)
 	src.train_full = nil
 	if !train_ok do os.exit(1)

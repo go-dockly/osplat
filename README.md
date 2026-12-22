@@ -21,7 +21,7 @@ draws & trains 3D Gaussians on `vendor:wgpu`.
   done
   ```
 - **GLFW**: system lib (`brew install glfw`).
-- **ospz & ozstd** ([algo-boyz/ospz](https://github.com/algo-boyz/ospz), [algo-boyz/ozstd](https://github.com/algo-boyz/ozstd)) checked out beside osplat, for `.spz` files. Only `spz/` uses them. They fail `-vet`, so vet with `-vet -vet-packages:main,check,cpu,gpu,render,spz,train`.
+- **ospz & ozstd** ([algo-boyz/ospz](https://github.com/algo-boyz/ospz), [algo-boyz/ozstd](https://github.com/algo-boyz/ozstd)) checked out beside osplat, for `.spz` files. Only `spz/` uses them. They fail `-vet`, so vet with `-vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer`.
 
 On Linux (the dev sandbox): build Odin at same commit (needs `llvm-18-dev`), use the `wgpu-linux-x86_64-*` zips, build stb with `bash build_stb.sh` in `vendor/stb/src`, run under `Xvfb` with Mesa's lavapipe. lavapipe is ok for checks but useless for timing.
 
@@ -29,8 +29,8 @@ On Linux (the dev sandbox): build Odin at same commit (needs `llvm-18-dev`), use
 
 ```
 odin build . -out:osplat -o:speed                                   # -define:WGPU_DEBUG=true reports validation errors
-odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train  # vet
-odin test cpu && odin test spz                                      # 128 tests, no GPU
+odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer  # vet
+odin test cpu && odin test spz                                      # 133 tests, no GPU
 testdata/run.sh ./osplat                                            # the photo paths on generated fixtures (needs numpy, Pillow)
 ./osplat cloud.ply                                                  # view .ply or .spz
 ./osplat --help                                                     # every flag
@@ -61,12 +61,13 @@ Each folder is one Odin package; a package imports only the ones below it in thi
 
 | Package | Holds |
 |---|---|
-| `.` (main) | the program: `main.odin` runs the stages in order; `options.odin` (flags and which go together), `load.odin`, `export.odin`, `training.odin`, `checks.odin`, `viewer*.odin` |
+| `.` (main) | the program: `main.odin` runs the stages in order; `options.odin` (flags and which go together), `load.odin`, `training.odin`, `checks.odin` |
+| `viewer/` | the window: input, the frame, the loop, the cut drawn with the mouse, the run's summary; its `Options` & `Scene` are embedded in the program's |
 | `train/` | training on the GPU: blend, projection, step, loss & Adam, SH, Brush's refine, repair, photos, the sensitivity score, export |
 | `render/` | the viewer's passes: splats, grid, draw, project, sort, scan, tiles, the game camera's target, the GPU timer |
 | `gpu/` | the device & surface, and the buffer helpers every pass uses |
 | `check/` | `--check`'s output: detail lines, headlines, the summary |
-| `spz/` | `.spz` load and export through ospz |
+| `spz/` | `.spz` load and export through ospz; `--export` & `X`: a cut's records copied to `.ply` or `.spz` |
 | `cpu/` | the f64 references every GPU stage is checked against, and everything that needs no GPU (loading, cameras, cuts, recipes); its tests |
 
 Beside the packages: `testdata/` makes what CI tests the photo paths on (`photo_scene.py`: a ground & box scene, its photos & COLMAP model; `synth/`: a ground, house & tree `.ply` of any size; `run.sh`: runs and judges them), and `.github/` holds CI.

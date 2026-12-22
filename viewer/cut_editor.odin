@@ -1,4 +1,4 @@
-package main
+package viewer
 
 // The cut drawn in the game camera (cpu/cut.odin): B starts and stops
 // selecting, a left drag draws, moves or resizes the cut, Enter applies it
@@ -8,8 +8,9 @@ package main
 import "core:fmt"
 import "core:strings"
 
-import "cpu"
-import "render"
+import "../cpu"
+import "../render"
+import "../spz"
 
 Cut_Editor :: struct {
 	selecting: bool,
@@ -21,10 +22,10 @@ Cut_Editor :: struct {
 	dragging:  bool,
 }
 
-cut_editor_init :: proc(opts: Options, src: Source) -> (ed: Cut_Editor) {
+cut_editor_init :: proc(opts: Options, scene: Scene) -> (ed: Cut_Editor) {
 	ed.sel = opts.cut
 	ed.shape = .Rect if opts.cut.kind != .Ellipse else .Ellipse
-	ed.heights = src.default_heights
+	ed.heights = scene.default_heights
 	if opts.cut.heights do ed.heights = {opts.cut.bottom, opts.cut.top}
 	return
 }
@@ -63,7 +64,7 @@ cut_editor_drag :: proc(ed: ^Cut_Editor, game: cpu.Game, cursor, win_pts, art_px
 // This frame's keys for the cut (B, O, Backspace, I, X, Up and Down, Enter).
 // True after Enter: the cut applied may have changed, so the splats sorted
 // for the other one are stale.
-cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, src: Source) -> (resort: bool) {
+cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, scene: Scene) -> (resort: bool) {
 	if input.select {
 		ed.selecting = !ed.selecting
 		fmt.println("select: on. Left drag draws a cut on the ground (along the view), inside moves it, its outline resizes it; Up/Down its top, Shift+Up/Down its bottom; I whole splats only; O rectangle/ellipse, Enter applies, X exports the applied cut, Backspace clears, B leaves" if ed.selecting else "select: off")
@@ -77,7 +78,7 @@ cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, src: Source) -> (resort:
 		ed.sel.contain = !ed.sel.contain
 		fmt.printfln("cut: %s (Enter applies)", "whole splats only: a splat's visible extent must fit inside" if ed.sel.contain else "by the splat's centre")
 	}
-	if input.export do cut_editor_export(ed^, opts, src)
+	if input.export do cut_editor_export(ed^, opts, scene)
 	if ed.selecting && ed.sel.kind != .None && (input.top_steps != 0 || input.bottom_steps != 0) {
 		if !ed.sel.heights do ed.sel.heights, ed.sel.bottom, ed.sel.top = true, ed.heights.x, ed.heights.y
 		cpu.cut_move_height(&ed.sel, true, 0.25 * f32(input.top_steps))
@@ -101,18 +102,18 @@ cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, src: Source) -> (resort:
 // X: what is on screen: the cut applied live, and --cut, --crop and --keep
 // if the file was pruned at load. <source>_cut.ply and .spz from a .ply,
 // _cut.spz from a .spz.
-cut_editor_export :: proc(ed: Cut_Editor, opts: Options, src: Source) {
+cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) {
 	if ed.applied.kind == .None && opts.cut.kind == .None && opts.crop == nil && opts.keep >= 1 {
 		fmt.println("export: nothing cut or pruned (B, draw, Enter; or --cut, --crop, --keep)")
 		return
 	}
 	base := cpu.export_path(opts.path)
 	spz_out := fmt.tprintf("%s.spz", strings.trim_suffix(base, ".ply"))
-	if !src.is_ply {
+	if !scene.is_ply {
 		trimmed := strings.trim_suffix(strings.trim_suffix(opts.path, ".spz"), ".SPZ")
 		spz_out = fmt.tprintf("%s_cut.spz", trimmed)
 	}
-	export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, keep = opts.keep, live = ed.applied})
+	spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, keep = opts.keep, live = ed.applied})
 }
 
 // The cut over the picture and how: filled while drawing (2), else the cut

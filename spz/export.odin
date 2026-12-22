@@ -1,12 +1,11 @@
-package main
+package spz
 
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:time"
 
-import "cpu"
-import "spz"
+import "../cpu"
 
 // Writes what the viewer keeps of the source (cut, crop, keep, the live cut)
 // to `dst`: a .ply copies the source's records (cpu.export_ply) and, for a
@@ -23,7 +22,7 @@ export_cut :: proc(src, dst: string, filter: cpu.Export_Filter) -> bool {
 		}
 		fmt.printfln("export: reading %s again for every attribute...", src)
 		t0 := time.tick_now()
-		kept, total, err := spz.export_spz(src, dst, filter)
+		kept, total, err := export_spz(src, dst, filter)
 		if err != "" {
 			fmt.eprintfln("export: %s", err)
 			return false
@@ -46,7 +45,7 @@ export_cut :: proc(src, dst: string, filter: cpu.Export_Filter) -> bool {
 	if want_spz {
 		fmt.println("export: converting to .spz with ospz...")
 		t0 := time.tick_now()
-		n, serr := spz.ply_to_spz(ply, dst)
+		n, serr := ply_to_spz(ply, dst)
 		if serr != "" {
 			fmt.eprintfln("export: %s", serr)
 			return false
@@ -54,4 +53,14 @@ export_cut :: proc(src, dst: string, filter: cpu.Export_Filter) -> bool {
 		fmt.printfln("export: %d points in %.1f s -> %s", n, time.duration_seconds(time.tick_since(t0)), abs(dst))
 	}
 	return true
+}
+
+// The format by the first bytes, not the name: "ply" or anything else (.spz).
+file_is_ply :: proc(path: string) -> bool {
+	f, err := os.open(path)
+	if err != nil do return true // and the .ply loader says what is wrong
+	defer os.close(f)
+	head: [3]u8
+	n, _ := os.read(f, head[:])
+	return is_ply(head[:n]) || n < 3
 }

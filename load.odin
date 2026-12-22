@@ -11,15 +11,13 @@ import "core:time"
 import "check"
 import "cpu"
 import "spz"
+import "viewer"
 
 Source :: struct {
 	cloud:           []cpu.Packed_Splat,
 	cloud_alloc:     []cpu.Packed_Splat, // what to free, when pruning took a part of it
 	train_full:      []cpu.Packed_Splat, // --train: the splats before --keep
-	info:            cpu.Load_Info,
-	ground_y:        f32,    // the ground plane the cut is drawn on: the 5th percentile of height
-	default_heights: [2]f32, // a new cut's bottom and top
-	is_ply:          bool,   // a .ply, whose records an export copies; false: a .spz or COLMAP's points
+	using scene:     viewer.Scene,       // its bounds, ground and format
 }
 
 // Loads what the flags say; a file that cannot be read, or nothing left after
@@ -64,7 +62,7 @@ load_source :: proc(opts: Options) -> Source {
 		fmt.printfln("bounds: centre %.2f, extent %.2f m (2nd-98th percentile, RUB)", info.center, info.extent)
 		cpu.colmap_free(model)
 	} else if opts.path != "" {
-		source_is_ply = file_is_ply(opts.path)
+		source_is_ply = spz.file_is_ply(opts.path)
 		if source_is_ply {
 			err: cpu.Ply_Error
 			detail: string
@@ -135,15 +133,5 @@ load_source :: proc(opts: Options) -> Source {
 		// over the 95th percentile, then the arrows
 		default_heights = {ground_y - 0.5, cpu.height_quantile(cloud, 0.95) + 1}
 	}
-	return {cloud, cloud_alloc, train_full, info, ground_y, default_heights, source_is_ply}
-}
-
-// The format by the first bytes, not the name: "ply" or anything else (.spz).
-file_is_ply :: proc(path: string) -> bool {
-	f, err := os.open(path)
-	if err != nil do return true // and the .ply loader says what is wrong
-	defer os.close(f)
-	head: [3]u8
-	n, _ := os.read(f, head[:])
-	return spz.is_ply(head[:n]) || n < 3
+	return {cloud, cloud_alloc, train_full, {info, ground_y, default_heights, source_is_ply}}
 }
