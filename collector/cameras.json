@@ -14,5 +14,21 @@
     "images": 418,
     "reprojection_px": 0.898996,
     "updated": "2026-12-13T00:50:51.314273Z"
+  },
+  "dji f/1.7 3840x2160": {
+    "model": "SIMPLE_RADIAL",
+    "width": 3840,
+    "height": 2160,
+    "params": [
+      2811.741541578482,
+      1920,
+      1080,
+      0.0404782776532723
+    ],
+    "learned_from": "missions/home",
+    "registered": 676,
+    "images": 676,
+    "reprojection_px": 1.451927,
+    "updated": "2026-12-13T13:49:34.899178Z"
   }
 }
