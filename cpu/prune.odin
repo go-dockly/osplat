@@ -15,7 +15,8 @@ package cpu
 //   clean     drop the floaters, as the collector's align-ply does: a splat
 //             fainter than --min-opacity, or whose longest axis is over
 //             --max-size metres (the blobs that stand in for sky and far
-//             background). Before keep.
+//             background), or higher than --below: the sky over a roof is
+//             often neither faint nor large. Before keep.
 //
 // All compact the array in place and keep the splats' order.
 
@@ -51,14 +52,17 @@ crop :: proc(splats: []Packed_Splat, poly: [][2]f32) -> []Packed_Splat {
 	return splats[:kept]
 }
 
-// What --min-opacity and --max-size drop; 0: no limit.
+// What --min-opacity, --max-size and --below drop; 0: no limit, for the
+// height unless capped.
 Clean :: struct {
 	min_opacity: f32, // 0 to 1
 	max_size:    f32, // metres, a splat's longest axis (1 sigma)
+	below:       f32, // y, metres; the splats' centres
+	capped:      bool, // below counts
 }
 
 clean_active :: proc(c: Clean) -> bool {
-	return c.min_opacity > 0 || c.max_size > 0
+	return c.min_opacity > 0 || c.max_size > 0 || c.capped
 }
 
 clean_faint :: proc(c: Clean, s: Packed_Splat) -> bool {
@@ -69,18 +73,42 @@ clean_large :: proc(c: Clean, s: Packed_Splat) -> bool {
 	return c.max_size > 0 && max(f32(s.scale[0]), f32(s.scale[1]), f32(s.scale[2])) > c.max_size
 }
 
-// Drops the floaters in place; how many were too faint, and of the rest too large.
-clean :: proc(splats: []Packed_Splat, c: Clean) -> (kept: []Packed_Splat, faint, large: int) {
+clean_high :: proc(c: Clean, s: Packed_Splat) -> bool {
+	return c.capped && s.pos.y > c.below
+}
+
+clean_drops :: proc(c: Clean, s: Packed_Splat) -> bool {
+	return clean_faint(c, s) || clean_large(c, s) || clean_high(c, s)
+}
+
+// Drops the floaters in place; how many were too faint, of the rest too
+// large, and of the rest too high.
+clean :: proc(splats: []Packed_Splat, c: Clean) -> (kept: []Packed_Splat, faint, large, high: int) {
 	k := 0
 	for s in splats {
 		if clean_faint(c, s) do faint += 1
 		else if clean_large(c, s) do large += 1
+		else if clean_high(c, s) do high += 1
 		else {
 			splats[k] = s
 			k += 1
 		}
 	}
-	return splats[:k], faint, large
+	return splats[:k], faint, large, high
+}
+
+// The middle opacity and longest axis of the splats: limits that drop about
+// half, for --check.
+clean_medians :: proc(splats: []Packed_Splat) -> (opacity, size: f32) {
+	if len(splats) == 0 do return
+	v := make([]f32, len(splats))
+	defer delete(v)
+	for s, i in splats do v[i] = f32(s.rgba >> 24) / 255
+	slice.sort(v)
+	opacity = v[len(v) / 2]
+	for s, i in splats do v[i] = max(f32(s.scale[0]), f32(s.scale[1]), f32(s.scale[2]))
+	slice.sort(v)
+	return opacity, v[len(v) / 2]
 }
 
 // How much a splat shows: opacity times the area of its footprint, up to π.

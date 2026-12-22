@@ -109,3 +109,26 @@ depth_keys_back_to_front :: proc(t: ^testing.T) {
 	step := math.ln(far / near) / DEPTH_KEY_MAX // relative depth per key step
 	testing.expect(t, step < 1.5e-4, "0.014% per step")
 }
+
+// Hidden live: too faint, or too long on any axis; the limits themselves stay.
+@(test)
+clean_culls :: proc(t: ^testing.T) {
+	cam := camera_at({0, 0, 10}, {0, 0, 0})
+	s := round_splat({0, 0, 0}, 0.5)
+	s.rgba = 51 << 24 // opacity 0.2
+	see :: proc(s: Packed_Splat, cam: Project_Camera, c: Clean) -> Cull {
+		cam := cam
+		cam.clean = c
+		_, cull := project_splat(s, cam)
+		return cull
+	}
+	testing.expect_value(t, see(s, cam, {}), Cull.Visible)
+	testing.expect_value(t, see(s, cam, {min_opacity = 0.2, max_size = 0.5}), Cull.Visible)
+	testing.expect_value(t, see(s, cam, {min_opacity = 0.21}), Cull.Clean)
+	testing.expect_value(t, see(s, cam, {max_size = 0.49}), Cull.Clean)
+	testing.expect_value(t, see(s, cam, {below = 0, capped = true}), Cull.Visible)
+	testing.expect_value(t, see(s, cam, {below = -0.1, capped = true}), Cull.Clean)
+	testing.expect_value(t, see(s, cam, {below = -0.1}), Cull.Visible)
+	s.scale = {0.01, 0.01, 2, 0}
+	testing.expect_value(t, see(s, cam, {max_size = 1}), Cull.Clean)
+}

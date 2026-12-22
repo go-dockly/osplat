@@ -170,10 +170,24 @@ export_drops_floaters :: proc(t: ^testing.T) {
 	testing.expect_value(t, info.kept, 2)
 	loaded, _, lerr, _ := load_ply(src, context.temp_allocator)
 	testing.expect_value(t, lerr, Ply_Error.None)
-	kept, faint, large := clean(loaded, c)
+	kept, faint, large, high := clean(loaded, c)
+	testing.expect_value(t, high, 0)
 	testing.expect_value(t, faint, 1)
 	testing.expect_value(t, large, 1)
 	again, _, _, _ := load_ply(dst, context.temp_allocator)
 	testing.expect_value(t, len(again), len(kept))
 	for p, i in again do testing.expect(t, p == kept[i], "the export and the load keep other splats")
+}
+
+// What the window hides live is left out of its export, on top of the load's.
+@(test)
+export_drops_what_is_hidden_live :: proc(t: ^testing.T) {
+	splat :: proc(alpha: u32, size: f16) -> Packed_Splat {return {rgba = alpha << 24, rot = {0, 0, 0, 1}, scale = {size, 0.01, 0.01, 0}}}
+	splats := []Packed_Splat{splat(255, 0.1), splat(20, 0.1), splat(255, 3), splat(5, 0.1), splat(255, 0.1)}
+	loaded := []bool{true, true, true, true, false}
+	keep := export_select(splats, loaded, {clean = {min_opacity = 0.05}, live_clean = {min_opacity = 0.1, max_size = 2}})
+	defer delete(keep)
+	for want, i in ([]bool{true, false, false, false, false}) do testing.expectf(t, keep[i] == want, "splat %d", i)
+	header, err := export_header("ply\nelement vertex 5\nend_header\n", 1, {live_clean = {max_size = 2, below = -1.5, capped = true}})
+	testing.expect(t, err == "" && header == "ply\ncomment cleaned by osplat: --max-size 2\ncomment cleaned by osplat: --below -1.5\nelement vertex 1\nend_header\n", header)
 }

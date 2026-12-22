@@ -83,14 +83,27 @@ Scene :: struct {
 	colour:     bool, // and it is drawn
 	above:      bool, // the camera from above (the game camera), where cuts are drawn
 	grid:       bool,
+	haze:       Haze,
 	cut:        Cut,
+	savable:    bool, // something is hidden, so there is something to save
+}
+
+// The floaters: what is too faint to be a surface, the blobs that stand in
+// for sky, and whatever hangs over it all.
+Haze :: struct {
+	hidden:      bool,
+	faintest:    f32, // hidden below this opacity, 0 to 1
+	largest:     f32, // hidden over this size, metres
+	largest_max: f32, // the most worth offering
+	highest:     f32, // hidden higher than this over the ground, metres; highest_max: no limit
+	highest_max: f32,
 }
 
 Cut :: struct {
 	drawing: bool,   // a drag draws, moves or resizes it
 	ellipse: bool,   // what a new one is, else a rectangle
 	drawn:   bool,   // there is one
-	applied: bool,   // what is outside is hidden, or was left out at load: it can be saved
+	applied: bool,   // what is outside is hidden
 	current: bool,   // the one drawn is the one applied
 	whole:   bool,   // only splats wholly inside
 	size:    [2]f32, // metres
@@ -118,7 +131,7 @@ Command :: enum {
 	Cut_Whole,
 	Cut_Apply,
 	Cut_Clear,
-	Cut_Save,
+	Save, // what is not hidden, to a file of its own
 }
 
 Set_Quality :: distinct Quality
@@ -127,11 +140,17 @@ Set_Cut_Heights :: struct {
 	bottom, top: f32,
 }
 
+Set_Haze :: struct {
+	hidden:                     bool,
+	faintest, largest, highest: f32,
+}
+
 Action :: union {
 	Command,
 	Set_Quality,
 	Set_Clips,
 	Set_Cut_Heights,
+	Set_Haze,
 }
 
 // "2 h 5 min", "4 min", "20 s"

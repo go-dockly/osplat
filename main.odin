@@ -66,7 +66,7 @@ main :: proc() {
 	// then it writes the trained splats)
 	if opts.export != "" && opts.train < 0 {
 		if opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
-			fmt.eprintln("export: give what to keep with --cut, --crop, --min-opacity, --max-size or --keep")
+			fmt.eprintln("export: give what to keep with --cut, --crop, --min-opacity, --max-size, --below or --keep")
 			os.exit(1)
 		}
 		if !spz.export_cut(opts.path, opts.export, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep}) do os.exit(1)
@@ -116,7 +116,7 @@ main :: proc() {
 	src.sh = nil
 	delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud) // the GPU has its copy
 
-	if !viewer.app_init(&g, window, opts) do os.exit(1)
+	if !viewer.app_init(&g, window, src, opts) do os.exit(1)
 	defer viewer.app_destroy()
 	viewer.run(&g, &vw, window, src, opts)
 }

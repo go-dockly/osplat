@@ -59,10 +59,10 @@ start :: proc(v: ^ui.View, out: ^Actions) {
 	if s.input != "" {
 		line()
 		text(fmt.tprintf("%s  -  %s", s.name, "1 video" if s.videos == 1 else fmt.tprintf("%d videos", s.videos)))
-		if im.RadioButton("Quick look: is the footage any good?", s.quality == .Quick) do append(out, ui.Set_Quality.Quick)
-		if im.RadioButton("Full quality: takes hours", s.quality == .Full) do append(out, ui.Set_Quality.Full)
+		if radio("Quick look: is the footage any good?", s.quality == .Quick) do append(out, ui.Set_Quality.Quick)
+		if radio("Full quality: takes hours", s.quality == .Full) do append(out, ui.Set_Quality.Full)
 		clips := s.clips
-		if im.Checkbox("The clips show the same place", &clips) do append(out, ui.Set_Clips(clips))
+		if check("The clips show the same place", &clips) do append(out, ui.Set_Clips(clips))
 		tip("Looks for matches between the clips too, so that they join into one scene.")
 		if go_on("Make the splat") do append(out, ui.Command.Make)
 		dim("Stopped before? It goes on from where it was.")
@@ -150,67 +150,101 @@ scene :: proc(v: ^ui.View, out: ^Actions) {
 	s := v.scene
 	title(s.name)
 	dim(fmt.tprintf("%s splats", ui.splat_count(s.splats)))
-	if im.RadioButton("Fly round", !s.above) && s.above do append(out, ui.Command.Camera)
-	im.SameLine()
-	if im.RadioButton("From above", s.above) && !s.above do append(out, ui.Command.Camera)
+	if radio("Look around", !s.above) && s.above do append(out, ui.Command.Camera)
+	im.SameLine(0, 18)
+	if radio("From above", s.above) && !s.above do append(out, ui.Command.Camera)
 	if !s.above {
 		touring := s.touring
-		if im.Checkbox("Tour", &touring) do append(out, ui.Command.Tour)
-		tip("Flies round by itself. Drag to take over.")
+		if check("Fly by itself", &touring) do append(out, ui.Command.Tour)
+		tip("A slow flight round the scene. Drag to take over.")
 		if s.has_colour {
 			colour := s.colour
-			if im.Checkbox("Reflections and sheen", &colour) do append(out, ui.Command.Colour)
+			if check("Reflections and sheen", &colour) do append(out, ui.Command.Colour)
 			tip("Colours change with the angle you look from, as in the video.")
 		}
 	}
 	grid := s.grid
-	if im.Checkbox("Grid, 1 m", &grid) do append(out, ui.Command.Grid)
+	if !s.above do if check("Grid, 1 m", &grid) do append(out, ui.Command.Grid)
 	if wide("Reset the view", 1) do append(out, ui.Command.Reset_View)
 
 	line()
+	text("Clean up")
+	haze(s.haze, out)
+	im.Spacing()
 	cut(s, out)
+	if s.savable && !s.cut.drawing {
+		if go_on("Save what is left") do append(out, ui.Command.Save)
+		tip("To a new file beside this one. The original stays as it is.")
+	}
 	notice(v)
 
 	line()
-	if wide("Open another...", 1) do append(out, ui.Command.Choose_Splat)
+	if wide("Open another...", 2) do append(out, ui.Command.Choose_Splat)
+	im.SameLine()
 	if wide("Start screen", 1) do append(out, ui.Command.Start_Over)
 	dim("F1 hides this panel")
 }
 
 @(private = "file")
+haze :: proc(h: ui.Haze, out: ^Actions) {
+	h := h
+	changed := check("Hide haze and sky", &h.hidden)
+	tip("Hides what is too faint or too big to be a real surface, or hangs too high.")
+	if h.hidden {
+		im.SetNextItemWidth(130)
+		changed |= im.SliderFloat("biggest", &h.largest, h.largest_max / 40, h.largest_max, "%.2f m", {.Logarithmic, .NoInput})
+		tip("To the left hides more. Too far and lawn or walls go too.")
+		im.SetNextItemWidth(130)
+		changed |= im.SliderFloat("highest", &h.highest, 0, h.highest_max, "%.1f m" if h.highest < h.highest_max else "any", {.NoInput})
+		tip("Hides all that is higher over the ground: stop just over the roof and the trees.")
+		faintest := 100 * h.faintest
+		im.SetNextItemWidth(130)
+		if im.SliderFloat("faintest", &faintest, 0, 60, "%.0f %%", {.NoInput}) {
+			h.faintest = faintest / 100
+			changed = true
+		}
+		tip("To the right hides more.")
+	}
+	if changed do append(out, ui.Set_Haze{h.hidden, h.faintest, h.largest, h.highest})
+}
+
+@(private = "file")
 cut :: proc(s: ui.Scene, out: ^Actions) {
 	c := s.cut
-	text("Trim the edges")
-	if !s.above || !(c.drawing || c.drawn || c.applied) {
-		wrapped("Hazy round the outside? Draw what to keep, from above.")
-		if wide("Draw what to keep", 1) do append(out, ui.Command.Cut_Draw)
+	if !c.drawing && !(s.above && c.drawn) {
+		// at rest: nothing trimmed yet, or trimmed and seen from anywhere
+		if c.applied {
+			dim("Trimmed: the outside is hidden.")
+			if wide("Change it", 2) do append(out, ui.Command.Cut_Draw)
+			im.SameLine()
+			if wide("Undo it", 1) do append(out, ui.Command.Cut_Clear)
+		} else {
+			if wide("Trim the edges...", 1) do append(out, ui.Command.Cut_Draw)
+			tip("From above: draw round what to keep.")
+		}
 		return
 	}
-	if im.RadioButton("Rectangle", !c.ellipse) && c.ellipse do append(out, ui.Command.Cut_Shape)
-	im.SameLine()
-	if im.RadioButton("Ellipse", c.ellipse) && !c.ellipse do append(out, ui.Command.Cut_Shape)
+	if radio("Rectangle", !c.ellipse) && c.ellipse do append(out, ui.Command.Cut_Shape)
+	im.SameLine(0, 18)
+	if radio("Ellipse", c.ellipse) && !c.ellipse do append(out, ui.Command.Cut_Shape)
 	if !c.drawn {
-		wrapped("Drag on the ground." if c.drawing else "Outside is hidden.")
+		wrapped("Drag on the ground, round what to keep.")
 	} else {
 		dim(fmt.tprintf("%.1f x %.1f m", c.size.x, c.size.y))
 		bottom, top := c.bottom, c.top
-		im.SetNextItemWidth(140)
+		im.SetNextItemWidth(130)
 		moved := im.DragFloat("top", &top, 0.05, 0, 0, "%.2f m", {.NoInput})
-		im.SetNextItemWidth(140)
+		im.SetNextItemWidth(130)
 		moved |= im.DragFloat("bottom", &bottom, 0.05, 0, 0, "%.2f m", {.NoInput})
 		if moved do append(out, ui.Set_Cut_Heights{bottom, top})
 		whole := c.whole
-		if im.Checkbox("Only whole splats", &whole) do append(out, ui.Command.Cut_Whole)
-		tip("Also drops the splats that reach out over the edge.")
+		if check("Only whole splats", &whole) do append(out, ui.Command.Cut_Whole)
+		tip("Also hides the splats that reach out over the edge.")
+		if !c.current && go_on("Hide the outside") do append(out, ui.Command.Cut_Apply)
 	}
-	if c.drawing {
-		if wide("Done drawing", 1) do append(out, ui.Command.Cut_Draw)
-	} else if wide("Change it", 1) {
-		append(out, ui.Command.Cut_Draw)
-	}
-	if c.drawn && !c.current && go_on("Hide what is outside") do append(out, ui.Command.Cut_Apply)
-	if c.applied && (c.current || !c.drawn) && go_on("Save the trimmed splat") do append(out, ui.Command.Cut_Save)
-	if (c.drawn || c.applied) && wide("Start again", 1) do append(out, ui.Command.Cut_Clear)
+	if wide("Done drawing" if c.drawing else "Change it", 2) do append(out, ui.Command.Cut_Draw)
+	im.SameLine()
+	if wide("Undo it", 1) do append(out, ui.Command.Cut_Clear)
 }
 
 // ---- words and buttons
@@ -266,6 +300,24 @@ notice :: proc(v: ^ui.View) {
 @(private = "file")
 tip :: proc(s: string) {
 	im.SetItemTooltip("%s", strings.clone_to_cstring(s, context.temp_allocator))
+}
+
+// ImGui makes these as high as a button; here they are lines of a list.
+@(private = "file")
+SMALL :: im.Vec2{4, 3}
+
+@(private = "file")
+check :: proc(label: cstring, on: ^bool) -> bool {
+	im.PushStyleVarVec2(.FramePadding, SMALL)
+	defer im.PopStyleVar()
+	return im.Checkbox(label, on)
+}
+
+@(private = "file")
+radio :: proc(label: cstring, on: bool) -> bool {
+	im.PushStyleVarVec2(.FramePadding, SMALL)
+	defer im.PopStyleVar()
+	return im.RadioButton(label, on)
 }
 
 // A button over 1/share of the width that is left.

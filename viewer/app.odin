@@ -37,7 +37,9 @@ App :: struct {
 	hidden:  bool, // F1
 	mesh:    render.Mesh,
 	actions: [dynamic]ui.Action,
-	later:   [dynamic]ui.Command, // for the next frame: they need the other camera first
+	later:   [dynamic]ui.Command, // for the next frame: they need the other camera first, or a word said before
+	haze:    ui.Haze,
+	ground:  f32, // y; ui.Haze's heights are over it
 
 	screen:  ui.Screen,
 	notice:  string,
@@ -56,7 +58,7 @@ App :: struct {
 }
 app: App
 
-app_init :: proc(g: ^gpu.Device, window: glfw.WindowHandle, opts: Options) -> bool {
+app_init :: proc(g: ^gpu.Device, window: glfw.WindowHandle, scene: Scene, opts: Options) -> bool {
 	if !opts.gui do return true
 	mesh_ok: bool
 	app.mesh, mesh_ok = render.mesh_init(g)
@@ -64,6 +66,16 @@ app_init :: proc(g: ^gpu.Device, window: glfw.WindowHandle, opts: Options) -> bo
 	app.on = true
 	app.screen = .Start if opts.path == "" else .Scene
 	app.start.quality = .Full
+	// make's limits (workflow); 2 m only fits a scene in metres that is not
+	// a room, so never more than a twentieth of what there is
+	app.haze = {faintest = workflow.MIN_OPACITY, largest = min(workflow.MAX_SIZE, 0.05 * scene.info.extent)}
+	app.haze.largest_max = 4 * app.haze.largest
+	// heights from the ground to over all but the highest twentieth: past
+	// the end of the slider there is no limit, and that is where it starts
+	app.ground = scene.ground_y
+	app.haze.highest_max = 1.25 * max(scene.default_heights[1] - scene.ground_y, 0.1)
+	app.haze.highest = app.haze.highest_max
+	if opts.path != "" do glfw.SetWindowTitle(window, fmt.ctprintf("%s - osplat", filepath.base(opts.path)))
 	if app.screen == .Start do input.grid = false // nothing to measure yet
 	glfw.SetDropCallback(window, proc "c" (w: glfw.WindowHandle, count: i32, paths: [^]cstring) {
 		context = runtime.default_context()
@@ -103,8 +115,9 @@ app_has_keyboard :: proc() -> bool {
 // the processes said since.
 app_update :: proc(window: glfw.WindowHandle, camera: Camera_Kind, ed: ^Cut_Editor) {
 	if !app.on do return
-	for c in app.later do app_do(c, window, camera, ed)
-	clear(&app.later)
+	later := len(app.later) // app_do may add to it
+	for i in 0 ..< later do app_do(app.later[i], window, camera, ed, again = true)
+	remove_range(&app.later, 0, later)
 	for a in app.actions do app_do(a, window, camera, ed)
 	clear(&app.actions)
 	if ed.said != "" {
@@ -124,7 +137,7 @@ app_say :: proc(s: string) {
 }
 
 @(private = "file")
-app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed: ^Cut_Editor) {
+app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed: ^Cut_Editor, again := false) {
 	switch v in a {
 	case ui.Set_Quality:
 		app.start.quality = ui.Quality(v)
@@ -133,13 +146,18 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed:
 	case ui.Set_Cut_Heights:
 		if ed.sel.kind == .None do return
 		cut_editor_heights(ed, v.bottom, v.top)
+	case ui.Set_Haze:
+		h := &app.haze
+		h.hidden, h.faintest, h.largest, h.highest = v.hidden, v.faintest, v.largest, v.highest
+		ed.clean = {min_opacity = h.faintest, max_size = h.largest, below = app.ground + h.highest, capped = h.highest < h.highest_max} if h.hidden else {}
+		ed.changed = true
 	case ui.Command:
 		// a cut is drawn from above, the tour flies the other camera: go
 		// there first, and ask again next frame
 		needs := camera
 		#partial switch v {
-		case .Cut_Draw, .Cut_Shape, .Cut_Whole, .Cut_Apply, .Cut_Clear, .Cut_Save: needs = .Game
-		case .Tour:                                                                needs = .Orbit
+		case .Cut_Draw, .Cut_Shape, .Cut_Whole, .Cut_Apply: needs = .Game
+		case .Tour:                                         needs = .Orbit
 		}
 		if needs != camera {
 			input.switch_camera = true
@@ -170,11 +188,18 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed:
 		case .Cut_Draw:   input.select = true
 		case .Cut_Shape:  input.shape = true
 		case .Cut_Whole:  input.contain = true
-		case .Cut_Apply:  input.apply = true
-		case .Cut_Clear:
-			input.clear = true
-			if ed.applied.kind != .None do input.apply = true // with nothing drawn: takes the applied one off
-		case .Cut_Save: input.export = true
+		case .Cut_Apply:
+			input.apply = true
+			if ed.selecting do input.select = true // drawn and hidden: done drawing
+		case .Cut_Clear:  ed.sel, ed.applied, ed.selecting, ed.changed = {}, {}, false, true
+		case .Save:
+			// the window stands still while it writes, so say so a frame before
+			if again {
+				input.export = true
+			} else {
+				app_say("Saving, a moment...")
+				append(&app.later, v)
+			}
 		}
 	}
 }
@@ -393,6 +418,7 @@ app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene:
 		v.scene = {
 			name = filepath.base(opts.path), splats = int(vw.splats.count), touring = touring,
 			has_colour = vw.project.sh_degree > 0, colour = vw.project.sh_on, above = camera == .Game, grid = input.grid,
+			haze = app.haze, savable = ed.applied.kind != .None || app.haze.hidden,
 			cut = {
 				drawing = ed.selecting, ellipse = ed.shape == .Ellipse, drawn = ed.sel.kind != .None && (ed.selecting || ed.sel != opts.cut), // a --cut is in the file shown already
 				applied = ed.applied.kind != .None, current = ed.sel == ed.applied, whole = ed.sel.contain,

@@ -117,6 +117,14 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 			if cut_editor_keys(&ed, opts, scene) do sorted_view = {} // the sorted splats were chosen with the other cut
 			if opts.turn != 0 do cpu.game_turn(&game, opts.turn * dt)
 		}
+		if ed.changed {
+			ed.changed = false
+			sorted_view = {}
+		}
+		if input.export {
+			delete(ed.said)
+			ed.said = cut_editor_export(ed, opts, scene)
+		}
 		if input.tour && camera != .Orbit do fmt.println("tour: T flies the orbit camera (V)")
 		input.tour = false
 		if input.sh {
@@ -184,12 +192,13 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene
 			}
 		case .Game:
 			pcam = cpu.game_camera(game, art_px, {w, h}, extent)
-			pcam.cut = ed.applied
 			half := cpu.game_half_size(game, art_px, {w, h})
 			resort = cpu.game_needs_sort(sorted_view, game, half)
 			if resort do sorted_view = cpu.game_sorted_now(game, half)
 			render.art_ensure(g, &vw.art, u32(art_px.x), u32(art_px.y))
 		}
+		// what is hidden live is hidden from both cameras
+		pcam.cut, pcam.clean = ed.applied, ed.clean
 		vw.timer.record = time.tick_diff(start, now) > WARM_UP
 		if camera == .Game && vw.timer.record {
 			fs.game_frames += 1

@@ -82,10 +82,11 @@ usage :: proc() {
   --tour-lap S   seconds a lap, default 36
   --tour-radius M  fly M metres from the middle instead of round the cut: a drone's own radius shows a place best
   --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
-  --export OUT     with --cut, --crop, --min-opacity, --max-size or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
+  --export OUT     with --cut, --crop, --min-opacity, --max-size, --below or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
   --min-opacity O  drop the floaters: splats fainter than O (0 to 1); 0.05 for sandtable
   --max-size M   drop splats longer than M metres: the blobs that stand in for sky; 2 for sandtable
+  --below Y      drop splats higher than Y metres (y, from where the scene's origin is): the sky over a roof
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --train N      repair what --keep left: N steps against renders of the capture before --keep
                  from 96 views (every 8th held out to judge it), then open the viewer on the
@@ -310,6 +311,10 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.clean.max_size = strconv.parse_f32(v) or_return
 			if !(o.clean.max_size > 0) do return o, false
+		case "--below":
+			v := next(args, &i) or_return
+			o.clean.below = strconv.parse_f32(v) or_return
+			o.clean.capped = true
 		case "--colmap":
 			o.colmap = next(args, &i) or_return
 			if strings.has_prefix(o.colmap, "--") {
@@ -510,7 +515,7 @@ resolve_options :: proc(o: ^Options) -> bool {
 	}
 	if photo_training {
 		if o.keep < 1 || o.crop != nil || cpu.clean_active(o.clean) {
-			fmt.eprintln("photos: --keep, --crop, --min-opacity and --max-size do not go with training on photos: --cut says which splats train, and every splat draws")
+			fmt.eprintln("photos: --keep, --crop, --min-opacity, --max-size and --below do not go with training on photos: --cut says which splats train, and every splat draws")
 			return false
 		}
 		if o.export == "" {

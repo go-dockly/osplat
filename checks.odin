@@ -164,6 +164,11 @@ run_checks :: proc(g: ^gpu.Device, vw: ^viewer.Viewer, src: Source, opts: Option
 		whole_cam := cut_cam
 		whole_cam.cut.contain = true
 		check.done("view projection cut, whole", render.project_check(g, &vw.project, src.cloud, {cut_cam, whole_cam}, {"cut", "whole"}))
+		// the floaters hidden live, by each limit alone: the median splat's
+		faint_cam, large_cam, high_cam := cams[0], cams[0], cams[0]
+		high_cam.clean = {below = src.info.center.y, capped = true}
+		faint_cam.clean.min_opacity, large_cam.clean.max_size = cpu.clean_medians(src.cloud)
+		check.done("view projection clean", render.project_check(g, &vw.project, src.cloud, {faint_cam, large_cam, high_cam}, {"faint", "large", "high"}))
 	}
 	// the reproject kernel; the game's tiles are drawn from what it leaves
 	if C & {.View, .Tiles, .Train} != {} {

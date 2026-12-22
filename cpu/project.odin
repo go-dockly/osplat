@@ -32,9 +32,10 @@ Project_Camera :: struct {
 	// each side: sandtable's game camera sorts and draws what reaches its
 	// view plus CULL_MARGIN (0.3). 0: the target itself.
 	margin: f32,
-	// Applied live in the game camera (Enter): the splats outside it are
-	// dropped before anything else. kind None: no cut.
+	// Applied live (Enter in the game camera, for both cameras): the splats
+	// outside it are dropped before anything else. kind None: no cut.
 	cut:    Cut,
+	clean:  Clean, // the floaters, live too: --min-opacity's, --max-size's and --below's test
 }
 
 // One visible splat after projection; the layout the GPU writes (32 bytes).
@@ -53,12 +54,14 @@ Cull :: enum {
 	Near_Far,  // outside the depth range: the quad would be clipped whole
 	Off_Screen, // the quad does not touch the target
 	Cut,        // outside the cut (cpu/cut.odin)
+	Clean,      // too faint, too large or too high (cpu/prune.odin)
 }
 
 // cull_off_screen false: the reproject pass (render/project.odin), which refreshes
 // splats already chosen and keeps them whether or not they reach the view.
 project_splat :: proc(p: Packed_Splat, cam: Project_Camera, cull_off_screen := true) -> (out: Projected, cull: Cull) {
 	if !inside_cut_splat(cam.cut, p) do return out, .Cut
+	if clean_drops(cam.clean, p) do return out, .Clean
 	mean := [4]f32{p.pos.x, p.pos.y, p.pos.z, 1}
 	tv := cam.view * mean
 	clip := cam.proj * tv

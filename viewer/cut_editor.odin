@@ -21,6 +21,8 @@ Cut_Editor :: struct {
 	heights:   [2]f32,       // the bottom and top a new cut gets: the last ones set
 	drag:      cpu.Cut_Drag,
 	dragging:  bool,
+	clean:     cpu.Clean,    // the floaters hidden live (the interface)
+	changed:   bool,         // what is hidden was changed from outside: the sorted splats are stale
 	said:      string,       // what the last export came to, for the interface to show and free
 }
 
@@ -63,7 +65,8 @@ cut_editor_drag :: proc(ed: ^Cut_Editor, game: cpu.Game, cursor, win_pts, art_px
 	}
 }
 
-// This frame's keys for the cut (B, O, Backspace, I, X, Up and Down, Enter).
+// This frame's keys for the cut (B, O, Backspace, I, Up and Down, Enter); X
+// is the loop's, for both cameras.
 // True after Enter: the cut applied may have changed, so the splats sorted
 // for the other one are stale.
 cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, scene: Scene) -> (resort: bool) {
@@ -79,10 +82,6 @@ cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, scene: Scene) -> (resort
 	if input.contain && ed.sel.kind != .None {
 		ed.sel.contain = !ed.sel.contain
 		fmt.printfln("cut: %s (Enter applies)", "whole splats only: a splat's visible extent must fit inside" if ed.sel.contain else "by the splat's centre")
-	}
-	if input.export {
-		delete(ed.said)
-		ed.said = cut_editor_export(ed^, opts, scene)
 	}
 	if ed.selecting && ed.sel.kind != .None && (input.top_steps != 0 || input.bottom_steps != 0) {
 		if !ed.sel.heights do ed.sel.heights, ed.sel.bottom, ed.sel.top = true, ed.heights.x, ed.heights.y
@@ -108,9 +107,9 @@ cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, scene: Scene) -> (resort
 // if the file was pruned at load. <source>_cut.ply and .spz from a .ply,
 // _cut.spz from a .spz.
 cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) -> (said: string) {
-	if ed.applied.kind == .None && opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
+	if ed.applied.kind == .None && !cpu.clean_active(ed.clean) && opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
 		fmt.println("export: nothing cut or pruned (B, draw, Enter; or --cut, --crop, --keep)")
-		return strings.clone("Nothing is trimmed yet.")
+		return strings.clone("Nothing is hidden yet: there is nothing to save.")
 	}
 	base := cpu.export_path(opts.path)
 	spz_out := fmt.tprintf("%s.spz", strings.trim_suffix(base, ".ply"))
@@ -118,7 +117,7 @@ cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene) -> (said:
 		trimmed := strings.trim_suffix(strings.trim_suffix(opts.path, ".spz"), ".SPZ")
 		spz_out = fmt.tprintf("%s_cut.spz", trimmed)
 	}
-	if !spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, live = ed.applied}) {
+	if !spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, live = ed.applied, live_clean = ed.clean}) {
 		return strings.clone("It could not be saved: the terminal says why.")
 	}
 	return fmt.aprintf("Saved beside the original as %s%s.", filepath.base(spz_out), " and .ply" if scene.is_ply else "")

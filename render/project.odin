@@ -55,7 +55,11 @@ struct Params {
 	cut_contain: u32, // 1: the splat's visible extent must fit, not just its centre
 	footprint: u32,   // cpu.Footprint: 0 sandtable's 3σ, 1 Brush's (0071)
 	sh_degree: u32,   // 0: the base colour alone
-	_p: u32,
+	min_opacity: f32, // cpu.Clean: fainter or longer than these is dropped; 0: no limit
+	max_size: f32,
+	below: f32,       // nothing over this y, if capped
+	capped: u32,
+	_p0: u32,
 }
 
 struct Projected {
@@ -154,6 +158,12 @@ fn project_one(s: Splat, cull_screen: bool) -> Result {
 	if (P.cut_kind != 0u) {
 		if (cut_measure(vec2<f32>(s.pos[0], s.pos[2])) > 1.0) { return r; }
 		if (P.cut_heights != 0u && (s.pos[1] < P.cut_y.x || s.pos[1] > P.cut_y.y)) { return r; }
+	}
+	if (P.capped != 0u && s.pos[1] > P.below) { return r; }
+	if (P.min_opacity > 0.0 && f32(s.rgba >> 24u) / 255.0 < P.min_opacity) { return r; }
+	if (P.max_size > 0.0) {
+		let axes = unpack2x16float(s.scale.x);
+		if (max(max(axes.x, axes.y), unpack2x16float(s.scale.y).x) > P.max_size) { return r; }
 	}
 	let tv = P.view * vec4<f32>(s.pos[0], s.pos[1], s.pos[2], 1.0);
 	let clip = P.proj * tv;
@@ -337,9 +347,13 @@ Project_Params :: struct {
 	cut_contain:   u32,
 	footprint:     u32, // cpu.footprint
 	sh_degree:     u32,
+	min_opacity:   f32,
+	max_size:      f32,
+	below:         f32,
+	capped:        u32,
 	_pad:          u32,
 }
-#assert(size_of(Project_Params) == 224)
+#assert(size_of(Project_Params) == 240)
 
 PROJECT_WG :: 256
 
@@ -456,6 +470,10 @@ project_set_camera :: proc(g: ^gpu.Device, p: ^Project, cam: cpu.Project_Camera,
 		cut_contain = u32(cam.cut.contain),
 		footprint = u32(cpu.footprint),
 		sh_degree = p.sh_degree if p.sh_on && !cam.ortho else 0,
+		min_opacity = cam.clean.min_opacity,
+		max_size  = cam.clean.max_size,
+		below     = cam.clean.below,
+		capped    = u32(cam.clean.capped),
 	}
 	params.cut_u, params.cut_v = cpu.cut_axes(cam.cut.angle)
 	wgpu.QueueWriteBuffer(g.queue, p.params, 0, &params, size_of(params))

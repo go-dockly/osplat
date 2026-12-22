@@ -29,7 +29,8 @@ Export_Filter :: struct {
 	crop: [][2]f32, // at least 3 points; nil: none
 	keep: f32,      // the share of what the cut and crop leave; 0 or 1: all
 	live: Cut,
-	clean: Clean,   // --min-opacity, --max-size: after the crop, before keep
+	live_clean: Clean, // the floaters hidden live, with it
+	clean: Clean,   // --min-opacity, --max-size, --below: after the crop, before keep
 }
 
 // Which splats an export keeps: `loaded[i]` says whether the loader kept
@@ -42,7 +43,7 @@ export_select :: proc(splats: []Packed_Splat, loaded: []bool, f: Export_Filter, 
 		if !loaded[i] do continue
 		if f.cut.kind != .None && !inside_cut_splat(f.cut, p) do continue
 		if len(f.crop) >= 3 && !inside_footprint(f.crop, p.pos.x, p.pos.z) do continue
-		if clean_faint(f.clean, p) || clean_large(f.clean, p) do continue
+		if clean_drops(f.clean, p) do continue
 		append(&cand, i)
 	}
 	if f.keep > 0 && f.keep < 1 {
@@ -54,6 +55,7 @@ export_select :: proc(splats: []Packed_Splat, loaded: []bool, f: Export_Filter, 
 		for c in cand do keep[c] = true
 	}
 	if f.live.kind != .None do for p, i in splats do if keep[i] && !inside_cut_splat(f.live, p) do keep[i] = false
+	if clean_active(f.live_clean) do for p, i in splats do if clean_drops(f.live_clean, p) do keep[i] = false
 	return keep
 }
 
@@ -144,8 +146,11 @@ export_header :: proc(src_header: string, count: int, f: Export_Filter) -> (stri
 				for q, k in f.crop do fmt.sbprintf(&b, "%s%g,%g", ";" if k > 0 else "", q.x, q.y)
 				strings.write_string(&b, "\"\n")
 			}
-			if f.clean.min_opacity > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: --min-opacity %g\n", f.clean.min_opacity)
-			if f.clean.max_size > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: --max-size %g\n", f.clean.max_size)
+			for c in ([]Clean{f.clean, f.live_clean}) {
+				if c.min_opacity > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: --min-opacity %g\n", c.min_opacity)
+				if c.max_size > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: --max-size %g\n", c.max_size)
+				if c.capped do fmt.sbprintf(&b, "comment cleaned by osplat: --below %g\n", c.below)
+			}
 			if f.keep > 0 && f.keep < 1 do fmt.sbprintf(&b, "comment pruned by osplat: --keep %g\n", f.keep)
 			fmt.sbprintf(&b, "element vertex %d\n", count)
 			found = true

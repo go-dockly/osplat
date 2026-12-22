@@ -21,7 +21,7 @@ odin build . -out:osplat -o:speed -define:GUI=true
 |---|---|
 | Start | choose or drop a folder of videos (or one), quick look (7,000 steps) or full, & make. A dropped `.ply` or `.spz` is opened |
 | Working | the step, how far, how long still. *See it so far* opens the last checkpoint (every 5,000 steps) in a window of its own. *Stop* & closing the window stop everything; the same folder goes on from its last save |
-| Splat | tour, camera, colour, & the trim: draw what to keep, hide the rest, save it as `NAME_cut` |
+| Splat | camera, tour, colour. *Hide haze and sky* drops what is too faint or too big to be a surface, live, with `make`'s limits to start from (5%, 2 m; less in a small scene) & a slider for each; a third sets how high the scene goes, for sky that is neither. *Trim the edges* draws what to keep. *Save what is left* writes `NAME_cut.ply` & `.spz` beside the original |
 
 The result is written into the folder of videos (`home/home.ply`), or beside the one video. Several videos: `--matcher loops` is on by itself. `F1` hides the panel, `--no-gui` leaves it out. `Esc` does not quit while something is made.
 
