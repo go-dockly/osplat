@@ -32,6 +32,14 @@ import "workflow"
 main :: proc() {
 	// the whole way from a video, each step this program again
 	if len(os.args) > 1 && os.args[1] == "make" do os.exit(workflow.make_scene(os.args[2:]))
+	if len(os.args) > 1 && os.args[1] == "sky" {
+		again := len(os.args) == 4 && os.args[3] == "--again"
+		if len(os.args) != 3 && !again {
+			fmt.eprintln("usage: osplat sky DIR [--again]   DIR: the folder of the videos, after osplat make")
+			os.exit(2)
+		}
+		os.exit(0 if train.sky_command(os.args[2], again) else 1)
+	}
 	opts, ok := parse_options(os.args[1:])
 	if opts.help {
 		usage()
@@ -65,11 +73,19 @@ main :: proc() {
 	// --export reads the source itself: no load, no window (not with --train:
 	// then it writes the trained splats)
 	if opts.export != "" && opts.train < 0 {
-		if opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
-			fmt.eprintln("export: give what to keep with --cut, --crop, --min-opacity, --max-size, --below or --keep")
+		if opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 && opts.sky == "" {
+			fmt.eprintln("export: give what to keep with --cut, --crop, --min-opacity, --max-size, --below, --keep or --sky")
 			os.exit(1)
 		}
-		if !spz.export_cut(opts.path, opts.export, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep}) do os.exit(1)
+		marks: []cpu.Marks
+		if opts.sky != "" {
+			src := load_source(opts)
+			floating, sky_ok := train.sky_floating(opts.sky, src.cloud)
+			if !sky_ok do os.exit(1)
+			marks = make([]cpu.Marks, len(src.cloud))
+			for i in floating do marks[i] = {.Deleted}
+		}
+		if !spz.export_cut(opts.path, opts.export, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, marks = marks}) do os.exit(1)
 		os.exit(0)
 	}
 
@@ -118,6 +134,11 @@ main :: proc() {
 	// is not what is in the file, so there is nothing to remove it from
 	defer delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud)
 	shown := src.cloud if opts.path != "" && opts.train < 0 else nil
+
+	if opts.sky != "" && shown != nil {
+		sky_ok: bool
+		if opts.floating, sky_ok = train.sky_floating(opts.sky, shown); !sky_ok do os.exit(1)
+	}
 
 	if !viewer.app_init(&g, window, src, opts) do os.exit(1)
 	defer viewer.app_destroy()

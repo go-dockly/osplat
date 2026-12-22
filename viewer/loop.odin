@@ -42,7 +42,8 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 	camera := opts.camera
 	sorted_view: cpu.Game_Sorted // the view the cached splats were sorted for
 	ed := cut_editor_init(opts, scene)
-	er := eraser_init(cloud, extent)
+	er := eraser_init(cloud, extent, opts.floating)
+	if len(opts.floating) > 0 do input.sky = true
 	defer eraser_destroy(&er)
 	sw := sweep_init(opts)
 	defer sweep_destroy(&sw)
@@ -96,6 +97,13 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			if camera != .Orbit do input.switch_camera = true
 			eraser_switch(&er, !er.on)
 			tour.on &&= !er.on
+		}
+		if input.sky {
+			input.sky = false
+			if eraser_sky(&er, ed.applied, ed.clean) {
+				if camera != .Orbit do input.switch_camera = true
+				tour.on = false
+			}
 		}
 		if er.on && (input.tour || input.switch_camera && camera == .Orbit) do eraser_switch(&er, false)
 		if input.escape {

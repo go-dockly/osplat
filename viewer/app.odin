@@ -195,6 +195,7 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed:
 			if ed.selecting do input.select = true // drawn and hidden: done drawing
 		case .Cut_Clear:  ed.sel, ed.applied, ed.selecting, ed.changed = {}, {}, false, true
 		case .Erase:        input.erase = true
+		case .Erase_Sky:    input.sky = true
 		case .Erase_Delete: eraser_delete(er, ed.applied, ed.clean)
 		case .Erase_Undo:   eraser_undo(er)
 		case .Erase_Clear:  eraser_clear(er)
@@ -426,7 +427,7 @@ app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene:
 			has_colour = vw.project.sh_degree > 0, colour = vw.project.sh_on, above = camera == .Game, grid = input.grid,
 			haze = app.haze, savable = ed.applied.kind != .None || app.haze.hidden || er.deleted > 0,
 			erase = {
-				on = er.on, possible = er.cloud != nil, selected = er.selected, deleted = er.deleted, undo = len(er.undo) > 0,
+				on = er.on, possible = er.cloud != nil, sky = len(er.floating) > 0, selected = er.selected, deleted = er.deleted, undo = len(er.undo) > 0,
 				alike = eraser_alike(er), alike_min = 100 * (1 - ERASE_UNLIKE_MAX), far = er.far, far_max = er.far_max, note = er.note,
 			},
 			cut = {

@@ -68,6 +68,7 @@ struct Train_Params {
 	_r0: u32,
 	_r1: u32,
 	_r2: u32,
+	sky: vec4<f32>,         // the background of the pixels whose dl_dc.w is 1 (--photo-sky)
 }
 
 @group(0) @binding(0) var<uniform> TP: Train_Params;
@@ -211,12 +212,14 @@ fn backward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocat
 	var mine = 0xffffffffu; // this pixel's last fragment: where it joins the walk
 	var T = 0.0;
 	var g = vec3<f32>(0.0);
+	var acc = TP.background.rgb; // the colour behind, unoccluded
 	if (inside) {
 		let i = py * u32(TP.screen.x) + px;
 		let pr = pixels[i];
 		mine = pr.x;
 		T = bitcast<f32>(pr.y);
 		g = dl_dc[i].rgb;
+		if (dl_dc[i].w > 0.5) { acc = TP.sky.rgb; }
 	}
 	let a_final = max(1.0 - T, 1e-5); // the pixel's alpha, for Brush's refine weight
 	if (t == 0u) {
@@ -230,7 +233,6 @@ fn backward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocat
 	if (t == 0u) { first_now = atomicLoad(&first); }
 	let hi = workgroupUniformLoad(&r_hi);
 	var start = max(workgroupUniformLoad(&first_now), workgroupUniformLoad(&r_lo));
-	var acc = TP.background.rgb; // the colour behind, unoccluded
 	// back to front: far to near, from the farthest pixel's last fragment
 	loop {
 		if (start >= hi) { break; }
@@ -283,8 +285,9 @@ Blend_Params :: struct {
 	background: [4]f32, // alpha_max in w
 	refine_on:  u32,
 	_r:         [3]u32,
+	sky:        [4]f32, // the background where dl_dc's w is 1 (--photo-sky)
 }
-#assert(size_of(Blend_Params) == 48)
+#assert(size_of(Blend_Params) == 64)
 
 SPLAT_BYTES :: 48
 GRAD_FLOATS :: cpu.BLEND_PARAMS // 9 a slot
@@ -391,11 +394,12 @@ blend_init_on :: proc(g: ^gpu.Device, on: Blend_On) -> (tb: Blend, ok: bool) {
 	return tb, true
 }
 
-blend_set :: proc(g: ^gpu.Device, tb: ^Blend, background: [3]f32, alpha_max: f32) {
+blend_set :: proc(g: ^gpu.Device, tb: ^Blend, background: [3]f32, alpha_max: f32, sky := [3]f32{}) {
 	params := Blend_Params{
 		screen = {f32(tb.w), f32(tb.h)}, tiles_x = tb.tiles_x, n = tb.n,
 		background = {background.r, background.g, background.b, alpha_max},
 		refine_on = 1 if tb.refine_on else 0,
+		sky = {sky.r, sky.g, sky.b, 0},
 	}
 	wgpu.QueueWriteBuffer(g.queue, tb.params, 0, &params, size_of(params))
 }
@@ -440,6 +444,8 @@ check_weight :: proc(x, y: int) -> [3]f32 {
 BLEND_IMAGE_TOLERANCE :: 2e-3    // per channel, most pixels
 BLEND_GRAD_TOLERANCE :: 1e-2     // per splat and group, relative
 BLEND_BAD_SHARE :: 2e-3          // splats allowed over it
+@(private = "file")
+BLEND_CHECK_SKY :: [3]f32{0.9, 0.2, 0.6}
 
 // blend_check's state: the blend on the cloud's splats from cam, what it
 // read back, and the verdicts.
@@ -502,12 +508,12 @@ blend_check :: proc(g: ^gpu.Device, p: ^render.Project, s: ^render.Sort, tl: ^re
 	}
 	bg8 := render.BACKGROUND
 	bc.bg = [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
-	blend_set(bc.g, &bc.tb, bc.bg, bc.alpha_max)
+	blend_set(bc.g, &bc.tb, bc.bg, bc.alpha_max, BLEND_CHECK_SKY)
 	bc.w, bc.h = int(bc.tb.w), int(bc.tb.h)
 	bc.weights = make([][4]f32, bc.w * bc.h)
 	for y in 0 ..< bc.h do for x in 0 ..< bc.w {
 		c := check_weight(x, y)
-		bc.weights[y * bc.w + x] = {c.r, c.g, c.b, 0}
+		bc.weights[y * bc.w + x] = {c.r, c.g, c.b, 1 if (x / 8 + y / 8) % 3 == 0 else 0} // a third as if sky
 	}
 	wgpu.QueueWriteBuffer(bc.g.queue, bc.tb.dl_dc, 0, raw_data(bc.weights), uint(len(bc.weights) * 16))
 
@@ -568,9 +574,13 @@ blend_check_cpu :: proc(bc: ^Blend_Check) -> bool {
 	defer delete(img)
 	dl := make([][3]f64, bc.w * bc.h)
 	defer delete(dl)
-	for c, i in bc.weights do dl[i] = {f64(c.r), f64(c.g), f64(c.b)}
 	bc.grads = make([]cpu.Blend_Grad, bc.n)
-	cpu.blend_backward(bc.splats, bc.order, bc.w, bc.h, bg64, f64(bc.alpha_max), bc.px, dl, bc.grads)
+	// the pixels of each background in turn, the others weighing nothing
+	sky64 := [3]f64{f64(BLEND_CHECK_SKY.r), f64(BLEND_CHECK_SKY.g), f64(BLEND_CHECK_SKY.b)}
+	for behind, k in ([][3]f64{bg64, sky64}) {
+		for c, i in bc.weights do dl[i] = {f64(c.r), f64(c.g), f64(c.b)} if int(c.a) == k else {}
+		cpu.blend_backward(bc.splats, bc.order, bc.w, bc.h, behind, f64(bc.alpha_max), bc.px, dl, bc.grads)
+	}
 
 	bc.img_over = 0
 	for c, i in img do for k in 0 ..< 3 {

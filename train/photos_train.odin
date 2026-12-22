@@ -112,6 +112,8 @@ Photo_Score :: struct {
 	psnr_cut:   f64, // the cut's pixels, mean over the photos that show any
 	photos:     int,
 	cut_photos: int,
+	sky:        f64, // of the light of the open sky, the share the splats hold back; mean over the photos that show any
+	sky_photos: int,
 	pairs:      int, // the most tile pairs a photo wanted
 }
 
@@ -151,17 +153,21 @@ photo_cache_load :: proc(ps: ^Photo_Set, list: []int, rgb: [][]u8) -> bool {
 }
 
 // The step's splats against the photos in idx. masks (per image, nil for
-// none): the cut's pixels.
+// none): the cut's pixels. sky (per image, nil for none): what a photo shows of
+// it and its edge is left out of the scores, and how much is drawn before it
+// is counted.
 @(private = "file")
-photo_score :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, idx: []int, rgb: [][]u8, masks: [][]u8, extent: f32) -> (sc: Photo_Score) {
+photo_score :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, idx: []int, rgb: [][]u8, masks: [][]u8, extent: f32, sky: []cpu.Sky_View = nil) -> (sc: Photo_Score) {
 	px := int(st.w * st.h)
 	size := u64(px) * 16 + 16
 	rb := wgpu.DeviceCreateBuffer(g.device, &{label = "photo score readback", usage = {.MapRead, .CopyDst}, size = size})
 	defer gpu.release_buffer(rb)
 	img := make([][3]f64, px)
 	tgt := make([][3]f64, px)
+	out := make([]bool, px)
 	defer delete(img)
 	defer delete(tgt)
+	defer delete(out)
 	for i in idx {
 		project_set_camera(g, &st.tp, photo_camera(ps, i, extent))
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
@@ -175,9 +181,24 @@ photo_score :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, idx: []int, rgb: 
 		sc.pairs = max(sc.pairs, int(([^]u32)(&bytes[px * 16])[2]))
 		p := rgb[i]
 		se, se_cut: f64
-		n_cut := 0
+		n_cut, n_sky, n_out := 0, 0, 0
+		before_sky: f64
 		m := masks[i] if masks != nil else nil
+		view := sky[i] if sky != nil else {}
 		for k in 0 ..< px {
+			if view.mask != nil {
+				w := photo_sky_w(view.mask[k / int(st.w) * view.h / int(st.h) * view.w + k % int(st.w) * view.w / int(st.w)])
+				if w == 0 {
+					n_sky += 1
+					before_sky += 1 - f64(a[k].a)
+				}
+				out[k] = w < 1
+				if out[k] {
+					img[k], tgt[k] = {}, {}
+					n_out += 1
+					continue
+				}
+			}
 			e: f64
 			for c in 0 ..< 3 {
 				img[k][c] = clamp(f64(a[k][c]), 0, 1) // as the photo: a render over 1 shows as 1
@@ -192,9 +213,21 @@ photo_score :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, idx: []int, rgb: 
 			}
 		}
 		wgpu.BufferUnmap(rb)
-		sc.psnr += 10 * math.log10(1 / max(se / f64(3 * px), 1e-12))
+		own := max(px - n_out, 1) // the photo without its sky
+		sc.psnr += 10 * math.log10(1 / max(se / f64(3 * own), 1e-12))
 		sc.ssim += cpu.loss_l1_ssim(img, tgt, int(st.w), int(st.h)).ssim
-		sc.fitted += cpu.psnr_fitted(img, tgt)
+		if n_out > 0 { // the sky, black in both, is not to be fitted
+			j := 0
+			for k in 0 ..< px do if !out[k] {
+				img[j], tgt[j] = img[k], tgt[k]
+				j += 1
+			}
+		}
+		sc.fitted += cpu.psnr_fitted(img[:own], tgt[:own])
+		if n_sky > 0 {
+			sc.sky += before_sky / f64(n_sky)
+			sc.sky_photos += 1
+		}
 		sc.photos += 1
 		if n_cut > 0 {
 			sc.psnr_cut += 10 * math.log10(1 / max(se_cut / f64(3 * n_cut), 1e-12))
@@ -206,6 +239,7 @@ photo_score :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, idx: []int, rgb: 
 		sc.ssim /= f64(sc.photos)
 		sc.fitted /= f64(sc.photos)
 	}
+	if sc.sky_photos > 0 do sc.sky /= f64(sc.sky_photos)
 	if sc.cut_photos > 0 do sc.psnr_cut /= f64(sc.cut_photos)
 	return
 }
@@ -236,6 +270,7 @@ Photo_Train_Options :: struct {
 	exposure:         bool,        // --photo-exposure: a gain and offset per photo
 	exposure_from:    int,         // --photo-exposure-from: after this many steps
 	hold_out:         cpu.Hold_Out, // --hold-out, --hold-out-video
+	sky:              bool,        // --photo-sky: open sky is kept empty (train/sky.odin)
 	bake_path:        string,      // the .ply whose SH become the base colour (--photo-bake-sh); "": none
 	from_points:      bool,        // the splats are COLMAP's points, not a capture
 	max_splats:       int,         // > 0: densify up to this (--from-points, or --recipe mcmc on a capture)
@@ -269,6 +304,7 @@ Photo_Run :: struct {
 	used, held, probe:  [dynamic]int,       // train on, held out and scored, the training score's
 	all:                []int,              // used then held
 	rgb:                [][]u8,             // each photo, decoded once
+	sky:                []cpu.Sky_View,     // --photo-sky: where each shows open sky; nil: not asked for
 	radius:             f64,                // 1.1 times the farthest training camera from their mean
 	order:              []int,              // used, shuffled each pass
 	tgt:                [][4]f32,           // the next step's target
@@ -350,6 +386,7 @@ photo_run_destroy :: proc(run: ^Photo_Run) {
 	delete(run.cap_sh)
 	delete(run.params)
 	delete(run.all)
+	sky_free(run.sky)
 	for r in run.rgb do delete(r)
 	delete(run.rgb)
 	delete(run.frozen)
@@ -384,8 +421,8 @@ photo_train :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: 
 	photo_run_train(run, first) or_return
 	run.secs = time.duration_seconds(time.tick_since(run.t1))
 	if run.brush do blend_set(run.g, &run.st.tb, run.bg, cpu.ALPHA_MAX_TRAIN)
-	run.after = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent)
-	run.tafter = photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent)
+	run.after = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
+	run.tafter = photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 	photo_report("after ", run.after, run.tafter, &run.before, &run.tbefore, run.masks != nil)
 	photo_clip_line(run.g, &run.st, &run.ps, run.held[:], run.extent) or_return
 	if run.o.lod.levels > 0 do photo_run_lod(run) or_return
@@ -504,6 +541,13 @@ photo_run_photos :: proc(run: ^Photo_Run) -> bool {
 		"photos: %d decoded in %.1f s, %.2f GB as 8-bit RGB",
 		len(run.all), time.duration_seconds(time.tick_since(tl)), f64(len(run.all) * run.ps.w * run.ps.h * 3) / 1e9,
 	)
+	if run.o.sky {
+		sky_make_for(&run.ps) or_return // where they are missing
+		run.sky = sky_load(&run.ps) or_return
+		n := 0
+		for v in run.sky do if v.mask != nil do n += 1
+		fmt.printfln("photos: open sky is kept empty (--photo-sky): %d of %d photos show some; it is left out of their scores", n, len(run.sky))
+	}
 	// 0069, --all-photos: the held-out photos train too, as Brush's export of a
 	// mission trained on every photo; they are still scored, as a training score
 	if run.o.all_photos {
@@ -659,8 +703,8 @@ photo_run_masks :: proc(run: ^Photo_Run) -> bool {
 @(private = "file")
 photo_run_score_before :: proc(run: ^Photo_Run) -> bool {
 	ts := time.tick_now()
-	run.before = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent)
-	run.tbefore = photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent)
+	run.before = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
+	run.tbefore = photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 	photo_report("before", run.before, run.tbefore, nil, nil, run.masks != nil)
 	fmt.printfln("photos: scoring %d photos takes %.1f s", len(run.held) + len(run.probe), time.duration_seconds(time.tick_since(ts)))
 	if max(run.before.pairs, run.tbefore.pairs) > int(run.st.capacity) {
@@ -766,7 +810,7 @@ photo_run_begin :: proc(run: ^Photo_Run) {
 	run.order = slice.clone(run.used[:])
 	rand.shuffle(run.order)
 	run.tgt = make([][4]f32, run.px)
-	photo_to_target(run.rgb[run.order[0]], run.tgt)
+	photo_run_target(run, run.order[0])
 	run.clipped = 0
 	// --from-points: the refines' generator and their log's sums
 	run.refine_rng = rand.create(13)
@@ -804,6 +848,28 @@ photo_run_begin :: proc(run: ^Photo_Run) {
 	}
 }
 
+// Photo i as the loss's target, with where it shows sky.
+@(private)
+photo_run_target :: proc(run: ^Photo_Run, i: int) {
+	photo_to_target(run.rgb[i], run.tgt)
+	if run.sky != nil do photo_sky_to_target(run.sky[i], int(run.w), int(run.h), run.tgt)
+}
+
+// A step's background: Brush's noise, or the viewer's; behind the sky any
+// colour, another every step (fit_set_sky).
+@(private = "file")
+photo_run_background :: proc(run: ^Photo_Run) {
+	bg := cpu.brush_background(run.bg_gen) if run.brush else run.bg
+	if run.sky == nil {
+		if run.brush do blend_set(run.g, &run.st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+		return
+	}
+	sky: [3]f32
+	for &c in sky do c = rand.float32(run.bg_gen)
+	blend_set(run.g, &run.st.tb, bg, cpu.ALPHA_MAX_TRAIN, sky)
+	fit_set_sky(run.g, &run.f, true, bg, sky)
+}
+
 // Step s on its photo; the next photo's target made while the GPU runs it.
 // The step's slot in the log buffer.
 @(private = "file")
@@ -818,7 +884,7 @@ photo_run_step_once :: proc(run: ^Photo_Run, s: int) -> (r: u64) {
 	}
 	wgpu.QueueWriteBuffer(run.g.queue, run.f.target, 0, raw_data(run.tgt), uint(run.px * 16))
 	project_set_camera(run.g, &run.st.tp, photo_camera(&run.ps, i, run.extent))
-	if run.brush do blend_set(run.g, &run.st.tb, cpu.brush_background(run.bg_gen), cpu.ALPHA_MAX_TRAIN)
+	photo_run_background(run)
 	fit_set_step(run.g, &run.f, s + 1)
 	if run.st.sh != nil {
 		// Brush: every band from step 1, at its own rate
@@ -839,7 +905,7 @@ photo_run_step_once :: proc(run: ^Photo_Run, s: int) -> (r: u64) {
 	gpu.submit_wait(run.g, enc)
 	// the next photo while the GPU runs this step
 	if (s + 1) % len(run.order) == 0 do rand.shuffle(run.order)
-	if s + 1 < run.o.steps do photo_to_target(run.rgb[run.order[(s + 1) % len(run.order)]], run.tgt)
+	if s + 1 < run.o.steps do photo_run_target(run, run.order[(s + 1) % len(run.order)])
 	wgpu.DevicePoll(run.g.device, true)
 	return
 }
@@ -969,8 +1035,8 @@ photo_run_train :: proc(run: ^Photo_Run, first: int) -> bool {
 		if run.o.exposure && ((s + 1) % PHOTO_SCORE_EVERY == 0 || s == run.o.steps - 1) do photo_exposure_line(run.g, &run.f, run.erb, run.seen)
 		if (s + 1) % PHOTO_SCORE_EVERY == 0 && s + 1 < run.o.steps {
 			if run.brush do blend_set(run.g, &run.st.tb, run.bg, cpu.ALPHA_MAX_TRAIN) // scored on the viewer's background, as before
-			sc := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent)
-			tc := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent)
+			sc := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
+			tc := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 			photo_report(fmt.tprintf("step %d", s + 1), sc, tc, &run.before, &run.tbefore, run.masks != nil)
 			if !photo_write(run, checkpoint_path(run.o.export, s + 1)) do return false
 			progress.say({stage = "checkpoint", path = checkpoint_path(run.o.export, s + 1)})
@@ -995,7 +1061,7 @@ photo_run_lod_level :: proc(run: ^Photo_Run, level: int) -> (more, ok: bool) {
 	if !photo_write(run, lod_path(run.o.export, level - 1)) do return false, false
 	fmt.printfln("train: lod %d/%d: level %d written to %s", level, run.o.lod.levels, level - 1, lod_path(run.o.export, level - 1))
 	tsc := time.tick_now()
-	sens, sok := photo_lod_scores(run.g, &run.st, &run.f, &run.ps, run.used[:], run.rgb, run.extent, run.tgt)
+	sens, sok := photo_lod_scores(run.g, &run.st, &run.f, &run.ps, run.used[:], run.rgb, run.extent, run.tgt, run.sky)
 	if !sok do return false, false
 	defer delete(sens)
 	score_s := time.duration_seconds(time.tick_since(tsc))
@@ -1041,8 +1107,8 @@ photo_run_lod_level :: proc(run: ^Photo_Run, level: int) -> (more, ok: bool) {
 	kept := photo_lod_cut(run.g, &run.st, &run.f, &run.bref, keep) or_return
 	run.box_centre, run.box_extent, run.median_size = photo_brush_box(run.g, &run.st, &run.bref) or_return
 	blend_set(run.g, &run.st.tb, run.bg, cpu.ALPHA_MAX_TRAIN)
-	cs := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent)
-	tcs := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent)
+	cs := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
+	tcs := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 	photo_report(fmt.tprintf("lod %d cut", level), cs, tcs, &run.full, &run.tfull, run.masks != nil)
 
 	rr_sum, rr_n := photo_run_lod_repair(run, level) or_return
@@ -1052,8 +1118,8 @@ photo_run_lod_level :: proc(run: ^Photo_Run, level: int) -> (more, ok: bool) {
 		level, rr_n, rr_sum.pruned, rr_sum.replaced, rr_sum.oversized, rr_sum.grown, rr_sum.splats, kept, ", held there" if cap > 0 else "",
 	)
 	blend_set(run.g, &run.st.tb, run.bg, cpu.ALPHA_MAX_TRAIN)
-	run.after = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent)
-	run.tafter = photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent)
+	run.after = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
+	run.tafter = photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 	photo_report(fmt.tprintf("lod %d repaired", level), run.after, run.tafter, &run.full, &run.tfull, run.masks != nil)
 	fmt.printfln("train: lod %d: held out %+.2f dB the cut, %+.2f the repair, %+.2f against the full %d splats", level, cs.psnr - run.full.psnr, run.after.psnr - cs.psnr, run.after.psnr - run.full.psnr, splats_now)
 	run.full, run.tfull = run.after, run.tafter
@@ -1069,10 +1135,10 @@ photo_run_lod_repair :: proc(run: ^Photo_Run, level: int) -> (rr_sum: cpu.Brush_
 	for r in 0 ..< run.o.lod.refine_steps {
 		s := run.o.steps + (level - 1) * run.o.lod.refine_steps + r // Brush's global iter
 		i := run.order[s % len(run.order)]
-		photo_to_target(run.rgb[i], run.tgt)
+		photo_run_target(run, i)
 		wgpu.QueueWriteBuffer(run.g.queue, run.f.target, 0, raw_data(run.tgt), uint(run.px * 16))
 		project_set_camera(run.g, &run.st.tp, photo_camera(&run.ps, i, run.extent))
-		blend_set(run.g, &run.st.tb, cpu.brush_background(run.bg_gen), cpu.ALPHA_MAX_TRAIN)
+		photo_run_background(run)
 		run.f.adam_cfg.lr_position = cpu.brush_lr_position(r + 1, run.o.steps, run.median_size) * run.o.lr_scale
 		run.f.mcmc.noise_clamp = run.median_size
 		fit_set_step(run.g, &run.f, r + 1)
@@ -1163,8 +1229,8 @@ photo_run_bake :: proc(run: ^Photo_Run) -> bool {
 	if !sh_bake(run.g, run.st.sh, pr, cams[:], run.o.sh_degree) do return false
 	wgpu.QueueWriteBuffer(run.g.queue, run.st.tp.params, 0, raw_data(pr), uint(size))
 	sh_set_step(run.g, run.st.sh, run.st.tp.live, 0, 0, run.f.adam_cfg, run.o.steps, false)
-	baked := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent)
-	tbaked := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent)
+	baked := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
+	tbaked := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 	photo_report("baked ", baked, tbaked, &run.before, &run.tbefore, run.masks != nil)
 	if run.o.bake_repair > 0 do photo_run_bake_repair(run, baked)
 	return true
@@ -1191,10 +1257,10 @@ photo_run_bake_repair :: proc(run: ^Photo_Run, baked: Photo_Score) {
 	for rr in 0 ..< run.o.bake_repair {
 		s := run.o.steps + rr
 		i := run.order[s % len(run.order)]
-		photo_to_target(run.rgb[i], run.tgt)
+		photo_run_target(run, i)
 		wgpu.QueueWriteBuffer(run.g.queue, run.f.target, 0, raw_data(run.tgt), uint(run.px * 16))
 		project_set_camera(run.g, &run.st.tp, photo_camera(&run.ps, i, run.extent))
-		if run.brush do blend_set(run.g, &run.st.tb, cpu.brush_background(run.bg_gen), cpu.ALPHA_MAX_TRAIN)
+		photo_run_background(run)
 		fit_set_step(run.g, &run.f, s + 1)
 		if run.o.exposure do fit_set_exposure(run.g, &run.f, i + 1)
 		re := wgpu.DeviceCreateCommandEncoder(run.g.device, nil)
@@ -1217,24 +1283,29 @@ photo_run_bake_repair :: proc(run: ^Photo_Run, baked: Photo_Score) {
 		}
 	}
 	if run.brush do blend_set(run.g, &run.st.tb, run.bg, cpu.ALPHA_MAX_TRAIN)
-	rep := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent)
-	trep := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent)
+	rep := photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
+	trep := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 	photo_report("repair", rep, trep, &run.before, &run.tbefore, run.masks != nil)
 	fmt.printfln("train:   the bake repair: held out %+.2f dB against the bake, %+.2f against SH drawn", rep.psnr - baked.psnr, rep.psnr - run.after.psnr)
+}
+
+@(private = "file")
+photo_sky_words :: proc(s: Photo_Score) -> string {
+	return fmt.tprintf("  |  splats cover %.1f%% of the open sky", 100 * s.sky) if s.sky_photos > 0 else ""
 }
 
 @(private = "file")
 photo_report :: proc(when_: string, s, t: Photo_Score, before, tbefore: ^Photo_Score, has_cut: bool) {
 	if before == nil {
 		fmt.printfln(
-			"train: %s held out (%d photos) PSNR %.2f dB, SSIM %.4f  |  brightness fitted %.2f dB%s",
-			when_, s.photos, s.psnr, s.ssim, s.fitted, fmt.tprintf("  |  the cut's pixels (%d photos) PSNR %.2f dB", s.cut_photos, s.psnr_cut) if has_cut else "",
+			"train: %s held out (%d photos) PSNR %.2f dB, SSIM %.4f  |  brightness fitted %.2f dB%s%s",
+			when_, s.photos, s.psnr, s.ssim, s.fitted, photo_sky_words(s), fmt.tprintf("  |  the cut's pixels (%d photos) PSNR %.2f dB", s.cut_photos, s.psnr_cut) if has_cut else "",
 		)
 		fmt.printfln("train: %s training photos (%d, every %dth) PSNR %.2f dB, SSIM %.4f", when_, t.photos, PHOTO_HOLD_OUT, t.psnr, t.ssim)
 	} else {
 		fmt.printfln(
-			"train: %s held out PSNR %.2f dB (%+.2f), SSIM %.4f (%+.4f)  |  brightness fitted %.2f dB (%+.2f)%s",
-			when_, s.psnr, s.psnr - before.psnr, s.ssim, s.ssim - before.ssim, s.fitted, s.fitted - before.fitted,
+			"train: %s held out PSNR %.2f dB (%+.2f), SSIM %.4f (%+.4f)  |  brightness fitted %.2f dB (%+.2f)%s%s",
+			when_, s.psnr, s.psnr - before.psnr, s.ssim, s.ssim - before.ssim, s.fitted, s.fitted - before.fitted, photo_sky_words(s),
 			fmt.tprintf("  |  the cut's pixels PSNR %.2f dB (%+.2f)", s.psnr_cut, s.psnr_cut - before.psnr_cut) if has_cut else "",
 		)
 		fmt.printfln(
@@ -1528,7 +1599,7 @@ photo_refine :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, gen: rand.Generator, mo
 // step a training photo, plain L1 (the loss's lambda 0), no exposure, the
 // background black, no Adam, the refine record left alone
 @(private = "file")
-photo_lod_scores :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, ps: ^Photo_Set, used: []int, rgb: [][]u8, extent: f32, tgt: [][4]f32) -> (scores: []f32, ok: bool) {
+photo_lod_scores :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, ps: ^Photo_Set, used: []int, rgb: [][]u8, extent: f32, tgt: [][4]f32, sky: []cpu.Sky_View) -> (scores: []f32, ok: bool) {
 	l := lod_init(g, st, st.tp.live) or_return
 	defer lod_destroy(&l)
 	lambda, slot := f.lp.lambda, f.lp.exp_slot
@@ -1542,9 +1613,11 @@ photo_lod_scores :: proc(g: ^gpu.Device, st: ^Step, f: ^Fit, ps: ^Photo_Set, use
 		st.refine = refine
 	}
 	blend_set(g, &st.tb, {0, 0, 0}, cpu.ALPHA_MAX_TRAIN)
+	if sky != nil do fit_set_sky(g, f, true, {0, 0, 0}, {0, 0, 0})
 	px := int(st.w * st.h)
 	for i in used {
 		photo_to_target(rgb[i], tgt)
+		if sky != nil do photo_sky_to_target(sky[i], int(st.w), int(st.h), tgt)
 		wgpu.QueueWriteBuffer(g.queue, f.target, 0, raw_data(tgt), uint(px * 16))
 		project_set_camera(g, &st.tp, photo_camera(ps, i, extent))
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)

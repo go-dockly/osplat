@@ -209,6 +209,20 @@ photo_to_target :: proc(rgb: []u8, px: [][4]f32) {
 	}
 }
 
+// Where the photo shows open sky into its target's w (fit_set_sky): 0 sky, 0.5
+// its edge, 1 the rest. The mask is smaller than the photo.
+photo_sky_to_target :: proc(sky: cpu.Sky_View, w, h: int, px: [][4]f32) {
+	if sky.mask == nil do return // all 1 already
+	for y in 0 ..< h {
+		row := sky.mask[y * sky.h / h * sky.w:][:sky.w]
+		for x in 0 ..< w do px[y * w + x].a = photo_sky_w(row[x * sky.w / w])
+	}
+}
+
+photo_sky_w :: #force_inline proc(v: u8) -> f32 {
+	return 0 if v == cpu.SKY_YES else 1 if v == cpu.SKY_NONE else 0.5
+}
+
 // Photo i's camera at the set's size.
 photo_camera :: proc(ps: ^Photo_Set, i: int, extent: f32) -> cpu.Project_Camera {
 	im := ps.model.images[i]

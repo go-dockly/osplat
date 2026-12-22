@@ -18,10 +18,12 @@ Options :: struct {
 	check:         Check_Groups, // compare these GPU stages with their CPU references at start (checks.odin)
 	verbose:       bool,   // every check's detail lines, and the set-up lines
 	export:        string,   // --export: write the cut's records of the source to this .ply and quit
+	sky:           string,   // --sky: the photos' folder; what floats before their open sky (train/sky.odin)
 	colmap:        string,   // --colmap: a COLMAP text model of the photos (cpu/colmap.odin)
 	photo_size:    int,      // --photo-size: the photos' long side for training (train/photos.odin)
 	photo_lr:      f64,      // --photo-lr: every Adam rate of training on photos times this (default 1)
 	photo_exposure: bool,    // --photo-exposure: per-photo gain and offset in training on photos
+	photo_sky:     bool,     // --photo-sky: training keeps the photos' open sky empty (train/sky.odin)
 	photo_exposure_from: int, // --photo-exposure-from: after this many steps
 	hold_out:      cpu.Hold_Out, // --hold-out, --hold-out-video: these photos, not every 8th
 	photo_bake_sh: bool,     // --photo-bake-sh: the SH averaged over the training cameras, as base colour
@@ -91,6 +93,10 @@ usage :: proc() {
   --below Y      drop splats higher than Y metres (y, from where the scene's origin is): the sky over a roof
   --attached M   then drop what hangs free in the air: keep the largest piece, over gaps under M metres;
                  0.75 for a house and garden
+  --sky DIR      find what floats where the photos show open sky; DIR is the folder of the videos. Lit up in
+                 the window to be deleted (Backspace) & saved (X); with --export, left out. Then also:
+                 osplat sky DIR   only find the sky in the photos (recon/undistorted/sky, a grey picture each,
+                                  that can be painted over) and make a sheet to look at; --again: anew
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --train N      repair what --keep left: N steps against renders of the capture before --keep
                  from 96 views (every 8th held out to judge it), then open the viewer on the
@@ -107,6 +113,8 @@ usage :: proc() {
                  over the training photos' cameras that see it, before judging or training
   --photo-exposure  training on photos: each photo's gain and offset per channel, fitted every step;
                  the splats carry the photos' mean brightness, not each photo's own
+  --photo-sky    no splats where the photos show open sky (found as by osplat sky): haze over a roof is
+                 often sky that training has built out of splats
   --photo-exposure-from N  only after N steps, once the render has the photos' brightness; default 0:
                  on a test flight it made no difference
   --hold-out FILE  the photos named in FILE, one a line, are never trained on and judge the result,
@@ -329,6 +337,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.clean.below = strconv.parse_f32(v) or_return
 			o.clean.capped = true
+		case "--sky":
+			o.sky = next(args, &i) or_return
 		case "--colmap":
 			o.colmap = next(args, &i) or_return
 			if strings.has_prefix(o.colmap, "--") {
@@ -350,6 +360,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.photo_bake_sh = true
 		case "--photo-exposure":
 			o.photo_exposure = true
+		case "--photo-sky":
+			o.photo_sky = true
 		case "--photo-exposure-from":
 			v := next(args, &i) or_return
 			o.photo_exposure_from = strconv.parse_int(v) or_return
@@ -484,6 +496,10 @@ resolve_options :: proc(o: ^Options) -> bool {
 	}
 	if o.hold_out != {} && o.all_photos {
 		fmt.eprintln("photos: --all-photos trains on every photo: not with --hold-out or --hold-out-video")
+		return false
+	}
+	if o.photo_sky && (o.colmap == "" || o.train <= 0 || o.check != {}) {
+		fmt.eprintln("photos: --photo-sky goes with --colmap DIR and --train N; --sky DIR clears the sky of a finished file")
 		return false
 	}
 	if o.photo_exposure_from > 0 && (!o.photo_exposure || o.photo_exposure_from >= o.train) {

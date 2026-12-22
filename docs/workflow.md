@@ -161,7 +161,7 @@ Still slow? Add `--keep 0.5`: the half that shows most stays. Fewer splats is wh
 
 ### Remove what floats
 
-No new training. `./osplat home.ply`, press `E` (or *Remove by clicking*), click a floater; click again on the same spot if the wall behind it lights up instead. `Backspace` deletes, `Cmd+Z` undoes, `X` saves to `home_cut.ply`. The original is never changed. [Every key](commands.md#keys).
+No new training. **Over the roof, all at once**: `./osplat --sky VIDEO_FOLDER home.ply` finds the sky in the photos & lights up every splat that hangs before it; `Backspace` deletes them, `X` saves. Look at `recon/undistorted/sky_sheet.jpg` first: pink is what was taken for sky. **The rest by hand**: `./osplat home.ply`, press `E` (or *Remove by clicking*), click a floater; click again on the same spot if the wall behind it lights up instead. `Backspace` deletes, `Cmd+Z` undoes, `X` saves to `home_cut.ply`. The original is never changed. [Every key](commands.md#keys).
 
 ### Add a video
 
@@ -196,6 +196,7 @@ Once the footage is right. Each of these trains again.
 | | |
 |---|---|
 | Train on every photo for the final file, the held-out ones too (its score then means nothing) | `./osplat make flights/home --out final.ply -- --all-photos` |
+| Keep the sky empty from the start, instead of clearing it afterwards | `… -- --photo-sky` |
 | Correct each photo's exposure, if the drone's was not locked: the same wall in two brightnesses is one cause of haze | `… -- --photo-exposure` |
 | See how the model looks where nobody flew: a whole pass is kept for judging. To compare settings, not for the final file | `… -- --hold-out-video DJI_0004` |
 | Train at more than 1920 px, if the video is 4K & sharp (slower, more memory) | `… -- --photo-size 2560` |

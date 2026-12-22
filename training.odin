@@ -45,6 +45,7 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 			exposure         = opts.photo_exposure,
 			exposure_from    = opts.photo_exposure_from,
 			hold_out         = opts.hold_out,
+			sky              = opts.photo_sky,
 			bake_path        = bake,
 			from_points      = opts.from_points,
 			max_splats       = cap,

@@ -224,6 +224,10 @@ erase :: proc(e: ui.Erase, out: ^Actions) {
 		text(fmt.tprintf("%s splats selected", ui.splat_count(e.selected)))
 		wrapped("Shift-click adds,\nAlt-click takes away.")
 	}
+	if e.sky {
+		if wide("All before the sky", 1) do append(out, ui.Command.Erase_Sky)
+		tip("Selects everything that hangs where the photos show open sky.")
+	}
 	alike, far := e.alike, e.far
 	im.SetNextItemWidth(130)
 	changed := im.SliderFloat("how alike", &alike, e.alike_min, 99, "%.0f %%", {.NoInput})

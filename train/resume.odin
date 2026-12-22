@@ -99,10 +99,12 @@ resume_sizes :: proc() -> [8]u32 {
 resume_fingerprint :: proc(run: ^Photo_Run) -> string {
 	o := run.o
 	held := hash.fnv64a(slice.reinterpret([]u8, run.ps.held)) // which photos: another split is another training
+	sky: u64 // and which sky: masks painted over are another
+	for v in run.sky do sky = sky * 1099511628211 + hash.fnv64a(v.mask)
 	return fmt.tprintf(
-		"steps=%d recipe=%v densify=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v from %d held=%x bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
+		"steps=%d recipe=%v densify=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v from %d held=%x sky=%x bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
 		o.steps, o.recipe, run.mcmc, run.n, len(run.splats), run.n_train, o.sh_degree, o.colmap_dir, run.w, run.h, len(run.m.images),
-		o.cut, o.lr_scale, o.exposure, o.exposure_from if o.exposure else 0, held, o.bake_path, o.opacity_reg, o.noise_lr, o.min_scale_factor, o.all_photos, o.capture,
+		o.cut, o.lr_scale, o.exposure, o.exposure_from if o.exposure else 0, held, sky, o.bake_path, o.opacity_reg, o.noise_lr, o.min_scale_factor, o.all_photos, o.capture,
 	)
 }
 
@@ -318,7 +320,7 @@ resume_load :: proc(run: ^Photo_Run) -> (step: int, ok: bool) {
 	// in place: the generators point at these
 	run.rng, run.refine_rng, run.bg_rng = h.rng, h.refine_rng, h.bg_rng
 	run.t1 = time.tick_add(time.tick_now(), -time.Duration(h.elapsed * f64(time.Second)))
-	photo_to_target(run.rgb[run.order[step % len(run.order)]], run.tgt)
+	photo_run_target(run, run.order[step % len(run.order)])
 	fmt.printfln("train: resumed from %s: step %d of %d, %d live splats (%.0f s trained before)", path, step, h.steps, h.live, h.elapsed)
 	return step, true
 }

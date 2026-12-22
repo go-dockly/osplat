@@ -166,7 +166,7 @@ export_header :: proc(src_header: string, count: int, f: Export_Filter) -> (stri
 			}
 			by_hand := 0
 			for m in f.marks do if .Deleted in m do by_hand += 1
-			if by_hand > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: %d splats removed by hand\n", by_hand)
+			if by_hand > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: %d splats removed by hand or before the sky\n", by_hand)
 			if f.keep > 0 && f.keep < 1 do fmt.sbprintf(&b, "comment pruned by osplat: --keep %g\n", f.keep)
 			fmt.sbprintf(&b, "element vertex %d\n", count)
 			found = true

@@ -63,6 +63,7 @@ Options :: struct {
 	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
 	no_sh:         bool,           // --no-sh: base colour only, as sandtable
 	stats:         bool,           // count what the raster did in the last frame (tiles_count)
+	floating:      []u32,          // --sky: the splats loaded that float before open sky (train/sky.odin), lit up at start
 	check_tiles:   bool,           // --check compares the tile raster: compile every variant and its counting build
 }
 
@@ -98,6 +99,7 @@ Input :: struct {
 	tour:     bool, // T: the tour on or off
 	sh:       bool, // H: the view-dependent colour on or off
 	erase:    bool, // E: click to remove, on or off
+	sky:      bool, // S: what floats before open sky, selected (--sky)
 	undo:     bool, // Cmd+Z, Ctrl+Z: its last deletion back
 	escape:   bool, // Esc: clears its selection, leaves it, else quits
 	click:    Maybe(Click), // the left button, down and up on one spot of the scene
@@ -159,6 +161,8 @@ install_input :: proc(window: glfw.WindowHandle) {
 			input.escape = true
 		case glfw.KEY_E:
 			input.erase = true
+		case glfw.KEY_S:
+			input.sky = true
 		case glfw.KEY_Q:
 			// a slip of the finger does not stop hours of work: that has a button
 			if !app.making.running do glfw.SetWindowShouldClose(w, true)

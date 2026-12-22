@@ -26,6 +26,7 @@ Eraser :: struct {
 	on:       bool,
 	cloud:    []cpu.Packed_Splat, // nil: not to be had (splats just trained are in no file yet)
 	marks:    []cpu.Marks,        // made at the first E
+	floating: []u32,              // --sky: what floats before open sky
 	unlike:   f32,
 	far:      f32, // metres
 	far_max:  f32,
@@ -47,8 +48,8 @@ Eraser :: struct {
 	note:     string, // what the last click came to, for the title and the interface
 }
 
-eraser_init :: proc(cloud: []cpu.Packed_Splat, extent: f32) -> Eraser {
-	return {cloud = cloud, unlike = ERASE_UNLIKE, far = ERASE_FAR * extent, far_max = ERASE_FAR_MAX * extent}
+eraser_init :: proc(cloud: []cpu.Packed_Splat, extent: f32, floating: []u32) -> Eraser {
+	return {cloud = cloud, floating = floating, unlike = ERASE_UNLIKE, far = ERASE_FAR * extent, far_max = ERASE_FAR_MAX * extent}
 }
 
 eraser_destroy :: proc(er: ^Eraser) {
@@ -90,6 +91,23 @@ eraser_clear :: proc(er: ^Eraser) {
 	for &m in er.marks do m -= {.Selected, .Before}
 	er.selected = 0
 	er.stale = true
+}
+
+// S, and at the start with --sky: everything that floats before open sky,
+// selected in one go, to look at and delete, add to or take from.
+eraser_sky :: proc(er: ^Eraser, cut: cpu.Cut, clean: cpu.Clean) -> bool {
+	if len(er.floating) == 0 {
+		fmt.println("remove: nothing is known to float before the sky (open the file with --sky DIR, the folder of the videos)")
+		return false
+	}
+	eraser_switch(er, true)
+	if !er.on do return false
+	eraser_clear(er)
+	for i in er.floating do if !cpu.hidden(er.cloud[i], er.marks[i], cut, clean) do er.marks[i] += {.Selected}
+	eraser_count(er)
+	er.stale = true
+	eraser_say(er, "Lit up: %d splats that float before open sky." if er.selected > 0 else "Nothing floats before the sky any more.", ..([]any{er.selected} if er.selected > 0 else nil))
+	return true
 }
 
 // px: the click in the picture drawn for cam, whose cut and clean are what

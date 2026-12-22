@@ -34,6 +34,15 @@ package train
 //            relative exposure, into the last slot, which the loss reads
 // They are held fixed for the step's gradient. Slot 0 is identity: off.
 //
+// Sky (fit_set_sky, training with --photo-sky): the target's w says what a
+// pixel is. 1: the photo's. 0.5, the sky's edge: nothing, image and target are
+// both black there. 0, sky: the image is composited on a colour drawn anew
+// every step instead of the background, and that colour is its target, so the
+// only way to a small loss is to let it through: splats fade there, which a
+// fixed colour would only teach them to take on. The exposure is neither
+// fitted nor used in either. dL/dC's w tells the blend's backward pass which
+// background a pixel had.
+//
 // Train_Adam: Adam per parameter (cpu.adam_step), one thread per splat over
 // its 16 floats (the pads have rate 0), the bias corrections from the CPU.
 // A splat whose bit is set in f.frozen (fit_freeze) is skipped: its
@@ -76,6 +85,12 @@ struct Loss_Params {
 	c2: f32,
 	exp_slot: u32, // 0: no exposure
 	n_slots: u32,  // the photos' slots are 1 to n_slots − 1; slot n_slots is the one the loss uses
+	masked: u32,   // 1: the target's w says what is sky
+	_p0: u32,
+	_p1: u32,
+	_p2: u32,
+	bg: vec4<f32>,  // the image's background
+	sky: vec4<f32>, // and the sky's
 }
 
 @group(0) @binding(0) var<uniform> P: Loss_Params;
@@ -86,13 +101,33 @@ struct Loss_Params {
 @group(0) @binding(5) var<storage, read_write> ds: array<f32>;     // 9 per pixel
 @group(0) @binding(6) var<storage, read_write> loss_out: array<atomic<f32>>;
 @group(0) @binding(7) var<storage, read_write> exposure: array<vec4<f32>>; // per slot: gain, offset
-@group(0) @binding(8) var<storage, read_write> stats: array<atomic<f32>>;  // C, Y, C², C·Y (3 each)
+@group(0) @binding(8) var<storage, read_write> stats: array<atomic<f32>>;  // C, Y, C², C·Y (3 each), the pixels
 
 var<private> G: array<f32, 11> = array<f32, 11>(WINDOW);
+
+// 0: the photo's, 1: the sky's edge, 2: sky
+fn kind(p: u32) -> u32 {
+	if (P.masked == 0u) { return 0u; }
+	let w = tgt[p].w;
+	if (w > 0.75) { return 0u; }
+	if (w > 0.25) { return 1u; }
+	return 2u;
+}
+
+// the target as the loss sees it
+fn want(p: u32) -> vec3<f32> {
+	let k = kind(p);
+	if (k == 1u) { return vec3<f32>(0.0); }
+	if (k == 2u) { return P.sky.rgb; }
+	return tgt[p].rgb;
+}
 
 // the image as the loss sees it: through the slot's exposure
 fn img(p: u32) -> vec3<f32> {
 	let x = image[p].rgb;
+	let k = kind(p);
+	if (k == 1u) { return vec3<f32>(0.0); }
+	if (k == 2u) { return x + image[p].w * (P.sky.rgb - P.bg.rgb); }
 	if (P.exp_slot == 0u) { return x; }
 	return exposure[2u * P.n_slots].xyz * x + exposure[2u * P.n_slots + 1u].xyz;
 }
@@ -121,7 +156,7 @@ fn blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
 		if (xx < 0 || xx >= i32(P.w)) { continue; }
 		let g = G[k + 5];
 		let x = img(row + u32(xx));
-		let y = tgt[row + u32(xx)].rgb;
+		let y = want(row + u32(xx));
 		sx += g * x;
 		sy += g * y;
 		sxx += g * x * x;
@@ -174,7 +209,7 @@ fn ssim(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
 		ds[at] = dm.x; ds[at + 1u] = dm.y; ds[at + 2u] = dm.z;
 		ds[at + 3u] = dxx.x; ds[at + 4u] = dxx.y; ds[at + 5u] = dxx.z;
 		ds[at + 6u] = dxy.x; ds[at + 7u] = dxy.y; ds[at + 8u] = dxy.z;
-		let d = abs(img(p) - tgt[p].rgb);
+		let d = abs(img(p) - want(p));
 		// λ (1 − S), not λ + Σ −λ S: a sum of small positive terms, whose f32
 		// error follows the loss, not λ (a loss of 0.003 was 5.5e-7 off that way)
 		let one_minus = vec3<f32>(1.0) - s;
@@ -228,23 +263,32 @@ fn grad(@builtin(global_invocation_id) gid: vec3<u32>) {
 	}
 	let p = gid.y * P.w + gid.x;
 	let x = img(p);
-	let y = tgt[p].rgb;
+	let y = want(p);
+	let k = kind(p);
+	if (k == 1u) {
+		dl_dc[p] = vec4<f32>(0.0);
+		return;
+	}
 	var dl = bm + 2.0 * x * bxx + y * bxy + (1.0 - P.lambda) * P.inv_n * sign(x - y);
-	if (P.exp_slot != 0u) { dl = exposure[2u * P.n_slots].xyz * dl; } // the exposure held fixed
-	dl_dc[p] = vec4<f32>(dl, 0.0);
+	if (P.exp_slot != 0u && k == 0u) { dl = exposure[2u * P.n_slots].xyz * dl; } // the exposure held fixed
+	dl_dc[p] = vec4<f32>(dl, select(0.0, 1.0, k == 2u));
 }
 
 @compute @workgroup_size(16, 16)
 fn exp_stats(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
 	var x = vec3<f32>(0.0);
 	var y = vec3<f32>(0.0);
+	var one = 0.0;
 	if (gid.x < P.w && gid.y < P.h) {
 		let p = gid.y * P.w + gid.x;
-		x = image[p].rgb;
-		y = tgt[p].rgb;
+		if (kind(p) == 0u) {
+			x = image[p].rgb;
+			y = tgt[p].rgb;
+			one = 1.0;
+		}
 	}
-	var v = array<vec3<f32>, 4>(x, y, x * x, x * y);
-	for (var j = 0u; j < 12u; j++) {
+	var v = array<vec3<f32>, 5>(x, y, x * x, x * y, vec3<f32>(one));
+	for (var j = 0u; j < 13u; j++) {
 		part[li] = v[j / 3u][j % 3u];
 		workgroupBarrier();
 		for (var stride = 128u; stride > 0u; stride = stride / 2u) {
@@ -258,7 +302,7 @@ fn exp_stats(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
 
 @compute @workgroup_size(1)
 fn exp_solve() {
-	let inv = 1.0 / f32(P.w * P.h);
+	let inv = 1.0 / max(atomicLoad(&stats[12]), 1.0); // the photo's own pixels
 	let mu = RIDGE;
 	var gain = vec3<f32>(1.0);
 	var off = vec3<f32>(0.0);
@@ -512,7 +556,11 @@ Loss_Params :: struct {
 	c1, c2:   f32,
 	exp_slot: u32,
 	n_slots:  u32,
+	masked:   u32,
+	_pad:     [3]u32,
+	bg, sky:  [4]f32,
 }
+#assert(size_of(Loss_Params) == 80)
 
 Adam_Params :: struct {
 	lr:           [4][4]f32,
@@ -547,7 +595,7 @@ Fit :: struct {
 	loss_params:  wgpu.Buffer,
 	lp:           Loss_Params,
 	exposure:     wgpu.Buffer, // per slot two vec4: gain (w: fitted), offset; slot 0 identity, the last the loss's
-	exp_stats:    wgpu.Buffer, // 12 f32 sums
+	exp_stats:    wgpu.Buffer, // 13 f32 sums
 	slots:        int,
 	target:       wgpu.Buffer, // w h vec4, the loss's target
 	sums, ds:     wgpu.Buffer,
@@ -680,6 +728,16 @@ fit_init :: proc(g: ^gpu.Device, st: ^Step, adam: cpu.Adam, exposure_slots := 0)
 fit_set_exposure :: proc(g: ^gpu.Device, f: ^Fit, slot: int) {
 	assert(slot >= 0 && slot < f.slots)
 	f.lp.exp_slot = u32(slot)
+	wgpu.QueueWriteBuffer(g.queue, f.loss_params, 0, &f.lp, size_of(f.lp))
+}
+
+// Whether the target's w says what is sky, the background the blend has now
+// (blend_set's, with the same sky) and the colour behind the sky. Written
+// before the submit that runs that step.
+fit_set_sky :: proc(g: ^gpu.Device, f: ^Fit, on: bool, bg, sky: [3]f32) {
+	f.lp.masked = u32(on)
+	f.lp.bg = {bg.r, bg.g, bg.b, 0}
+	f.lp.sky = {sky.r, sky.g, sky.b, 0}
 	wgpu.QueueWriteBuffer(g.queue, f.loss_params, 0, &f.lp, size_of(f.lp))
 }
 
@@ -932,7 +990,8 @@ fit_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cams: []cpu.Project
 	fit_check_freeze(fc) or_return
 	fit_check_live(fc) or_return
 	fit_check_nonfinite(fc) or_return
-	fit_check_exposure(fc) or_return
+	fit_check_exposure(fc, false) or_return
+	fit_check_exposure(fc, true) or_return
 	fit_check_brush_noise(fc) or_return
 	all_ok := fc.zero_ok && fc.loss_ok && fc.adam_ok && fc.fall_ok && fc.freeze_ok && fc.live_ok && fc.nf_ok && fc.exp_ok && fc.bn_ok
 	if !all_ok do fc.line, _ = strings.replace(fc.line, "ok", "MISMATCH", 1, context.temp_allocator)
@@ -1483,14 +1542,17 @@ fit_check_nonfinite :: proc(fc: ^Fit_Check) -> bool {
 
 // The per-photo exposure against the CPU's.
 @(private = "file")
-fit_check_exposure :: proc(fc: ^Fit_Check) -> bool {
+fit_check_exposure :: proc(fc: ^Fit_Check, masked: bool) -> bool {
 	// exposure: view 0's target through a known gain and offset, the image as
 	// the splats draw it now, exposure slot 1, with slot 2 already fitted to
 	// SG, SO. The GPU's fitted gain and offset, and the exposure relative to
 	// the two's mean, against cpu.exposure_fit and cpu.exposure_relative; its
 	// loss and dL/dC against the CPU's loss on the image through the relative
-	// exposure, and that loss's dL/dC times its gain.
+	// exposure, and that loss's dL/dC times its gain. masked: once more with
+	// a third of the target marked sky and a third its edge (fit_set_sky).
+	before := fc.exp_ok || !masked
 	fc.exp_ok = false
+	exp_err: f64
 	exp_loss_err, exp_dl_err: f64
 	exp_gain: [3]f64
 	exp_kinks := 0
@@ -1511,7 +1573,16 @@ fit_check_exposure :: proc(fc: ^Fit_Check) -> bool {
 		defer delete(et)
 		wgpu.BufferUnmap(tb)
 		for &v in et do for c in 0 ..< 3 do v[c] = EG[c] * v[c] + EO[c]
+		// diagonal bands, 24 px wide: the photo's, edge, sky
+		bands := [3]f32{1, 0.5, 0}
+		if masked do for &v, i in et do v.a = bands[(i % int(fc.w) + i / int(fc.w)) / 24 % 3]
+		else do for &v in et do v.a = 1
 		wgpu.QueueWriteBuffer(fc.g.queue, fc.f.target, 0, raw_data(et), uint(fc.px * 16))
+		bg8 := render.BACKGROUND
+		bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
+		SKY := [3]f32{0.9, 0.2, 0.6}
+		fit_set_sky(fc.g, &fc.f, masked, bg, SKY)
+		defer fit_set_sky(fc.g, &fc.f, false, {}, {})
 
 		e_img := u64(0)
 		e_tgt := e_img + u64(fc.px) * 16
@@ -1551,25 +1622,46 @@ fit_check_exposure :: proc(fc: ^Fit_Check) -> bool {
 			x64[i] = {f64(ei[i].r), f64(ei[i].g), f64(ei[i].b)}
 			y64[i] = {f64(ety[i].r), f64(ety[i].g), f64(ety[i].b)}
 		}
-		fg, fo := cpu.exposure_fit(x64, y64)
+		// the photo's own pixels alone fit the exposure
+		own_x := make([dynamic][3]f64, 0, fc.px, context.temp_allocator)
+		own_y := make([dynamic][3]f64, 0, fc.px, context.temp_allocator)
+		for i in 0 ..< fc.px do if ety[i].a == 1 {
+			append(&own_x, x64[i])
+			append(&own_y, y64[i])
+		}
+		fg, fo := cpu.exposure_fit(own_x[:], own_y[:])
 		rel_g, rel_o := cpu.exposure_relative(fg, fo, (fg + SG) / 2, (fo + SO) / 2)
 		exp_gain = fg
 		for c in 0 ..< 3 {
-			fc.exp_err = max(fc.exp_err, abs(f64(ee[0][c]) - fg[c]), abs(f64(ee[1][c]) - fo[c]))
-			fc.exp_err = max(fc.exp_err, abs(f64(ee[2][c]) - rel_g[c]), abs(f64(ee[3][c]) - rel_o[c]))
+			exp_err = max(exp_err, abs(f64(ee[0][c]) - fg[c]), abs(f64(ee[1][c]) - fo[c]))
+			exp_err = max(exp_err, abs(f64(ee[2][c]) - rel_g[c]), abs(f64(ee[3][c]) - rel_o[c]))
 		}
-		for i in 0 ..< fc.px do x64[i] = rel_g * x64[i] + rel_o
+		for i in 0 ..< fc.px do switch ety[i].a {
+		case 1: x64[i] = rel_g * x64[i] + rel_o
+		case 0:
+			for c in 0 ..< 3 {
+				x64[i][c] += f64(ei[i].a) * (f64(SKY[c]) - f64(bg[c]))
+				y64[i][c] = f64(SKY[c])
+			}
+		case: x64[i], y64[i] = {}, {}
+		}
 		el := cpu.loss_l1_ssim(x64, y64, int(fc.w), int(fc.h), d64)
 		exp_loss_err = abs(eloss - el.loss) / max(el.loss, 1e-12)
 		big: f64
 		for i in 0 ..< fc.px do for c in 0 ..< 3 {
-			d64[i][c] *= rel_g[c]
+			switch ety[i].a {
+			case 1: d64[i][c] *= rel_g[c]
+			case 0:
+			case: d64[i][c] = 0
+			}
 			big = max(big, abs(d64[i][c]))
 		}
 		// where the exposed colour meets the target within f32's rounding, L1's
 		// sign may differ between the GPU's f32 and the CPU's f64: left out
+		flags := 0
+		for i in 0 ..< fc.px do if edl[i].a != (1 if ety[i].a == 0 else 0) do flags += 1
 		for i in 0 ..< fc.px do for c in 0 ..< 3 {
-			if abs(x64[i][c] - y64[i][c]) < FIT_EXPOSURE_KINK {
+			if ety[i].a != 0.5 && abs(x64[i][c] - y64[i][c]) < FIT_EXPOSURE_KINK {
 				exp_kinks += 1
 				continue
 			}
@@ -1577,11 +1669,13 @@ fit_check_exposure :: proc(fc: ^Fit_Check) -> bool {
 		}
 		exp_dl_err /= max(big, 1e-300)
 		wgpu.BufferUnmap(erb)
-		fc.exp_ok = fc.exp_err <= FIT_EXPOSURE_TOLERANCE && exp_loss_err <= FIT_LOSS_TOLERANCE && exp_dl_err <= FIT_GRAD_TOLERANCE
+		fc.exp_err = max(fc.exp_err, exp_err)
+		fc.exp_ok = before && flags == 0 && exp_err <= FIT_EXPOSURE_TOLERANCE && exp_loss_err <= FIT_LOSS_TOLERANCE && exp_dl_err <= FIT_GRAD_TOLERANCE
 	}
 	check.line(
-		"check fit      exposure target through gain 0.8 0.9 1.1, offset 0.05 0 -0.03: fitted gain %.3f %.3f %.3f, it and the relative %.1e off the CPU's  |  loss %.1e relative  |  dL/dC: worst %.1e of the largest (%d of %d channels at L1's kink left out)  |  %s",
-		exp_gain[0], exp_gain[1], exp_gain[2], fc.exp_err, exp_loss_err, exp_dl_err, exp_kinks, 3 * fc.px, "ok" if fc.exp_ok else "MISMATCH",
+		"check fit      %s target through gain 0.8 0.9 1.1, offset 0.05 0 -0.03: fitted gain %.3f %.3f %.3f, it and the relative %.1e off the CPU's  |  loss %.1e relative  |  dL/dC: worst %.1e of the largest (%d of %d channels at L1's kink left out)  |  %s",
+		"exposure" if !masked else "sky, edge",
+		exp_gain[0], exp_gain[1], exp_gain[2], exp_err, exp_loss_err, exp_dl_err, exp_kinks, 3 * fc.px, "ok" if fc.exp_ok else "MISMATCH",
 	)
 	return true
 }

@@ -241,5 +241,5 @@ deleted_by_hand_goes :: proc(t: ^testing.T) {
 	defer delete(other)
 	testing.expect(t, !same, "marks of another file")
 	header, _ := export_header("ply\nelement vertex 6\nend_header\n", 2, {marks = marks})
-	testing.expect(t, header == "ply\ncomment cleaned by osplat: 1 splats removed by hand\nelement vertex 2\nend_header\n", header)
+	testing.expect(t, header == "ply\ncomment cleaned by osplat: 1 splats removed by hand or before the sky\nelement vertex 2\nend_header\n", header)
 }

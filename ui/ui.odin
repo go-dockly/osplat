@@ -104,6 +104,7 @@ Haze :: struct {
 Erase :: struct {
 	on:       bool,
 	possible: bool,
+	sky:      bool, // what floats before open sky is known
 	selected: int, // splats, lit up
 	deleted:  int, // since the file was opened
 	undo:     bool, // there is a deletion to bring back
@@ -147,6 +148,7 @@ Command :: enum {
 	Cut_Apply,
 	Cut_Clear,
 	Erase, // on or off
+	Erase_Sky, // select all that floats before open sky
 	Erase_Delete,
 	Erase_Undo,
 	Erase_Clear,

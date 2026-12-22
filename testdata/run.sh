@@ -123,6 +123,20 @@ grep -q "12 to train, 3 held out: those in" "$work/exposed.log" && pass "hold-ou
 exposed --hold-out "$work/held_other.txt" --resume > "$work/exposed_other.log" 2>&1 && fail "hold-out: resumed with other photos held out" || { grep -q "written for other flags" "$work/exposed_other.log" && pass "hold-out: a resume with other photos held out is refused" || fail "hold-out: refused for another reason (see $work/exposed_other.log)"; }
 exposed --hold-out "$work/held.txt" --resume > "$work/exposed_resumed.log" 2>&1 && grep -q "exposure over" "$work/exposed_resumed.log" && pass "exposure: from points, resumed" || fail "exposure: the resumed run failed (see $work/exposed_resumed.log)"
 
+echo "== open sky: found, kept empty in training, cleared from a finished file"
+sky=$work/sky
+python3 "$here/photo_scene.py" "$sky" low clean > /dev/null || fail "photo_scene.py low"
+"$bin" sky "$sky" --again > "$work/sky_find.log" 2>&1
+grep -q "16 of 16 photos show sky" "$work/sky_find.log" && [ -s "$sky/undistorted/sky_sheet.jpg" ] && pass "sky: found in every photo" || fail "sky: not found (see $work/sky_find.log)"
+for v in plain kept; do
+	f=""; [ $v = kept ] && f=--photo-sky
+	# shellcheck disable=SC2086
+	"$bin" --colmap "$sky/undistorted" --from-points --max-splats 50000 --train 300 $f --export "$work/sky_$v.ply" > "$work/sky_$v.log" 2>&1 || fail "sky: the $v run failed (see $work/sky_$v.log)"
+done
+floating() { "$bin" --sky "$sky" --export "$work/sky_out.ply" "$1" 2>&1 | grep -oE "^sky: [0-9]+ of" | grep -oE "[0-9]+"; }
+# 13 without, 0 with; none of the fixture's own 4000 splats
+expect "sky: what floats before it, trained without and with --photo-sky" "plain >= 5 and kept <= 1 and true == 0" plain="$(floating "$work/sky_plain.ply")" kept="$(floating "$work/sky_kept.ply")" true="$(floating "$sky/scene.ply")"
+
 echo "== from COLMAP's points, 3DGS-MCMC"
 "$bin" --colmap "$D" --from-points --recipe mcmc --max-splats 50000 --train 400 --export "$work/mcmc.ply" > "$work/mcmc.log" 2>&1 || fail "mcmc: the run failed (see $work/mcmc.log)"
 expect "mcmc: training improves on the held-out photos" "after >= before + 3" before="$(psnr "before held out" "$work/mcmc.log")" after="$(psnr "after  held out" "$work/mcmc.log")"

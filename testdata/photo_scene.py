@@ -14,6 +14,8 @@
 # one badly: --check colmap fails on it and names it, and training leaves it
 # out. "clean" anywhere after OUT writes every pose as rendered, which
 # --check colmap passes.
+# "low" anywhere after OUT: taken from 1.2 m up under a pale sky, so the photos
+# show it over the horizon: what osplat sky, --sky and --photo-sky work on.
 # A test scene for osplat's photo judge, made without osplat's code: a 3DGS .ply
 # of isotropic splats in COLMAP's frame (y down), "photos" of it rendered here
 # with COLMAP's pinhole (u = fx x/z + cx, pixel centres at index + 0.5) and
@@ -33,11 +35,12 @@ sh_up = with_sh and len(sys.argv) > 3 and sys.argv[3] == "up"
 # trainer with those rules fits the default fixture by construction.
 brush_rules = "brush" in sys.argv[2:]
 clean = "clean" in sys.argv[2:]
+low = "low" in sys.argv[2:]
 ALPHA_CAP = 0.999 if brush_rules else 0.99
 rng = np.random.default_rng(3)
 C0 = 0.28209479177387814
 W, H, F, CX, CY = 480, 270, 400.0, 241.0, 133.0
-BG = np.array([16, 14, 20]) / 255.0
+BG = np.array([214, 222, 232] if low else [16, 14, 20]) / 255.0
 
 # splats: a checkered ground at y = 0 and a 2 x 2 x 2 m box standing on it
 g = rng.uniform(-6, 6, (2500, 2)); ground = np.c_[g[:, 0], np.zeros(len(g)), g[:, 1]]
@@ -128,7 +131,7 @@ pts = pos[::7]; tracks = [[] for _ in pts]
 lines = []
 for k in range(16):
     a = k * 2*math.pi / 16
-    c = np.array([11*math.cos(a), -6, 11*math.sin(a)])
+    c = np.array([11*math.cos(a), -1.2 if low else -6, 11*math.sin(a)])
     z = norm(np.array([0, -0.5, 0]) - c); x = norm(np.cross(z, [0, -1, 0])); y = np.cross(z, x)
     R = np.array([x, y, z]); t = -R @ c
     name = "frame_%02d.jpg" % k

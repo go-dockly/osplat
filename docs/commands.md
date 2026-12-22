@@ -30,6 +30,9 @@ It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandta
 | Train a capture further on photos | `./osplat --colmap DIR --cut "…" --photo-lr 0.1 --photo-bake-sh --train 5000 --export OUT.ply FILE` |
 | Train a scene from COLMAP points | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --bake-repair 3000 --export OUT.ply` (`OUT.ply` with its SH, `OUT_baked.ply` without for sandtable) |
 | Train a Brush export on, floaters recycled (3DGS-MCMC) | `./osplat --colmap DIR --recipe mcmc --sh-degree 3 --bake-repair 1000 --train 10000 --export OUT.ply export.ply` |
+| Clear what floats before the open sky: look, `Backspace`, `X` | `./osplat --sky VIDEO_FOLDER FILE` |
+| The same without a window | `./osplat --sky VIDEO_FOLDER --export OUT.ply FILE` |
+| Only find the sky, & a sheet to check it | `./osplat sky VIDEO_FOLDER` (`--again`: anew) |
 | Drop the sky over the roof | `./osplat --below 12 --export OUT_clean.ply OUT.ply` (y in metres; the interface has a slider for it) |
 | Drop the floaters | `./osplat --min-opacity 0.05 --max-size 2 --cut "…" --export OUT_clean.ply OUT.ply` |
 | Go on with a run that broke off (flat battery, crash) | the same command plus `--resume` |
@@ -63,6 +66,7 @@ Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag tur
 | `Shift` + click, `Alt` + click | adds, takes away |
 | `Left`, `Right` | how alike in colour |
 | `Up`, `Down` | how far it reaches |
+| `S` | selects all that floats before open sky (needs `--sky`) |
 | `Backspace` | deletes |
 | `Cmd+Z`, `Ctrl+Z` | the last deletion back |
 | `X` | saves what is left to a new file |
