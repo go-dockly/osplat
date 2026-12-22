@@ -1,5 +1,7 @@
 # Footage for reconstruction
 
+For building a place from many sources. Filming one yourself: [workflow.md](workflow.md).
+
 The goal is to reconstruct a 3D place, not to make a panorama. Maximise spatial coverage, not frame count: 800 sharp images covering a whole gorge from many viewpoints beat 8,000 of the bridge.
 
 ## What matters
@@ -19,7 +21,7 @@ The same physical features must stay recognisable across images. A rock face see
 
 ## Mixing sources
 
-- Cameras, resolutions, white balance, cloud: fine to mix.
+- Cameras, resolutions, white balance, cloud: fine to mix for finding the cameras & the shape. Not for a splat: changed light or shadows show as patchy colour & haze, so train on one light ([workflow.md](workflow.md)).
 - Overcast is often best, because diffuse light means no hard shadows to confuse matching.
 - Seasons: summer foliage hides terrain, while autumn and winter reveal it. Use them as reference, but don't merge them blindly into one reconstruction.
 - Snow vs. no snow, different river levels, vegetation or construction: treat as different geometry and reconstruct separately.

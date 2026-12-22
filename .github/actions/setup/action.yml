@@ -2,11 +2,11 @@ name: osplat toolchain
 description: >
   Odin at the pinned commit (built with LLVM 18, cached), wgpu-native from its
   release zips, stb, ospz and ozstd beside the repo, GLFW, and Mesa's lavapipe
-  with Xvfb for a GPU without one. As README.md's "On Linux".
+  with Xvfb for a GPU without one. As docs/setup.md's Linux.
 
 inputs:
   odin-commit:
-    description: "Odin's commit, README's dev-2026-11:9a699168"
+    description: "Odin's commit, docs/setup.md's dev-2026-11:9a699168"
     default: 9a6991685ddf663956d9836602eb421e141fc443
   wgpu-version:
     description: "wgpu-native's release; any other panics with 'wgpu-native version mismatch'"

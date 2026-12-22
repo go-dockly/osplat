@@ -110,7 +110,7 @@ usage :: proc() {
   --max-splats N --from-points' cap, default 10000000 (Brush's; 3000000 with --recipe mcmc), lowered to
                  what the device binds in one buffer (64 bytes a splat, 180 with --sh-degree)
   --recipe NAME  --from-points: brush (Brush's, the default since 0066: rates, start, noise,
-                 refine, background, Adam-mini for the SH; the README's "Brush's recipe") or mcmc
+                 refine, background, Adam-mini for the SH; docs/training.md) or mcmc
                  (gsplat's 3DGS-MCMC, 0052). With a capture instead: mcmc, the splats the photos
                  do not need fade and move to where they are needed; the whole capture trains, its
                  count kept unless --max-splats is more

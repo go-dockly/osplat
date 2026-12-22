@@ -1,0 +1,163 @@
+# From a flight to a good splat
+
+The short version:
+
+1. Film on an evenly overcast day, slowly, from several heights, with exposure & white balance locked.
+2. `./osplat make FOLDER --out NAME.ply`
+3. Look at the tour. Trim what is hazy at the edges; film again what is hazy in the middle.
+4. Add the new video to the folder, run `make` again with `--matcher loops`.
+
+**What the photos did not see well, training cannot invent.** Most haze is missing coverage, & a better flight beats any setting.
+
+## 1. Film
+
+### Light
+
+Training assumes the place looks the same in every photo. A shadow that is there in one video & gone in the next cannot be both, so it comes out half washed, patchy or as floating haze.
+
+| Light | Result |
+|---|---|
+| Bright, evenly overcast, all in one session | best: no hard shadows, & the time of day hardly matters |
+| Sunny, all in one short session | good; the shadows become part of the model |
+| Sunny over hours, or in winter with a low sun | the shadows wander: keep it short |
+| Sunny & cloudy mixed | COLMAP usually copes, the colours do not |
+
+Avoid wind (trees & hedges blur), rain & wet ground (reflections), & anything that moves: cars, people, washing.
+
+### Camera
+
+- **Lock exposure, white balance & focus** for the whole flight. Auto exposure brightens the same wall in one photo & darkens it in the next.
+- **Fast shutter**: 1/500 s or shorter if the light allows. Blurred frames are thrown away.
+- **The same drone, lens, resolution & zoom** for every clip of a place, no digital zoom.
+- **DJI: turn on "video captions"** & keep each `.SRT` beside its video, with the same name. The height in it is what puts the model in metres. It also holds your GPS position: do not publish it.
+
+### Flight
+
+- **Slow & steady**, with slow turns. Each spot should be in many neighbouring photos (60 to 80% overlap).
+- **Circle at two or three heights**: one low, looking at the walls; one at roof height; one high, looking down. A height difference of a few metres is also needed for the scale.
+- **Go all the way round, then once closer.** Every surface wants to be seen from several angles, not only head-on.
+- **Give hidden corners their own pass**: under roof edges, carports, behind hedges, the street side.
+- **Move sideways, do not only turn on the spot**: turning shows no depth.
+- **Fly a bit beyond what you want to keep.** The rim is always the weakest part & gets cut off.
+- **Take off from the same spot** for every clip. Heights count from take-off, & all clips share one scale.
+
+## 2. Make
+
+One folder per place, videos & `.SRT` files inside (subfolders are fine):
+
+```
+flights/home/videos/DJI_0001.MP4
+flights/home/videos/DJI_0001.SRT
+```
+```
+./osplat make flights/home --out home.ply
+```
+
+Training takes hours at full length. For a first look whether the footage is any good:
+
+```
+./osplat make flights/home --out quick.ply --steps 7000
+```
+
+| Good to know | |
+|---|---|
+| It broke off (battery, crash) | the same command goes on from the last save |
+| Several clips of one place | add `--matcher loops` from the start: it looks for matches between clips |
+| Do not replace the `osplat` binary while it runs | `make` starts it again for each step; build to another name (`-out:osplat_new`) |
+| Another setting | it trains again; the training before is kept in `FOLDER/train/previous` (only the last one) |
+| `--matcher` or `--interval` changed for videos already prepared | add `--redo`, or the finished preparation is kept |
+
+## 3. Judge
+
+**Your eyes first.** Let the tour run, stop with a drag, go close. Press `H` to see the colour with & without its dependence on the angle.
+
+**Then `NAME_report.md`.** It lists the stretches of each video that COLMAP could not place & those that were blurred, by the time in the video. That is your list for the next flight.
+
+**The score last.** Every 8th photo is kept from training & compared with the render (PSNR in dB & SSIM, higher is better). Use it as a warning light. It only compares trainings on the *same* photos: after adding a video the photos are others, so the numbers cannot be compared. Between two close results, take the one that looks better.
+
+## 4. Improve
+
+| You see | Likely reason | Do |
+|---|---|---|
+| Haze & streaks *around* the place | seen only from far away | [trim it](#trim-the-edges) |
+| Haze or smears *in* the place | too few photos or angles there | [film it again & add the video](#add-a-video) |
+| Blobs floating in the air | sky, or light that changed | trim with a lower `--max-size`; next time lock exposure |
+| Shadows doubled, colours patchy | light changed between or during clips | film again in one session; [leave the odd clip out](#start-over-or-leave-a-video-out) |
+| Everything soft | blurred video, or cameras a little off | report: blurred frames? Fly slower. Cameras tilted or missing? `--matcher loops --redo` |
+| Two copies of a wall, or parts missing | the clips were not joined | more overlap between clips; `--matcher exhaustive --redo` (slow) |
+| Not in metres, nothing cropped | no `.SRT`, or the drone stayed at one height | report says which; `--radius M` crops by hand |
+| Fine, but the tour stutters | too many splats in view | trim, then `--keep` (below) |
+
+### Trim the edges
+
+No new training; seconds of work.
+
+1. `./osplat home.ply`, press `V` (game cam), then `B`, `O` for an ellipse, & drag it round what you want to keep. `Enter` applies it & prints a `--cut "…"`.
+2. Try it, with the faint & the oversized splats dropped too:
+   ```
+   ./osplat --tour --cut "…" --min-opacity 0.05 --max-size 1 home.ply
+   ```
+   Lawn or walls vanish? Raise `--max-size` to 2.
+3. Write it to a file:
+   ```
+   ./osplat --cut "…" --min-opacity 0.05 --max-size 1 --export home_clean.ply home.ply
+   ```
+
+Still slow? Add `--keep 0.5`: the half that shows most stays. Fewer splats is what makes the viewer faster.
+
+### Add a video
+
+For places inside the scene that are hazy because too little was filmed.
+
+1. **Film only what is missing, but tie it to the rest.** Start & end each pass on something that already looks good (a house corner, the driveway) & keep it in view on the way. Without that overlap the new clip cannot be joined to the old ones.
+2. **Match the light** of the first flight: the same kind of sky, & if it was sunny the same time of day (within 30 to 60 minutes), a week or two later at most. Same drone, resolution, zoom & take-off spot. Different light is only worth it where there is next to nothing now; expect a visible seam.
+3. **Put the video & its `.SRT` in the same folder** as the others, under a new name:
+   ```
+   flights/home/videos/DJI_0001.MP4      the first flight
+   flights/home/videos/DJI_0001.SRT
+   flights/home/videos/carport.MP4       the new one
+   flights/home/videos/carport.SRT
+   ```
+   Do not reuse an old name: `make` knows videos by their names & would not notice.
+4. **Run `make` on the folder again**, to a new name so you can compare:
+   ```
+   ./osplat make flights/home --out home2.ply --matcher loops
+   ```
+   It says `1 new video(s)`, prepares all of them again & trains from the start. Used `--interval` before? Give it again.
+5. **Check `home2_report.md` first**: were the new clip's photos placed? If not, they changed nothing. Try `--matcher exhaustive --redo`, or film with more overlap.
+6. **Compare** `home.ply` & `home2.ply` in the viewer, at the places you filmed again *and* at those that were good before.
+
+An old `--cut` does not fit the new file: the cameras are worked out again, so the middle & the directions may move. Draw it anew. For the same reason do not pass an old result to `--start` after adding a video.
+
+### Start over, or leave a video out
+
+Taking a video out of the folder is not enough: its frames stay in what was prepared. Put the videos you want into a new folder & run `make` on that. The same goes for a complete new flight in other light: give it its own folder, & do not mix it with the old one.
+
+## 5. The last few percent
+
+Once the footage is right. Each of these trains again.
+
+| | |
+|---|---|
+| Train on every photo for the final file, the held-out ones too (its score then means nothing) | `./osplat make flights/home --out final.ply -- --all-photos` |
+| Train at more than 1920 px, if the video is 4K & sharp (slower, more memory) | `… -- --photo-size 2560` |
+| Take more frames, if the report speaks of jumps between samples | `… --interval 125ms --redo` |
+
+To polish a finished capture, a Brush export for example, `--start FILE.ply` trains it on & moves floaters to where splats are needed. It must come from this folder's own `recon/undistorted`. Start from a copy, since `make` moves its last training aside:
+
+```
+cp flights/home/train/scene.ply home_raw.ply
+./osplat make flights/home --out polished.ply --start home_raw.ply
+```
+
+It can also make a good capture worse, so keep the original & compare by eye. `-- --photo-lr 0.3` is gentler ([training.md](training.md)).
+
+## Before you fly
+
+- [ ] Overcast & bright, no wind, or the same light as last time
+- [ ] Exposure, white balance & focus locked; shutter 1/500 s or shorter
+- [ ] Video captions (`.SRT`) on, no digital zoom
+- [ ] The report's list of stretches to fly again
+- [ ] Low, middle & high circles, then the hidden corners
+- [ ] Passes that begin & end on something already good
+- [ ] Same take-off spot; car moved out of the way, or left where it was

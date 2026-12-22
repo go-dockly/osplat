@@ -4,7 +4,7 @@ package cpu
 // as ArthurBrussee/brush `main` at 28ee6ee (16 Dec 2026) has it:
 // crates/brush-train/src/{config,train,splat_init}.rs. This patch brings its
 // rates, their schedule and its start; its noise, refine and filters follow
-// in later patches (the README's "Brush's recipe" lists which are in).
+// in later patches (docs/training.md lists which are in).
 //
 // Rates (config.rs). Brush's position rate is a fraction of the scene's size,
 // as 3DGS's, but the size is the splats' own: the middle side of the box

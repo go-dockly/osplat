@@ -1,0 +1,63 @@
+# Commands & keys
+
+The whole way from footage to a good result: [workflow.md](workflow.md). Every flag: `./osplat --help`, `./osplat make --help`.
+
+## From a video to a splat
+
+`./osplat make VIDEO_OR_FOLDER [--out OUT.ply] [flags] [-- training flags]` (`workflow/`)
+
+| Step | Does |
+|---|---|
+| 1 prepare | `collector/`: frames, the sharp & new ones kept, COLMAP, up & metres from the gimbal & telemetry, undistorted ([collector.md](collector.md)). A finished model of these videos is kept, however it was made |
+| 2 train | 30,000 steps from COLMAP's points with SH, or `--start FILE.ply`: 5,000 of 3DGS-MCMC on a capture |
+| 3 clean | fainter than 0.05 & longer than 2 m dropped, cropped to 1.2 times the flight's radius (`--radius M`, 0: no crop) |
+| 4 report | `OUT_report.md`: scores, & which stretches of the video to fly again |
+| 5 view | the tour, from where the drone flew (`--no-view`: not) |
+
+It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandtable) & `OUT_report.md`. Everything between goes into the folder of videos, or `VIDEO_osplat` (`--work`). **The same command again goes on after a break**: finished steps are skipped, training continues from its last save; with other settings the old training is moved to `train/previous`. Every step prints the command it runs.
+
+## By hand
+
+| Task | Command |
+|---|---|
+| Screen saver round a cut | `./osplat --tour --cut "…" FILE` (`--tour-lap S`, default 36 s) |
+| Time the game cam | `./osplat --camera game --view X,Y,Z,AZ,H --seconds 15 FILE` |
+| Prune to share that shows most | `./osplat --keep 0.5 --export out.spz FILE` |
+| Prune, then repair by training | `./osplat --keep 0.35 --train 3000 --view $V --export repaired.spz FILE` |
+| Check COLMAP poses | `./osplat --check colmap --colmap DIR` |
+| Judge capture on held-out photos | `./osplat --colmap DIR --train 0 FILE` |
+| Render the held-out photos as Brush's eval does | `./osplat --colmap DIR --train 0 --photo-sh --photo-renders R FILE` |
+| Train a capture further on photos | `./osplat --colmap DIR --cut "…" --photo-lr 0.1 --photo-bake-sh --train 5000 --export OUT.ply FILE` |
+| Train a scene from COLMAP points | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --bake-repair 3000 --export OUT.ply` (`OUT.ply` with its SH, `OUT_baked.ply` without for sandtable) |
+| Train a Brush export on, floaters recycled (3DGS-MCMC) | `./osplat --colmap DIR --recipe mcmc --sh-degree 3 --bake-repair 1000 --train 10000 --export OUT.ply export.ply` |
+| Drop the floaters | `./osplat --min-opacity 0.05 --max-size 2 --cut "…" --export OUT_clean.ply OUT.ply` |
+| Go on with a run that broke off (flat battery, crash) | the same command plus `--resume` |
+| Train, then cut it to the scene count by Brush's score & repair | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --lod-splats 3000000 --bake-repair 3000 --export OUT.ply` |
+| Check GPU against CPU | `./osplat --check FILE` |
+
+`DIR` is `WORK/recon/undistorted`: text COLMAP model, aligned & undistorted to pinhole cam with its photos.
+
+## Keys
+
+| Key | Does |
+|---|---|
+| `T` | tour on/off (orbit cam) |
+| `H` | view-dependent colour (SH) on/off |
+| `V` | orbit or game cam |
+| `P` | draw mode: tiles, Gaussians, points, none |
+| `C`, `G`, `R` | crisp, grid, reset |
+| `Esc`, `Q` | quit |
+
+Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°.
+
+**Drawing a cut** (game cam only, so `V` first):
+
+| Key | Does |
+|---|---|
+| `B` | draw a cut on the ground with a left drag; drag inside moves it, its outline resizes it |
+| `O` | rectangle or ellipse |
+| `Up`, `Down` | its top; with `Shift` its bottom |
+| `I` | whole splats only |
+| `Enter` | applies & prints its `--cut` |
+| `Backspace` | removes it |
+| `X` | exports it |

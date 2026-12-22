@@ -1,6 +1,6 @@
 # The collector: from video to cameras
 
-`collector/` (Go, standard library only) is step 1 of `osplat make`: it turns drone videos into a small, sharp, non-redundant set of photos and, through COLMAP, into camera poses to train on. `make` builds & runs it; its stages can also be run by hand to tune them. It came from go-dockly/missions, where the mission notes still are. What to film: [footage.md](footage.md).
+`collector/` (Go, standard library only) is step 1 of `osplat make`: it turns drone videos into a small, sharp, non-redundant set of photos and, through COLMAP, into camera poses to train on. `make` builds & runs it; its stages can also be run by hand to tune them. It came from go-dockly/missions, where the mission notes still are. What to film: [workflow.md](workflow.md); choosing among old footage: [footage.md](footage.md).
 
 ```bash
 cd collector && go build -o collector . && cd ..
@@ -52,7 +52,7 @@ Samples every video under `--input` into `images/`, every 500 ms by default. Tha
 | `--cuts`, `--cut-threshold` | on, 10 | cut detection; lower finds more cuts |
 | `--prune` | off | remove manifest sources whose video is no longer under `--input` |
 
-Re-extracting a source replaces its frames. A source that was moved or renamed shows up as a warning, with a guess at where it went. `--prune` removes it. Pruning is opt-in, because extracting one subfolder into a shared dataset is normal.
+Re-extracting a source replaces its frames. A source that was moved or renamed shows up as a warning, with a guess at where it went. `--prune` removes it. One that is only seen from another folder (`a.mp4`, now `videos/a.mp4`) is replaced without asking. Pruning is opt-in, because extracting one subfolder into a shared dataset is normal.
 
 ## analyze
 
