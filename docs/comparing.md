@@ -1,5 +1,7 @@
 # Comparing trainers fairly
 
+This is about judging the trainers. To make a model with Brush & repair it in osplat: [workflow.md, route B](workflow.md#route-b-brush-trains-osplat-repairs).
+
 osplat & Brush (or anything else) on the same capture, so that only the trainer differs.
 
 1. **The same photos & cameras**: one `recon/undistorted` for both. COLMAP run again gives other poses in another frame; compare two COLMAP runs with one trainer, or two trainers on one COLMAP run, not both at once.

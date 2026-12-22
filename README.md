@@ -22,6 +22,8 @@ Sharp frames from the video, COLMAP's cameras, upright & in metres, trained, flo
 
 It writes `home.ply` (full colour), `home_baked.ply` (base colour only, for sandtable) & `home_report.md` (what to fly again), then opens the tour. Broke off? The same command goes on from the last save.
 
+That is osplat doing it all. To train in Brush & have osplat repair its model, add `--start BRUSH.ply`: [the two routes](docs/workflow.md#2-make).
+
 ## Look
 
 ```

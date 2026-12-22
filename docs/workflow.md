@@ -3,9 +3,9 @@
 The short version:
 
 1. Film on an evenly overcast day, slowly, from several heights, with exposure & white balance locked.
-2. `./osplat make FOLDER --out NAME.ply`
+2. `./osplat make FOLDER --out NAME.ply`, or [train in Brush & repair its model](#route-b-brush-trains-osplat-repairs)
 3. Look at the tour. Trim what is hazy at the edges; film again what is hazy in the middle.
-4. Add the new video to the folder, run `make` again with `--matcher loops`.
+4. Add the new video to the folder, run `make` again with `--matcher loops` (route B: Brush too).
 
 **What the photos did not see well, training cannot invent.** Most haze is missing coverage, & a better flight beats any setting.
 
@@ -43,6 +43,25 @@ Avoid wind (trees & hedges blur), rain & wet ground (reflections), & anything th
 
 ## 2. Make
 
+There are two routes. They share everything but who trains the model:
+
+| | A: osplat alone | B: Brush trains, osplat repairs |
+|---|---|---|
+| Frames, cameras, up & metres | collector | collector |
+| The model is trained by | osplat, from COLMAP's points, 30,000 steps | Brush, from the same points |
+| Then | nothing | osplat trains Brush's export on for 5,000 steps: splats the photos do not need fade & move to where they are needed |
+| Clean, crop, bake, report, tour | `make` | `make` |
+| Command | `make FOLDER` | `make FOLDER --start BRUSH.ply` |
+| You run | one command | three, in two programs |
+| Goes on after a break | yes, all of it | osplat's part; Brush's not by osplat |
+| Take it when | you start from a video: the default | you have a Brush model already, or like Brush's better on this place |
+
+Neither is better everywhere: [compare them on your place](#which-route-was-better).
+
+**In both, the collector prepares.** Do not feed Brush cameras from elsewhere: its model would be tilted, in another scale, & no longer fit the photos osplat repairs it with.
+
+### Route A: osplat alone
+
 One folder per place, the videos inside (subfolders are fine):
 
 ```
@@ -66,6 +85,40 @@ Training takes hours at full length. For a first look whether the footage is any
 | Do not replace the `osplat` binary while it runs | `make` starts it again for each step; build to another name (`-out:osplat_new`) |
 | Another setting | it trains again; the training before is kept in `FOLDER/train/previous` (only the last one) |
 | `--matcher` or `--interval` changed for videos already prepared | add `--redo`, or the finished preparation is kept |
+
+### Route B: Brush trains, osplat repairs
+
+1. **Prepare** with the collector alone (skip this if `make` has run on the folder: it is done):
+   ```
+   (cd collector && go build -o collector .)
+   collector/collector run --input flights/home --dataset flights/home --cameras collector/cameras.json
+   ```
+   Several clips: add `--matcher loops`.
+2. **Train in Brush** on what that made:
+   ```
+   brush "$PWD/flights/home/recon/undistorted" --total-train-iters 30000 --eval-split-every 8 \
+         --export-path "$PWD/brush/" --with-viewer
+   ```
+   `--eval-split-every 8` keeps the same photos out of training as osplat does. Without it Brush has seen them all, & the score of its model is too good to compare with anything.
+3. **Repair in osplat**, with Brush's last export:
+   ```
+   ./osplat make flights/home --out home_brush.ply --start brush/export_30000.ply
+   ```
+   The preparation is found & kept, the 5,000 steps run, then the same clean-up, crop, report & tour as in route A.
+
+| Good to know | |
+|---|---|
+| How hard it repairs | full rate is the default & cleans most. `-- --photo-lr 0.3` changes less: for a model that is good already |
+| Can it get worse? | yes. Keep Brush's export & compare by eye |
+| Only clean, no repair | [trim](#trim-the-edges) Brush's export: seconds, no training |
+| A video was added | the cameras are new: run all three steps again. An old Brush model no longer fits |
+| Both routes in one folder | fine, one after the other, with different `--out` names. `train/` holds the last training, `train/previous` the one before |
+
+**Two other things are called repair, & are not this.** `--bake-repair` touches up the flat-colour file for sandtable (`make` does it in both routes). `--keep F --train N` makes a model smaller & trains it against its own renders, without photos. See [training.md](training.md).
+
+### Which route was better?
+
+Run both on one folder, then look at `home.ply` & `home_brush.ply` in the same viewer, from the same places. The scores in the two reports can be compared if Brush ran with `--eval-split-every 8` & no video was added in between. A fair test of the trainers alone, without the repair: [comparing.md](comparing.md).
 
 ## 3. Judge
 
@@ -125,7 +178,7 @@ For places inside the scene that are hazy because too little was filmed.
 5. **Check `home2_report.md` first**: were the new clip's photos placed? If not, they changed nothing. Try `--matcher exhaustive --redo`, or film with more overlap.
 6. **Compare** `home.ply` & `home2.ply` in the viewer, at the places you filmed again *and* at those that were good before.
 
-An old `--cut` does not fit the new file: the cameras are worked out again, so the middle & the directions may move. Draw it anew. For the same reason do not pass an old result to `--start` after adding a video.
+An old `--cut` does not fit the new file: the cameras are worked out again, so the middle & the directions may move. Draw it anew. For the same reason an old model, osplat's or Brush's, cannot be passed to `--start` after adding a video.
 
 ### Start over, or leave a video out
 
@@ -141,14 +194,12 @@ Once the footage is right. Each of these trains again.
 | Train at more than 1920 px, if the video is 4K & sharp (slower, more memory) | `… -- --photo-size 2560` |
 | Take more frames, if the report speaks of jumps between samples | `… --interval 125ms --redo` |
 
-To polish a finished capture, a Brush export for example, `--start FILE.ply` trains it on & moves floaters to where splats are needed. It must come from this folder's own `recon/undistorted`. Start from a copy, since `make` moves its last training aside:
+The repair of route B also works on osplat's own model. Start from a copy, since `make` moves its last training aside:
 
 ```
 cp flights/home/train/scene.ply home_raw.ply
 ./osplat make flights/home --out polished.ply --start home_raw.ply
 ```
-
-It can also make a good capture worse, so keep the original & compare by eye. `-- --photo-lr 0.3` is gentler ([training.md](training.md)).
 
 ## Before you fly
 
