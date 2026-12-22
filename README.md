@@ -38,7 +38,7 @@ testdata/run.sh ./osplat                                            # the photo 
 
 | Task | Command |
 |---|---|
-| Screen saver round a cut | `./osplat --tour --cut "…" FILE` (`--tour-lap S`, default 96 s) |
+| Screen saver round a cut | `./osplat --tour --cut "…" FILE` (`--tour-lap S`, default 36 s) |
 | Time the game cam | `./osplat --camera game --view X,Y,Z,AZ,H --seconds 15 FILE` |
 | Prune to share that shows most | `./osplat --keep 0.5 --export out.spz FILE` |
 | Prune, then repair by training | `./osplat --keep 0.35 --train 3000 --view $V --export repaired.spz FILE` |

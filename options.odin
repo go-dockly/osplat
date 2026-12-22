@@ -72,7 +72,7 @@ usage :: proc() {
                  the --cut (or the scene's bounds), its speed, distance, height and aim drifting
                  slowly so no lap is the same; a drag or the wheel takes over, and it goes on after
                  12 s untouched; T stops and starts it. Turns on --vsync
-  --tour-lap S   seconds a lap, default 96
+  --tour-lap S   seconds a lap, default 36
   --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
   --export OUT     with --cut, --crop or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
   --crop "X,Z;X,Z;X,Z..."  keep the splats whose footprint is inside this polygon
