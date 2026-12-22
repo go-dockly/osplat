@@ -35,7 +35,7 @@ picture :: proc() -> []u8 {
 the_sky_is_found :: proc(t: ^testing.T) {
 	rgb := picture()
 	at :: proc(m: []u8, x, y: int) -> u8 {return m[y * W + x]}
-	mask, share := sky_find(rgb, W, H, level({}), nil, context.temp_allocator)
+	mask, share := sky_find(rgb, W, H, level({}), nil, nil, context.temp_allocator)
 	testing.expect(t, share > 0.3 && share < 0.5)
 	testing.expect_value(t, at(mask, 10, 10), SKY_YES)
 	testing.expect_value(t, at(mask, 85, 50), SKY_YES) // between the two
@@ -47,14 +47,14 @@ the_sky_is_found :: proc(t: ^testing.T) {
 	// but COLMAP's points on it do, and they take none of the sky beside it
 	points := make([dynamic][2]f64, context.temp_allocator)
 	for x in 0 ..< 13 do for y in 0 ..< 10 do append(&points, [2]f64{101.5 + 3 * f64(x), 31.5 + 3 * f64(y)})
-	mask, _ = sky_find(rgb, W, H, level({}), points[:], context.temp_allocator)
+	mask, _ = sky_find(rgb, W, H, level({}), points[:], nil, context.temp_allocator)
 	testing.expect(t, at(mask, 120, 45) != SKY_YES, "a wall")
 	testing.expect_value(t, at(mask, 10, 10), SKY_YES)
 	testing.expect_value(t, at(mask, 15, 50), SKY_YES)
 	// points along the roof's edge are the roof's
 	points = make([dynamic][2]f64, context.temp_allocator)
 	for x in 30 ..< 70 do append(&points, [2]f64{f64(x), 29})
-	mask, _ = sky_find(rgb, W, H, level({}), points[:], context.temp_allocator)
+	mask, _ = sky_find(rgb, W, H, level({}), points[:], nil, context.temp_allocator)
 	testing.expect_value(t, at(mask, 50, 20), SKY_YES)
 }
 
@@ -99,4 +99,84 @@ what_hangs_before_the_sky :: proc(t: ^testing.T) {
 	// two masks that took the house for sky
 	for k in 5 ..< 7 do for &m in views[k].mask do m = SKY_YES
 	testing.expect(t, !sky_floats(views[:], at(house)), "two bad masks")
+}
+
+@(test)
+the_network_and_the_look :: proc(t: ^testing.T) {
+	rgb := picture()
+	at :: proc(m: []u8, x, y: int) -> u8 {return m[y * W + x]}
+	// a cloud too rough for the look: only the network finds it
+	for y in 0 ..< 30 do for x in 0 ..< 60 do if (x / 3 + y / 3) % 2 == 0 {
+		for c in 0 ..< 3 do rgb[3 * (y * W + x) + c] -= 60
+	}
+	sure := make([]f32, W * H, context.temp_allocator)
+	for &v in sure do v = 0.2
+	mask, _ := sky_find(rgb, W, H, level({}), nil, sure, context.temp_allocator)
+	testing.expect_value(t, at(mask, 30, 12), SKY_NONE)
+	testing.expect_value(t, at(mask, 85, 20), SKY_YES) // it doubts, the look does not
+	// it knows the cloud, and the white wall for what it is; it takes the road for sky, and a speck
+	for y in 0 ..< H do for x in 0 ..< W {
+		if y < 30 && x < 60 || y >= 60 do sure[y * W + x] = 1
+		if x >= 95 && x < 145 && y >= 27 && y < 60 do sure[y * W + x] = 0
+		if x >= 40 && x < 58 && y >= 38 && y < 56 do sure[y * W + x] = 1
+	}
+	mask, _ = sky_find(rgb, W, H, level({}), nil, sure, context.temp_allocator)
+	testing.expect_value(t, at(mask, 30, 12), SKY_YES)
+	testing.expect_value(t, at(mask, 120, 45), SKY_NONE)
+	testing.expect_value(t, at(mask, 85, 50), SKY_YES)
+	testing.expect_value(t, at(mask, 80, 90), SKY_NONE)
+	testing.expect_value(t, at(mask, 49, 47), SKY_NONE)
+	testing.expect_value(t, at(mask, 50, 29), SKY_EDGE_VALUE) // its border may be off
+	// points on what it takes for sky are believed over it
+	for &v in sure do v = 1
+	points := make([dynamic][2]f64, context.temp_allocator)
+	for x in 0 ..< 13 do for y in 0 ..< 10 do append(&points, [2]f64{101.5 + 3 * f64(x), 31.5 + 3 * f64(y)})
+	mask, _ = sky_find(rgb, W, H, level({}), points[:], sure, context.temp_allocator)
+	testing.expect(t, at(mask, 120, 45) != SKY_YES)
+	testing.expect_value(t, at(mask, 10, 10), SKY_YES)
+}
+
+// The network as built in, on a made-up photo: sky over a brick wall.
+@(test)
+the_network_knows_sky :: proc(t: ^testing.T) {
+	net, ok := sky_net_init()
+	testing.expect(t, ok)
+	defer sky_net_destroy(&net)
+	rgb := make([]u8, W * H * 3, context.temp_allocator)
+	for y in 0 ..< H do for x in 0 ..< W {
+		c := [3]u8{u8(90 + y), u8(140 + y), 235}
+		if y >= 70 do c = {150, 80, 60} if y % 6 != 0 && (x + y / 6 * 7) % 14 != 0 else {190, 180, 170}
+		copy(rgb[3 * (y * W + x):], c[:])
+	}
+	p := sky_net_run(net, rgb, W, H, context.temp_allocator)
+	sky, wall: f32
+	for y in 5 ..< 60 do for x in 5 ..< W - 5 do sky += p[y * W + x] / (55 * (W - 10))
+	for y in 80 ..< H - 5 do for x in 5 ..< W - 5 do wall += p[y * W + x] / (35 * (W - 10))
+	testing.expectf(t, sky > 0.95 && wall < 0.05, "sky %.3f, wall %.3f", sky, wall)
+}
+
+// Only near points that COLMAP is sure of stop the sky.
+@(test)
+which_points_are_solid :: proc(t: ^testing.T) {
+	m := Colmap_Model {
+		points = make([]Colmap_Point, 4, context.temp_allocator),
+		images = make([]Colmap_Image, 4, context.temp_allocator),
+	}
+	// four cameras 10 m from their middle, looking along z (RDF); before them a
+	// wall's point, a cloud's, one badly placed and one that two photos saw
+	for &im, k in m.images {
+		at := [4][3]f64{{10, 0, 0}, {-10, 0, 0}, {0, 0, 10}, {0, 0, -10}}
+		im.q = {1, 0, 0, 0}
+		im.t = -at[k]
+		im.observations = make([]Colmap_Observation, 4, context.temp_allocator)
+		for &o, j in im.observations do o.point_id = j + 1 if j < 3 || k < 2 else -1
+	}
+	m.points[0] = {id = 1, xyz = {0, 0, 15}, error = 0.5}
+	m.points[1] = {id = 2, xyz = {0, 0, 300}, error = 0.5}
+	m.points[2] = {id = 3, xyz = {0, 0, 15}, error = 3}
+	m.points[3] = {id = 4, xyz = {0, 0, 15}, error = 0.5}
+	s := sky_solid(m, context.temp_allocator)
+	testing.expect_value(t, len(s.points), 2)
+	testing.expect(t, abs(s.reach - 20) < 1e-9)
+	testing.expect_value(t, len(sky_points(s, level({}), W, H)), 1)
 }

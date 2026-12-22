@@ -52,8 +52,14 @@ sky_make :: proc(ps: ^Photo_Set, redo: bool) -> bool {
 		redo:                 bool,
 		next, made, failed:   int,
 		with_sky:             int,
+		solid:                cpu.Sky_Solid,
+		net:                  cpu.Sky_Net,
 	}
-	work := Work{ps = ps, dir = dir, redo = redo}
+	net, net_ok := cpu.sky_net_init()
+	assert(net_ok) // it is part of the program
+	defer cpu.sky_net_destroy(&net)
+	work := Work{ps = ps, dir = dir, redo = redo, solid = cpu.sky_solid(ps.model), net = net}
+	defer delete(work.solid.points)
 	threads := make([]^thread.Thread, clamp(os.get_processor_core_count(), 1, 16))
 	defer delete(threads)
 	for &t in threads do t = thread.create_and_start_with_poly_data(&work, proc(w: ^Work) {
@@ -72,7 +78,10 @@ sky_make :: proc(ps: ^Photo_Set, redo: bool) -> bool {
 				continue
 			}
 			defer delete(rgb)
-			mask, share := cpu.sky_find(rgb, w.ps.w, w.ps.h, cpu.sky_camera(w.ps.model, im, w.ps.w, w.ps.h), cpu.sky_points(w.ps.model, im, w.ps.w, w.ps.h))
+			cam := cpu.sky_camera(w.ps.model, im, w.ps.w, w.ps.h)
+			sure := cpu.sky_net_run(w.net, rgb, w.ps.w, w.ps.h)
+			defer delete(sure)
+			mask, share := cpu.sky_find(rgb, w.ps.w, w.ps.h, cam, cpu.sky_points(w.solid, cam, w.ps.w, w.ps.h), sure)
 			defer delete(mask)
 			if stbi.write_png(path, i32(w.ps.w), i32(w.ps.h), 1, raw_data(mask), i32(w.ps.w)) == 0 do sync.atomic_add(&w.failed, 1)
 			sync.atomic_add(&w.made, 1)

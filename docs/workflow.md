@@ -161,7 +161,7 @@ Still slow? Add `--keep 0.5`: the half that shows most stays. Fewer splats is wh
 
 ### Remove what floats
 
-No new training. **Over the roof, all at once**: `./osplat --sky VIDEO_FOLDER home.ply` finds the sky in the photos & lights up every splat that hangs before it; `Backspace` deletes them, `X` saves. Look at `recon/undistorted/sky_sheet.jpg` first: pink is what was taken for sky. **The rest by hand**: `./osplat home.ply`, press `E` (or *Remove by clicking*), click a floater; click again on the same spot if the wall behind it lights up instead. `Backspace` deletes, `Cmd+Z` undoes, `X` saves to `home_cut.ply`. The original is never changed. [Every key](commands.md#keys).
+No new training. **Over the roof, all at once**: `./osplat --sky VIDEO_FOLDER home.ply` finds the sky in the photos & lights up every splat that hangs before it; `Backspace` deletes them, `X` saves. Look at `recon/undistorted/sky_sheet.jpg` first: pink is what was taken for sky (`./osplat sky VIDEO_FOLDER --again` makes the masks anew, with a newer `osplat` say). **The rest by hand**: `./osplat home.ply`, press `E` (or *Remove by clicking*), click a floater; click again on the same spot if the wall behind it lights up instead. `Backspace` deletes, `Cmd+Z` undoes, `X` saves to `home_cut.ply`. The original is never changed. [Every key](commands.md#keys).
 
 ### Add a video
 

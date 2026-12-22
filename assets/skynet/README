@@ -1,0 +1,2 @@
+https://github.com/xiongzhu666/Sky-Segmentation-and-Post-processing: skysegsmall_sim-opt-fp16 (.param, .bin), unchanged but for their names.
+U2-Net (u2netp) trained on sky, in the files of ncnn. MIT, see LICENSE. Read by cpu/sky_net.odin, and built into osplat.
