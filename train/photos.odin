@@ -10,7 +10,8 @@ package train
 // Photos are the collector's undistorted ones (images/ beside sparse/), scaled
 // so the long side is --photo-size (1920, Brush's --max-resolution default)
 // in sRGB-correct steps (stb_image_resize2). Every 8th by name is held out,
-// as `brush-splat --eval-split-every 8` holds out every 8th; photos COLMAP
+// as `brush-splat --eval-split-every 8` holds out every 8th, or a whole pass or
+// a list (cpu/hold_out.odin); photos COLMAP
 // posed badly (cpu.COLMAP_OFF_PX) are left out. (Held out means kept for
 // judging, not discarded: training uses the rest, and a last run may use all.)
 //
@@ -42,7 +43,7 @@ import "../gpu"
 import "../render"
 
 PHOTO_SIZE_DEFAULT :: 1920
-PHOTO_HOLD_OUT :: 8
+PHOTO_HOLD_OUT :: cpu.HOLD_OUT_EVERY
 
 Photo_Set :: struct {
 	model:     cpu.Colmap_Model,
@@ -50,6 +51,7 @@ Photo_Set :: struct {
 	w, h:      int,     // the size they are trained at
 	order:     []int,   // model.images by name
 	held:      []bool,  // per image: held out
+	how:       string,  // which are held out, for the log
 	off:       []bool,  // per image: badly posed, left out
 	n_held:    int,
 	n_used:    int,
@@ -68,7 +70,7 @@ find_images :: proc(m: cpu.Colmap_Model) -> (string, bool) {
 	return "", false
 }
 
-photo_set_init :: proc(dir: string, long_side: int) -> (ps: Photo_Set, ok: bool) {
+photo_set_init :: proc(dir: string, long_side: int, hold: cpu.Hold_Out) -> (ps: Photo_Set, ok: bool) {
 	err: string
 	ps.model, err = cpu.read_colmap(dir)
 	if err != "" {
@@ -99,13 +101,36 @@ photo_set_init :: proc(dir: string, long_side: int) -> (ps: Photo_Set, ok: bool)
 	for i in 0 ..< n do ps.order[i] = i
 	sort_by_name(ps.order, m.images)
 
+	names := make([]string, n, context.temp_allocator)
+	for i, k in ps.order do names[k] = m.images[i].name
+	listed: []string
+	if hold.file != "" {
+		data, ferr := os.read_entire_file(hold.file, context.temp_allocator)
+		if ferr != nil {
+			fmt.eprintfln("photos: --hold-out %s: %v", hold.file, ferr)
+			return ps, false
+		}
+		listed = strings.split_lines(string(data), context.temp_allocator)
+	}
+	held, herr := cpu.hold_out(names, listed, hold.video, context.temp_allocator)
+	if herr != "" {
+		fmt.eprintfln("photos: %s", herr)
+		return ps, false
+	}
+	switch {
+	case hold.file != "" && hold.video != "": ps.how = fmt.aprintf("those in %s and the pass %s", hold.file, hold.video)
+	case hold.file != "":                     ps.how = fmt.aprintf("those in %s", hold.file)
+	case hold.video != "":                    ps.how = fmt.aprintf("the pass %s", hold.video)
+	case:                                     ps.how = fmt.aprintf("every %dth by name", PHOTO_HOLD_OUT)
+	}
+
 	errs := make([]f64, n, context.temp_allocator)
 	cpu.colmap_reprojection(m, cpu.colmap_view, errs)
 	ps.held = make([]bool, n)
 	ps.off = make([]bool, n)
 	for i, k in ps.order {
 		ps.off[i] = errs[i] > cpu.COLMAP_OFF_PX
-		ps.held[i] = k % PHOTO_HOLD_OUT == 0
+		ps.held[i] = held[k]
 		if ps.off[i] {
 			ps.n_off += 1
 		} else if ps.held[i] {
@@ -134,6 +159,7 @@ photo_set_destroy :: proc(ps: ^Photo_Set) {
 	delete(ps.images)
 	delete(ps.order)
 	delete(ps.held)
+	delete(ps.how)
 	delete(ps.off)
 }
 
@@ -350,6 +376,7 @@ photo_bake_sh :: proc(ps: ^Photo_Set, path: string, extent: f32, params: []Splat
 Photo_Judge_Options :: struct {
 	colmap_dir:  string, // the COLMAP text model
 	long_side:   int,    // the photos' long side, px
+	hold_out:    cpu.Hold_Out, // --hold-out, --hold-out-video
 	sh_path:     string, // the .ply whose SH to judge with too (--photo-sh)
 	dump_dir:    string, // --photo-dump
 	bake_path:   string, // the .ply whose SH become the base colour (--photo-bake-sh); "": none
@@ -415,12 +442,12 @@ photo_judge :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: 
 		return false
 	}
 	ok: bool
-	pj.ps, ok = photo_set_init(pj.o.colmap_dir, pj.o.long_side)
+	pj.ps, ok = photo_set_init(pj.o.colmap_dir, pj.o.long_side, pj.o.hold_out)
 	if !ok do return false
 	pj.m = &pj.ps.model
 	fmt.printfln(
-		"photos: %d in %s at %d x %d (%d to train, %d held out: every %dth by name; %d badly posed left out)",
-		len(pj.m.images), pj.ps.images, pj.ps.w, pj.ps.h, pj.ps.n_used, pj.ps.n_held, PHOTO_HOLD_OUT, pj.ps.n_off,
+		"photos: %d in %s at %d x %d (%d to train, %d held out: %s; %d badly posed left out)",
+		len(pj.m.images), pj.ps.images, pj.ps.w, pj.ps.h, pj.ps.n_used, pj.ps.n_held, pj.ps.how, pj.ps.n_off,
 	)
 
 	pj.n = len(pj.splats)
@@ -511,12 +538,12 @@ photo_judge_photos :: proc(pj: ^Photo_Judge) -> bool {
 			pj.grown += 1
 			e = eval(pj.g, &pj.st, pj.target, {cam}, {0}, true)
 		}
-		j := Judged{i = i, psnr = e.psnr, ssim = e.ssim}
+		j := Judged{i = i, psnr = e.psnr, ssim = e.ssim, fitted = e.fitted}
 		if pj.o.renders_dir != "" do write_render(pj.g, &pj.st, &pj.ps, pj.o.renders_dir, pj.m.images[i].name, "")
 		if pj.o.sh_path != "" {
 			photo_judge_sh_upload(pj.g, &pj.st, &pj.ps, i, pj.sh, pj.sh_params, pj.sh_rgb)
 			es := eval(pj.g, &pj.st, pj.target, {cam}, {0}, true)
-			j.sh_psnr, j.sh_ssim = es.psnr, es.ssim
+			j.sh_psnr, j.sh_ssim, j.sh_fitted = es.psnr, es.ssim, es.fitted
 			if pj.o.renders_dir != "" do write_render(pj.g, &pj.st, &pj.ps, pj.o.renders_dir, pj.m.images[i].name, "_sh")
 			pj.pairs = max(pj.pairs, es.pairs)
 			photo_judge_dc_upload(pj.g, &pj.st, pj.params)
@@ -557,15 +584,20 @@ photo_judge_summary :: proc(pj: ^Photo_Judge) -> bool {
 		pj.sh_ssim += j.sh_ssim
 	}
 	nj := f64(len(pj.judged))
+	fitted, sh_fitted: f64
+	for j in pj.judged {
+		fitted += j.fitted / nj
+		sh_fitted += j.sh_fitted / nj
+	}
 	pj.psnr, pj.ssim, pj.sh_psnr, pj.sh_ssim = pj.psnr / nj, pj.ssim / nj, pj.sh_psnr / nj, pj.sh_ssim / nj
 	slice.sort_by(pj.judged[:], proc(a, b: Judged) -> bool { return a.psnr < b.psnr })
 	pj.worst, pj.best = pj.judged[0], pj.judged[len(pj.judged) - 1]
 	fmt.printfln(
-		"photos: %d splats against %d held-out photos: PSNR %.2f dB, SSIM %.4f  |  worst %s %.2f dB, best %s %.2f dB",
-		pj.n, len(pj.judged), pj.psnr, pj.ssim, pj.m.images[pj.worst.i].name, pj.worst.psnr, pj.m.images[pj.best.i].name, pj.best.psnr,
+		"photos: %d splats against %d held-out photos: PSNR %.2f dB, SSIM %.4f  |  brightness fitted %.2f dB  |  worst %s %.2f dB, best %s %.2f dB",
+		pj.n, len(pj.judged), pj.psnr, pj.ssim, fitted, pj.m.images[pj.worst.i].name, pj.worst.psnr, pj.m.images[pj.best.i].name, pj.best.psnr,
 	)
 	if pj.o.sh_path != "" {
-		fmt.printfln("photos: with the .ply's view-dependent colour (SH degree %d), as its trainer drew it: PSNR %.2f dB (%+.2f), SSIM %.4f (%+.4f)", pj.sh.degree, pj.sh_psnr, pj.sh_psnr - pj.psnr, pj.sh_ssim, pj.sh_ssim - pj.ssim)
+		fmt.printfln("photos: with the .ply's view-dependent colour (SH degree %d), as its trainer drew it: PSNR %.2f dB (%+.2f), SSIM %.4f (%+.4f)  |  brightness fitted %.2f dB", pj.sh.degree, pj.sh_psnr, pj.sh_psnr - pj.psnr, pj.sh_ssim, pj.sh_ssim - pj.ssim, sh_fitted)
 	}
 	near, far := cpu.clip_planes(pj.extent, false, 0)
 	fmt.printfln(
@@ -659,4 +691,5 @@ Judged :: struct {
 	i:              int,
 	psnr, ssim:     f64,
 	sh_psnr, sh_ssim: f64,
+	fitted, sh_fitted: f64, // PSNR, each photo's brightness fitted
 }

@@ -1,6 +1,8 @@
 package workflow
 
 import "core:slice"
+import "core:os"
+import "core:strings"
 import "core:testing"
 
 @(private = "file")
@@ -51,4 +53,23 @@ the_crop :: proc(t: ^testing.T) {
 	testing.expect(t, cut == "" && has(f, "--max-size", "2"))
 	_, cut = clean_flags({alignment = Alignment{true, 30}}, 20)
 	testing.expect_value(t, cut, "ellipse,0,0,20,20,0")
+}
+
+// Another list of photos held out is another training, though its name is the
+// same; the flags alone do not say so.
+@(test)
+a_changed_hold_out_list_trains_again :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	dir, derr := os.make_directory_temp("", "osplat-test-*", context.temp_allocator)
+	testing.expect(t, derr == nil)
+	defer os.remove_all(dir)
+	list := strings.concatenate({dir, "/held.txt"})
+	train := []string{"--photo-exposure", "--hold-out", list}
+	testing.expect_value(t, hold_out_file(train), list)
+	testing.expect_value(t, hold_out_file({"--hold-out-video", "DJI_0004"}), "")
+	_ = os.write_entire_file(list, "a.jpg\n")
+	was := stamp(train, "", "", hold_out_file(train))
+	testing.expect_value(t, stamp(train, "", "", hold_out_file(train)), was)
+	_ = os.write_entire_file(list, "a.jpg\nb.jpg\n")
+	testing.expect(t, stamp(train, "", "", hold_out_file(train)) != was)
 }

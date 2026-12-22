@@ -31,10 +31,12 @@ package train
 // that it saves back to the same bytes and lands where an unbroken run does).
 
 import "core:fmt"
+import "core:hash"
 import "core:math/rand"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:time"
 
 import "vendor:wgpu"
@@ -96,10 +98,11 @@ resume_sizes :: proc() -> [8]u32 {
 @(private = "file")
 resume_fingerprint :: proc(run: ^Photo_Run) -> string {
 	o := run.o
+	held := hash.fnv64a(slice.reinterpret([]u8, run.ps.held)) // which photos: another split is another training
 	return fmt.tprintf(
-		"steps=%d recipe=%v densify=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
+		"steps=%d recipe=%v densify=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v from %d held=%x bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
 		o.steps, o.recipe, run.mcmc, run.n, len(run.splats), run.n_train, o.sh_degree, o.colmap_dir, run.w, run.h, len(run.m.images),
-		o.cut, o.lr_scale, o.exposure, o.bake_path, o.opacity_reg, o.noise_lr, o.min_scale_factor, o.all_photos, o.capture,
+		o.cut, o.lr_scale, o.exposure, o.exposure_from if o.exposure else 0, held, o.bake_path, o.opacity_reg, o.noise_lr, o.min_scale_factor, o.all_photos, o.capture,
 	)
 }
 

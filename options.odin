@@ -22,6 +22,8 @@ Options :: struct {
 	photo_size:    int,      // --photo-size: the photos' long side for training (train/photos.odin)
 	photo_lr:      f64,      // --photo-lr: every Adam rate of training on photos times this (default 1)
 	photo_exposure: bool,    // --photo-exposure: per-photo gain and offset in training on photos
+	photo_exposure_from: int, // --photo-exposure-from: after this many steps
+	hold_out:      cpu.Hold_Out, // --hold-out, --hold-out-video: these photos, not every 8th
 	photo_bake_sh: bool,     // --photo-bake-sh: the SH averaged over the training cameras, as base colour
 	photo_sh:      bool,     // --photo-sh: judge with the .ply's view-dependent colour too
 	photo_dump:    string,   // --photo-dump: write the worst, median and best photo here
@@ -104,7 +106,13 @@ usage :: proc() {
   --photo-bake-sh  with --colmap: each splat's base colour becomes its SH colour (the .ply's) averaged
                  over the training photos' cameras that see it, before judging or training
   --photo-exposure  training on photos: each photo's gain and offset per channel, fitted every step;
-                 the scores use none (sandtable draws without one)
+                 the splats carry the photos' mean brightness, not each photo's own
+  --photo-exposure-from N  only after N steps, once the render has the photos' brightness; default 0:
+                 on a test flight it made no difference
+  --hold-out FILE  the photos named in FILE, one a line, are never trained on and judge the result,
+                 instead of every 8th by name
+  --hold-out-video NAME  a whole pass, such as DJI_0004: how the splat looks from where nobody flew.
+                 To compare settings; a model to keep trains on every pass
   --photo-sh     with --train 0: also judge with the .ply's view-dependent colour (SH 1 to 3)
   --photo-dump DIR  with --train 0: write the worst, median and best photo, render beside photo
   --photo-renders DIR  with --train 0: write every held-out photo's render (and with --photo-sh its SH
@@ -342,6 +350,14 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.photo_bake_sh = true
 		case "--photo-exposure":
 			o.photo_exposure = true
+		case "--photo-exposure-from":
+			v := next(args, &i) or_return
+			o.photo_exposure_from = strconv.parse_int(v) or_return
+			if o.photo_exposure_from < 0 do return o, false
+		case "--hold-out":
+			o.hold_out.file = next(args, &i) or_return
+		case "--hold-out-video":
+			o.hold_out.video = next(args, &i) or_return
 		case "--from-points":
 			o.from_points = true
 		case "--mcmc-opacity-reg":
@@ -462,6 +478,18 @@ resolve_options :: proc(o: ^Options) -> bool {
 		fmt.eprintln("photos: --all-photos goes with --colmap DIR and --train N")
 		return false
 	}
+	if o.hold_out != {} && (o.colmap == "" || o.train < 0 || o.check != {}) {
+		fmt.eprintln("photos: --hold-out and --hold-out-video go with --colmap DIR and --train N")
+		return false
+	}
+	if o.hold_out != {} && o.all_photos {
+		fmt.eprintln("photos: --all-photos trains on every photo: not with --hold-out or --hold-out-video")
+		return false
+	}
+	if o.photo_exposure_from > 0 && (!o.photo_exposure || o.photo_exposure_from >= o.train) {
+		fmt.eprintln("photos: --photo-exposure-from N goes with --photo-exposure, with N under --train's steps")
+		return false
+	}
 	if o.lod.splats > 0 && o.lod.levels == 0 do o.lod.levels = 1
 	if o.lod.levels > 0 {
 		if !photo_training || !o.from_points || (o.recipe_set && o.recipe != .Brush) { // brush is the default (0066, below)
@@ -488,8 +516,8 @@ resolve_options :: proc(o: ^Options) -> bool {
 			fmt.eprintln("photos: --from-points trains from COLMAP's points: it goes with --colmap DIR and --train N, and no cloud file")
 			return false
 		}
-		if o.cut.kind != .None || o.photo_bake_sh || o.photo_exposure {
-			fmt.eprintln("photos: --from-points trains the whole scene: no --cut (cut the trained file afterwards), --photo-bake-sh or --photo-exposure")
+		if o.cut.kind != .None || o.photo_bake_sh {
+			fmt.eprintln("photos: --from-points trains the whole scene: no --cut (cut the trained file afterwards) or --photo-bake-sh")
 			return false
 		}
 		if !o.recipe_set do o.recipe = .Brush // 0066: Brush's recipe is the default

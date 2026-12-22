@@ -165,3 +165,20 @@ ssim_partials_finite_where_a2_is_zero :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// The same picture taken darker scores as if it were not; another picture
+// does not gain by it.
+@(test)
+a_darker_photo_scores_the_same :: proc(t: ^testing.T) {
+	img, same, other: [64][3]f64
+	for i in 0 ..< 64 {
+		v := f64(i) / 63
+		img[i] = {v, 0.5 * v, 1 - v}
+		same[i] = img[i] * 0.7 + 0.05
+		other[i] = {f64(i % 2), f64(i % 2), f64(i % 2)}
+	}
+	testing.expect(t, psnr_fitted(img[:], same[:]) > 60)
+	testing.expect(t, psnr_fitted(img[:], other[:]) < 7)
+	flat: [64][3]f64
+	testing.expect(t, psnr_fitted(flat[:], flat[:]) > 100) // no 0/0
+}

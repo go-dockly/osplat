@@ -58,7 +58,7 @@ func stretches(d []Decision, marked func(Decision) bool, min int) []stretch {
 func clock(ms int64) string { return fmt.Sprintf("%d:%02d", ms/60000, ms/1000%60) }
 
 // The held-out scores training logged, in the order it printed them.
-var reHeldOut = regexp.MustCompile(`^train: (before|after|baked|repair)\s+held out.*?PSNR ([0-9.]+) dB.*?SSIM ([0-9.]+)`)
+var reHeldOut = regexp.MustCompile(`^train: (before|after|baked|repair)\s+held out.*?PSNR ([0-9.]+) dB.*?SSIM ([0-9.]+)(?:.*?brightness fitted ([0-9.]+) dB)?`)
 var rePhotos = regexp.MustCompile(`^photos: (\d+) in .*\((\d+) to train, (\d+) held out.*; (\d+) badly posed left out\)`)
 
 func trainingLines(log string) []string {
@@ -70,6 +70,9 @@ func trainingLines(log string) []string {
 		}
 		if m := reHeldOut.FindStringSubmatch(line); m != nil {
 			last[m[1]] = fmt.Sprintf("%s dB, SSIM %s", m[2], m[3])
+			if m[4] != "" {
+				last[m[1]] += fmt.Sprintf(", %s dB with each photo's brightness taken out", m[4])
+			}
 		}
 	}
 	if s := last["photos"]; s != "" {

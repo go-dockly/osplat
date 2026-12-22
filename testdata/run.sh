@@ -113,6 +113,16 @@ resume_test brush 200 450 "$bin" --colmap "$D" --from-points --sh-degree 3 --max
 [ -f "$work/brush_cut_baked.ply" ] && pass "brush: the baked file written beside the one with SH" || fail "brush: no brush_cut_baked.ply"
 grep -q "lod 1/1" "$work/brush_cut.resumed.log" && pass "brush: the LOD cut ran after the resume" || fail "brush: no LOD cut"
 
+echo "== from COLMAP's points with per-photo exposure, photos held out by a list"
+printf 'frame_03.jpg\nframe_04.jpg\nframe_05.jpg\n' > "$work/held.txt"
+printf 'frame_03.jpg\nframe_04.jpg\nframe_06.jpg\n' > "$work/held_other.txt"
+exposed() { "$bin" --colmap "$D" --from-points --max-splats 50000 --train 90 --save-every 30 --photo-exposure --photo-exposure-from 40 --export "$work/exposed.ply" "$@"; }
+run_until_saved "$work/exposed.log" 60 exposed --hold-out "$work/held.txt" || fail "exposure: never saved step 60 (see $work/exposed.log)"
+pkill -9 -f "$work/exposed.ply" 2> /dev/null
+grep -q "12 to train, 3 held out: those in" "$work/exposed.log" && pass "hold-out: the three listed, and frame_09 left out" || fail "hold-out: not the three listed (see $work/exposed.log)"
+exposed --hold-out "$work/held_other.txt" --resume > "$work/exposed_other.log" 2>&1 && fail "hold-out: resumed with other photos held out" || { grep -q "written for other flags" "$work/exposed_other.log" && pass "hold-out: a resume with other photos held out is refused" || fail "hold-out: refused for another reason (see $work/exposed_other.log)"; }
+exposed --hold-out "$work/held.txt" --resume > "$work/exposed_resumed.log" 2>&1 && grep -q "exposure over" "$work/exposed_resumed.log" && pass "exposure: from points, resumed" || fail "exposure: the resumed run failed (see $work/exposed_resumed.log)"
+
 echo "== from COLMAP's points, 3DGS-MCMC"
 "$bin" --colmap "$D" --from-points --recipe mcmc --max-splats 50000 --train 400 --export "$work/mcmc.ply" > "$work/mcmc.log" 2>&1 || fail "mcmc: the run failed (see $work/mcmc.log)"
 expect "mcmc: training improves on the held-out photos" "after >= before + 3" before="$(psnr "before held out" "$work/mcmc.log")" after="$(psnr "after  held out" "$work/mcmc.log")"

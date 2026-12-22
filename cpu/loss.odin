@@ -60,6 +60,26 @@ exposure_fit :: proc(image, target: [][3]f64, mu: f64 = EXPOSURE_RIDGE) -> (gain
 	}
 	return
 }
+
+// PSNR once the photo's own brightness is taken out: the image through the
+// gain and offset per channel that bring it nearest the target. A photo the
+// camera took darker is not held against the splats, so models trained with
+// and without per-photo exposure can be told apart. The pull is only what
+// keeps an image of one colour solvable.
+EXPOSURE_SCORE_RIDGE :: 1e-5
+
+psnr_fitted :: proc(image, target: [][3]f64) -> f64 {
+	gain, offset := exposure_fit(image, target, EXPOSURE_SCORE_RIDGE)
+	se: f64
+	for x, i in image {
+		for c in 0 ..< 3 {
+			d := clamp(gain[c] * x[c] + offset[c], 0, 1) - target[i][c]
+			se += d * d
+		}
+	}
+	return 10 * math.log10(1 / max(se / f64(3 * len(image)), 1e-12))
+}
+
 SSIM_RADIUS :: 5
 SSIM_SIGMA :: 1.5
 

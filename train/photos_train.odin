@@ -88,6 +88,7 @@ PHOTO_COVER :: 0.5           // a pixel is the cut's where its splats cover this
 PHOTO_PROBE :: 4             // of every PHOTO_HOLD_OUT training photos by name, this one is scored too
 PHOTO_MCMC_LR_POSITION_START :: 1.6e-4 // --from-points: 3DGS's schedule from the start
 PHOTO_MCMC_PAIRS_PER_SPLAT :: 6        // --from-points: tile pairs held per splat of the cap (home's capture wants 2.8)
+PHOTO_SCORE_MOST :: 96                 // of a pass or a list held out, this many are scored, evenly spaced: a score of all of them takes minutes
 PHOTO_REFINE_LOG_EVERY :: 10           // refines between log lines
 
 // 0075, --lod-*: Brush's splat-count reduction after training (cpu/lod.odin)
@@ -107,6 +108,7 @@ Lod_Options :: struct {
 
 Photo_Score :: struct {
 	psnr, ssim: f64, // the whole photo, mean over the photos
+	fitted:     f64, // PSNR of the whole photo, its brightness fitted (cpu.psnr_fitted)
 	psnr_cut:   f64, // the cut's pixels, mean over the photos that show any
 	photos:     int,
 	cut_photos: int,
@@ -192,6 +194,7 @@ photo_score :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, idx: []int, rgb: 
 		wgpu.BufferUnmap(rb)
 		sc.psnr += 10 * math.log10(1 / max(se / f64(3 * px), 1e-12))
 		sc.ssim += cpu.loss_l1_ssim(img, tgt, int(st.w), int(st.h)).ssim
+		sc.fitted += cpu.psnr_fitted(img, tgt)
 		sc.photos += 1
 		if n_cut > 0 {
 			sc.psnr_cut += 10 * math.log10(1 / max(se_cut / f64(3 * n_cut), 1e-12))
@@ -201,6 +204,7 @@ photo_score :: proc(g: ^gpu.Device, st: ^Step, ps: ^Photo_Set, idx: []int, rgb: 
 	if sc.photos > 0 {
 		sc.psnr /= f64(sc.photos)
 		sc.ssim /= f64(sc.photos)
+		sc.fitted /= f64(sc.photos)
 	}
 	if sc.cut_photos > 0 do sc.psnr_cut /= f64(sc.cut_photos)
 	return
@@ -230,6 +234,8 @@ Photo_Train_Options :: struct {
 	export:           string,      // OUT.ply or OUT.spz
 	lr_scale:         f64,         // every Adam rate times this; 1: as trained
 	exposure:         bool,        // --photo-exposure: a gain and offset per photo
+	exposure_from:    int,         // --photo-exposure-from: after this many steps
+	hold_out:         cpu.Hold_Out, // --hold-out, --hold-out-video
 	bake_path:        string,      // the .ply whose SH become the base colour (--photo-bake-sh); "": none
 	from_points:      bool,        // the splats are COLMAP's points, not a capture
 	max_splats:       int,         // > 0: densify up to this (--from-points, or --recipe mcmc on a capture)
@@ -260,7 +266,7 @@ Photo_Run :: struct {
 	// the photos
 	ps:                 Photo_Set,
 	m:                  ^cpu.Colmap_Model,
-	used, held, probe:  [dynamic]int,       // train on, held out, the training score's
+	used, held, probe:  [dynamic]int,       // train on, held out and scored, the training score's
 	all:                []int,              // used then held
 	rgb:                [][]u8,             // each photo, decoded once
 	radius:             f64,                // 1.1 times the farthest training camera from their mean
@@ -423,12 +429,12 @@ photo_splat_cap :: proc(g: ^gpu.Device, sh_degree: int) -> int {
 @(private = "file")
 photo_run_photos :: proc(run: ^Photo_Run) -> bool {
 	ok: bool
-	run.ps, ok = photo_set_init(run.o.colmap_dir, run.o.long_side)
+	run.ps, ok = photo_set_init(run.o.colmap_dir, run.o.long_side, run.o.hold_out)
 	if !ok do return false
 	run.m = &run.ps.model
 	fmt.printfln(
-		"photos: %d in %s at %d x %d (%d to train, %d held out: every %dth by name; %d badly posed left out)",
-		len(run.m.images), run.ps.images, run.ps.w, run.ps.h, run.ps.n_used, run.ps.n_held, PHOTO_HOLD_OUT, run.ps.n_off,
+		"photos: %d in %s at %d x %d (%d to train, %d held out: %s; %d badly posed left out)",
+		len(run.m.images), run.ps.images, run.ps.w, run.ps.h, run.ps.n_used, run.ps.n_held, run.ps.how, run.ps.n_off,
 	)
 	run.mcmc = run.o.max_splats > 0
 	run.live = len(run.splats)
@@ -445,6 +451,11 @@ photo_run_photos :: proc(run: ^Photo_Run) -> bool {
 	for i in run.ps.order {
 		if run.ps.off[i] do continue
 		append(&run.held if run.ps.held[i] else &run.used, i)
+	}
+	if n := len(run.held); n > PHOTO_SCORE_MOST && run.o.hold_out != {} {
+		for k in 0 ..< PHOTO_SCORE_MOST do run.held[k] = run.held[k * n / PHOTO_SCORE_MOST]
+		resize(&run.held, PHOTO_SCORE_MOST)
+		fmt.printfln("photos: of the %d held out, %d evenly spaced are scored", n, PHOTO_SCORE_MOST)
 	}
 	for i, k in run.used do if k % PHOTO_HOLD_OUT == PHOTO_PROBE do append(&run.probe, i)
 	if len(run.used) == 0 || len(run.held) == 0 {
@@ -738,7 +749,7 @@ photo_run_optimizer :: proc(run: ^Photo_Run) -> bool {
 		run.o.steps, len(run.used), run.radius, run.o.lr_scale, run.lr0, run.lr1, run.adam.lr_log_scale, run.adam.lr_rotation, run.adam.lr_opacity, run.adam.lr_colour, PHOTO_SCORE_EVERY, checkpoint_path(run.o.export, PHOTO_SCORE_EVERY), run.o.export,
 	)
 
-	if run.o.exposure do fmt.printfln("train: per-photo exposure: gain and offset per channel fitted every step to the render (pulled toward 1 and 0 by %.3g); scores use none", cpu.EXPOSURE_RIDGE)
+	if run.o.exposure do fmt.printfln("train: per-photo exposure: gain and offset per channel fitted every step to the render (pulled toward 1 and 0 by %.3g)%s; what is written and scored has none", cpu.EXPOSURE_RIDGE, fmt.tprintf(", from step %d on", run.o.exposure_from + 1) if run.o.exposure_from > 0 else "")
 	run.seen = make([]bool, len(run.m.images))
 	if run.o.exposure do run.erb = wgpu.DeviceCreateBuffer(run.g.device, &{label = "photo exposure readback", usage = {.MapRead, .CopyDst}, size = u64(run.f.slots) * 32})
 
@@ -816,7 +827,7 @@ photo_run_step_once :: proc(run: ^Photo_Run, s: int) -> (r: u64) {
 		lr_sh := cpu.brush_lr_sh_rest() * run.o.lr_scale if run.brush else run.f.adam_cfg.lr_colour * cpu.SH_TRAIN_LR_SHARE
 		sh_set_step(run.g, run.st.sh, run.st.tp.live, deg, lr_sh, run.f.adam_cfg, s + 1, run.f.mcmc.visible_only)
 	}
-	if run.o.exposure {
+	if run.o.exposure && s >= run.o.exposure_from {
 		fit_set_exposure(run.g, &run.f, i + 1)
 		run.seen[i] = true
 	}
@@ -1216,14 +1227,14 @@ photo_run_bake_repair :: proc(run: ^Photo_Run, baked: Photo_Score) {
 photo_report :: proc(when_: string, s, t: Photo_Score, before, tbefore: ^Photo_Score, has_cut: bool) {
 	if before == nil {
 		fmt.printfln(
-			"train: %s held out (%d photos) PSNR %.2f dB, SSIM %.4f%s",
-			when_, s.photos, s.psnr, s.ssim, fmt.tprintf("  |  the cut's pixels (%d photos) PSNR %.2f dB", s.cut_photos, s.psnr_cut) if has_cut else "",
+			"train: %s held out (%d photos) PSNR %.2f dB, SSIM %.4f  |  brightness fitted %.2f dB%s",
+			when_, s.photos, s.psnr, s.ssim, s.fitted, fmt.tprintf("  |  the cut's pixels (%d photos) PSNR %.2f dB", s.cut_photos, s.psnr_cut) if has_cut else "",
 		)
 		fmt.printfln("train: %s training photos (%d, every %dth) PSNR %.2f dB, SSIM %.4f", when_, t.photos, PHOTO_HOLD_OUT, t.psnr, t.ssim)
 	} else {
 		fmt.printfln(
-			"train: %s held out PSNR %.2f dB (%+.2f), SSIM %.4f (%+.4f)%s",
-			when_, s.psnr, s.psnr - before.psnr, s.ssim, s.ssim - before.ssim,
+			"train: %s held out PSNR %.2f dB (%+.2f), SSIM %.4f (%+.4f)  |  brightness fitted %.2f dB (%+.2f)%s",
+			when_, s.psnr, s.psnr - before.psnr, s.ssim, s.ssim - before.ssim, s.fitted, s.fitted - before.fitted,
 			fmt.tprintf("  |  the cut's pixels PSNR %.2f dB (%+.2f)", s.psnr_cut, s.psnr_cut - before.psnr_cut) if has_cut else "",
 		)
 		fmt.printfln(

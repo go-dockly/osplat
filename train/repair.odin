@@ -30,6 +30,7 @@ LR_FINAL :: 1.6e-6 // the position's last rate, times the extent
 Eval :: struct {
 	psnr:  f64, // mean over the views, dB
 	ssim:  f64, // mean over the views; 0 if not asked for
+	fitted: f64, // PSNR with each view's brightness fitted (cpu.psnr_fitted); 0 without ssim
 	views: int,
 	pairs: int, // the most tile pairs a view wanted
 }
@@ -71,12 +72,16 @@ eval :: proc(g: ^gpu.Device, st: ^Step, targets: wgpu.Buffer, views: []cpu.Proje
 		wgpu.BufferUnmap(rb)
 		mse := max(se / f64(3 * px), 1e-12)
 		e.psnr += 10 * math.log10(1 / mse)
-		if ssim do e.ssim += cpu.loss_l1_ssim(img, tgt, int(st.w), int(st.h)).ssim
+		if ssim {
+			e.ssim += cpu.loss_l1_ssim(img, tgt, int(st.w), int(st.h)).ssim
+			e.fitted += cpu.psnr_fitted(img, tgt)
+		}
 		e.views += 1
 	}
 	if e.views > 0 {
 		e.psnr /= f64(e.views)
 		e.ssim /= f64(e.views)
+		e.fitted /= f64(e.views)
 	}
 	return
 }

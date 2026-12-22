@@ -43,6 +43,8 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 			export           = opts.export,
 			lr_scale         = opts.photo_lr if opts.photo_lr > 0 else 1,
 			exposure         = opts.photo_exposure,
+			exposure_from    = opts.photo_exposure_from,
+			hold_out         = opts.hold_out,
 			bake_path        = bake,
 			from_points      = opts.from_points,
 			max_splats       = cap,
@@ -68,6 +70,7 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 	ok := train.photo_judge(g, src.cloud, src.info.extent, {
 		colmap_dir  = opts.colmap,
 		long_side   = size,
+		hold_out    = opts.hold_out,
 		sh_path     = opts.path if opts.photo_sh else "",
 		dump_dir    = opts.photo_dump,
 		bake_path   = bake,

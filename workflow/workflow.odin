@@ -263,7 +263,7 @@ make_scene :: proc(args: []string) -> int {
 	}
 	flags := train_flags(o, model, scene)
 	stamp_path := fmt.aprintf("%s/made_with.txt", dir)
-	want := stamp(flags, fmt.aprintf("%s/sparse/0/images.txt", model), o.start)
+	want := stamp(flags, fmt.aprintf("%s/sparse/0/images.txt", model), o.start, hold_out_file(o.train))
 	had, _ := os.read_entire_file(stamp_path, context.allocator)
 	same := string(had) == want
 	saved := fmt.aprintf("%s/scene.resume", dir)
@@ -332,14 +332,21 @@ make_scene :: proc(args: []string) -> int {
 // What a training was made with: its flags and what they point at. Another
 // stamp is another training.
 @(private)
-stamp :: proc(flags: []string, model, start: string) -> string {
+stamp :: proc(flags: []string, files: ..string) -> string {
 	b := strings.builder_make()
 	for f in flags do fmt.sbprintf(&b, "%s\n", f)
-	for p in ([]string{model, start}) do if p != "" {
+	for p in files do if p != "" {
 		st, err := os.stat(p, context.allocator)
 		if err == nil do fmt.sbprintf(&b, "%s: %d bytes, %d\n", p, st.size, st.modification_time._nsec)
 	}
 	return strings.to_string(b)
+}
+
+// The list of photos held out, whose lines may change while its name does not; "": none.
+@(private)
+hold_out_file :: proc(train: []string) -> string {
+	for f, i in train do if f == "--hold-out" && i + 1 < len(train) do return train[i + 1]
+	return ""
 }
 
 // Hours of training are not overwritten because a flag changed: the last

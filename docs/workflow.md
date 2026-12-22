@@ -196,6 +196,8 @@ Once the footage is right. Each of these trains again.
 | | |
 |---|---|
 | Train on every photo for the final file, the held-out ones too (its score then means nothing) | `./osplat make flights/home --out final.ply -- --all-photos` |
+| Correct each photo's exposure, if the drone's was not locked: the same wall in two brightnesses is one cause of haze | `… -- --photo-exposure` |
+| See how the model looks where nobody flew: a whole pass is kept for judging. To compare settings, not for the final file | `… -- --hold-out-video DJI_0004` |
 | Train at more than 1920 px, if the video is 4K & sharp (slower, more memory) | `… -- --photo-size 2560` |
 | Take more frames, if the report speaks of jumps between samples | `… --interval 125ms --redo` |
 
