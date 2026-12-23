@@ -78,7 +78,7 @@ load_source :: proc(opts: Options) -> Source {
 				info.seconds, f64(info.file_bytes) / 1e6 / max(info.seconds, 1e-9),
 			)
 		} else {
-			// .spz through ospz, as sandtable loads it (spz/spz.odin)
+			// .spz through ospz (spz/spz.odin)
 			sinfo: spz.Spz_Info
 			err: string
 			cloud, sinfo, err = spz.load_spz(opts.path)

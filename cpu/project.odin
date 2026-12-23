@@ -1,11 +1,11 @@
 package cpu
 
-// CPU reference of the project pass: the vertex shader of sandtable's
-// app/splat.odin, line for line, applied to a packed splat. It is what the
+// CPU reference of the project pass, applied to a packed splat: the vertex shader
+// sandtable had, line for line, before it drew with osplat's passes. It is what the
 // WGSL in render/project.odin is checked against (`--check`, and the tests here), so
-// it follows sandtable rather than any cleaner formulation.
+// it follows that shader rather than any cleaner formulation.
 //
-// What sandtable's vertex shader does per splat, and so what this does:
+// Per splat:
 //   Σ = R S Sᵀ Rᵀ from the unit quaternion and scales
 //   Σv = W Σ Wᵀ with W the view matrix's upper 3 x 3
 //   J  = the Jacobian of view -> pixels at the centre: perspective

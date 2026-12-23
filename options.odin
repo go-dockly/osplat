@@ -61,7 +61,7 @@ usage :: proc() {
        osplat make VIDEO_OR_FOLDER   a drone video to a finished splat, in one go (osplat make --help)
   --size WxH     window size in points, default 1280x720
   --vsync        cap at the display's refresh (default: uncapped, to measure)
-  --hidpi        render at the Retina resolution (default: one pixel per point, as sandtable)
+  --hidpi        render at the Retina resolution (default: one pixel per point)
   --no-gui       leave out the interface of a build with -define:GUI=true, for the frame times in the title;
                  --seconds, --sweep and --check leave it out by themselves (F1 hides it)
   --seconds S    quit after S seconds and print the frame-time summary

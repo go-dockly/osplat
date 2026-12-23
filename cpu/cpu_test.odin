@@ -75,8 +75,8 @@ perspective_zero_to_one :: proc(t: ^testing.T) {
 	testing.expect(t, near_eq(a.z / a.w, 0), "near at 0")
 	testing.expect(t, near_eq(b.z / b.w, 1), "far at 1")
 	f := 1 / math.tan(math.to_radians(f32(20)))
-	testing.expect(t, near_eq(p[1, 1], f), "fy as raylib")
-	testing.expect(t, near_eq(p[0, 0], f * 9.0 / 16.0), "fx as raylib")
+	testing.expect(t, near_eq(p[1, 1], f), "fy")
+	testing.expect(t, near_eq(p[0, 0], f * 9.0 / 16.0), "fx")
 	// a point on the top edge of the frustum lands on y = 1
 	z := f32(-5)
 	top := project(p, {0, -z * math.tan(math.to_radians(f32(20))), z})

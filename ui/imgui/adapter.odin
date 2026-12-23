@@ -4,7 +4,7 @@ package imgui_ui
 // triangles (draw.Mesh) out. With screens.odin, what the window looks like,
 // this is all there is of ImGui in osplat: nothing outside ui/imgui imports
 // it. Neither of ImGui's own backends is used: the viewer has the window's
-// events already, and render/mesh.odin draws.
+// events already, and owgpu's draw/mesh.odin draws.
 //
 // What the viewer calls (viewer/toolkit.odin), and so what another toolkit
 // must have: NAME, init, destroy, mouse_button, scroll, wants_mouse,

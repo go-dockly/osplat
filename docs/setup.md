@@ -18,7 +18,7 @@
 
 ## Linux
 
-On Linux (the dev sandbox): build Odin at same commit (needs `llvm-18-dev`), use the `wgpu-linux-x86_64-*` zips, build stb with `bash build_stb.sh` in `vendor/stb/src`, run under `Xvfb` with Mesa's lavapipe. lavapipe is ok for checks but useless for timing.
+On Linux (CI, or a machine without a screen): build Odin at same commit (needs `llvm-18-dev`), use the `wgpu-linux-x86_64-*` zips, build stb with `bash build_stb.sh` in `vendor/stb/src`, run under `Xvfb` with Mesa's lavapipe. lavapipe is ok for checks but useless for timing.
 
 ## Build
 

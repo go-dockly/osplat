@@ -4,7 +4,7 @@ A frame is five compute passes over storage buffers, nothing read back between t
 
 | Pass | Does | Time |
 |---|---|---|
-| Project (`render/project.odin`) | sandtable's vertex-shader maths per splat (+0.3 px², 3σ; `--footprint brush`: to alpha 1/255, no cap, as training), its culls, survivors appended | 2.9 ms |
+| Project (`render/project.odin`) | each splat's place, size & shape on the screen (+0.3 px², 3σ; `--footprint brush`: to alpha 1/255, no cap, as training), its culls, survivors appended | 2.9 ms |
 | Depth sort (`render/sort.odin`) | 16-bit log-depth keys, stable LSD radix sort, 4-bit digits (wgpu offers no subgroups on the M4 Pro) | 4.9 ms |
 | Bin (`render/tiles.odin`) | one (tile, splat) pair for each 16 x 16 tile a splat's box of kept pixels touches | 7.5 ms |
 | Tile sort | the same radix sort on the tile number | 7.1 ms |

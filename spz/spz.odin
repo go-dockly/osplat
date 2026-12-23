@@ -1,6 +1,6 @@
-// .spz loading through ospz, as sandtable does (app/splat.odin load_cloud):
-// ospz is the sibling checkout ../ospz, with ozstd next to it. This is the
-// one place osplat depends on another repository; the cpu package does not.
+// .spz loading through ospz, for sandtable too: ospz is the sibling checkout
+// ../ospz, with ozstd next to it. This is the one place that needs them; the
+// cpu package does not.
 //
 // ospz decodes the cloud and converts it into the .ply frame (RDF, w x y z
 // rotations, log scales, logit opacity, SH degree 0 colour), and every splat

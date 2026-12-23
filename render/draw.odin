@@ -3,8 +3,8 @@ package render
 // The splat draw (plan step 5): one quad per visible splat, drawIndirect on
 // the count the project pass wrote. The vertex shader places the quad from
 // the projected centre and radius; the fragment shader evaluates the conic.
-// Both are sandtable's (app/splat.odin), with the per-splat maths already
-// done in the project pass:
+// The per-splat maths is already done in the project pass; sandtable draws with
+// this too:
 //   soft:  alpha = exp(power) · opacity, discarded under 1/255 or for
 //          power > 0, written premultiplied and blended ONE / ONE_MINUS_SRC_ALPHA
 //   crisp: an opaque ellipse to 1.5 σ (power ≥ -1.125), splats under

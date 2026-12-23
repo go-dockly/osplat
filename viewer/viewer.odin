@@ -287,14 +287,13 @@ destroy :: proc(vw: ^Viewer) {
 	render.grid_destroy(&vw.scene)
 }
 
-// The size the surface renders at. sandtable is raylib on OpenGL without
-// HIGHDPI, so a 1280 x 720 window there is 1280 x 720 pixels, scaled up by the
-// compositor on a Retina screen. GLFW's COCOA_RETINA_FRAMEBUFFER hint cannot
-// give the same here: it only applies to OpenGL views, and GetFramebufferSize
+// The size the surface renders at: one pixel a point unless --hidpi, so a 1280 x
+// 720 window is 1280 x 720 pixels, scaled up by the compositor on a Retina screen.
+// GLFW's COCOA_RETINA_FRAMEBUFFER hint cannot give that: it only applies to OpenGL views, and GetFramebufferSize
 // reports the backing pixels (2560 x 1440) whatever it says. With Metal the
 // drawable is the size the surface is configured to, and Core Animation
 // stretches it over the window, so configuring it at the window's size in
-// points gives raylib's behaviour. Resizes and moves to another display both
+// points does. Resizes and moves to another display both
 // arrive through the framebuffer-size callback and come back here.
 //
 // With the interface (opts.gui) the surface is the framebuffer's size, or its

@@ -1,8 +1,7 @@
 package render
 
-// The project pass (plan step 3): one compute thread per splat does what
-// sandtable's vertex shader does per instance (app/splat.odin; the CPU
-// reference is cpu/project.odin), culls what cannot be seen, and appends the
+// The project pass (plan step 3): one compute thread per splat places it on the
+// screen (the CPU reference is cpu/project.odin), culls what cannot be seen, and appends the
 // survivors to compact arrays through an atomic counter:
 //   projected[slot]  centre, conic, radius, colour, depth (cpu.Projected)
 //   keys[slot]       back-to-front 16-bit depth key (cpu.depth_key)

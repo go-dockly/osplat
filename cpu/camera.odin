@@ -3,13 +3,11 @@ package cpu
 // Cameras for the wgpu viewer, kept free of any GPU or window code so they can
 // be tested anywhere.
 //
-// Conventions match sandtable's raylib cameras so a view can be reproduced in
-// both programs: world is y-up (RUB, as sandtable converts captures on load),
-// view space looks down -z, matrices are column-major (Odin's default and
-// WGSL's mat4x4). The one difference is clip-space depth: WebGPU wants z in
-// [0, 1], OpenGL in [-1, 1], so the projections here are the "zero to one"
-// forms. x and y are identical to raylib's, and that is all the splat shader
-// reads from the projection (proj[0][0], proj[1][1] give the focal lengths).
+// sandtable draws captures with these too, so a view can be reproduced in both
+// programs: world is y-up (RUB), view space looks down -z, matrices are
+// column-major (Odin's default and WGSL's mat4x4), and clip-space depth is
+// WebGPU's [0, 1]. The splat shader reads only the focal lengths from the
+// projection (proj[0][0], proj[1][1]).
 
 import "core:math"
 import "core:math/linalg"
@@ -25,7 +23,7 @@ Orbit :: struct {
 	yaw:      f32, // radians, atan2(d.x, d.z) of position - target
 	pitch:    f32, // radians, clamped to ±PITCH_LIMIT
 	dist:     f32,
-	fovy_deg: f32, // vertical field of view, degrees (raylib's fovy)
+	fovy_deg: f32, // vertical field of view, degrees
 }
 
 ORBIT_RAD_PER_PX :: f32(0.005) // sandtable: yaw -= dx * 0.005, pitch += dy * 0.005
@@ -41,7 +39,7 @@ orbit_frame :: proc(center: Vec3, extent: f32) -> Orbit {
 	return orbit_from_look(center + {dist, dist * 0.45, dist}, center, DEFAULT_FOVY)
 }
 
-// From a raylib-style position / target pair, so a sandtable camera can be
+// From a position / target pair, so a sandtable camera can be
 // typed in and reproduced exactly.
 orbit_from_look :: proc(position, target: Vec3, fovy_deg: f32) -> Orbit {
 	d := position - target
@@ -78,8 +76,7 @@ orbit_view :: proc(o: Orbit) -> Mat4 {
 	return look_at(orbit_position(o), o.target, {0, 1, 0})
 }
 
-// Right-handed look-at, camera looking down -z: the same matrix as raylib's
-// MatrixLookAt / GetCameraMatrix.
+// Right-handed look-at, camera looking down -z.
 look_at :: proc(eye, target, up: Vec3) -> Mat4 {
 	f := linalg.normalize(target - eye)
 	s := linalg.normalize(linalg.cross(f, up))
@@ -93,8 +90,7 @@ look_at :: proc(eye, target, up: Vec3) -> Mat4 {
 }
 
 // Perspective with clip depth 0 at `near` and 1 at `far` (WebGPU, Metal).
-// fovy in degrees, like raylib's MatrixPerspective takes it in radians of the
-// same angle; x and y rows equal raylib's.
+// fovy in degrees.
 perspective :: proc(fovy_deg, aspect, near, far: f32) -> Mat4 {
 	f := 1 / math.tan(math.to_radians(fovy_deg) * 0.5)
 	return Mat4{
@@ -105,8 +101,7 @@ perspective :: proc(fovy_deg, aspect, near, far: f32) -> Mat4 {
 	}
 }
 
-// Orthographic with clip depth 0 at `near` and 1 at `far`; the box as raylib's
-// MatrixOrtho takes it (sandtable's game camera).
+// Orthographic with clip depth 0 at `near` and 1 at `far` (the game camera).
 ortho :: proc(left, right, bottom, top, near, far: f32) -> Mat4 {
 	return Mat4{
 		2 / (right - left), 0, 0, -(right + left) / (right - left),
@@ -116,7 +111,7 @@ ortho :: proc(left, right, bottom, top, near, far: f32) -> Mat4 {
 	}
 }
 
-// sandtable's clip_planes (app/main.odin), so depth ranges match: ortho depth is
+// The planes for a cloud, sandtable's too, so depth ranges match: ortho depth is
 // linear, so wide planes cost nothing; the perspective near plane scales with
 // the cloud.
 clip_planes :: proc(extent: f32, is_ortho: bool, iso_distance: f32) -> (near, far: f32) {

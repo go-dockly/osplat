@@ -10,7 +10,7 @@ package viewer
 //   wants_mouse(), wants_keyboard() -> bool        they are not the scene's
 //   frame(g, mesh, view, actions, mouse, size, scale, dt)
 //
-// frame draws a ui.View into the mesh (render/mesh.odin) and adds the
+// frame draws a ui.View into the mesh (owgpu's draw/mesh.odin) and adds the
 // ui.Actions a person asked for.
 //
 // -define:GUI=true builds it in; without, nothing of a toolkit is compiled or
