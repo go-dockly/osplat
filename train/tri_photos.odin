@@ -6,7 +6,8 @@ package train
 //
 // The photos are train/photos.odin's, held out as for the splats. A step takes a
 // photo: the loss's L1 and SSIM, Adam on the vertices, the window a little
-// harder than the step before (cpu.tri_sigma). Every 60th of the run the mesh is
+// harder than the step before (cpu.tri_sigma). Every 60th of the run, or once all
+// photos had their turn if that takes longer (cpu.tri_every), the mesh is
 // read back, pruned and subdivided (cpu.tri_refine) and, in the run's second
 // sixth and after, its least opacity raised (cpu.tri_floor). From two thirds of
 // the run the picture has several samples a pixel, as an engine's anti-aliasing:
@@ -225,7 +226,8 @@ TRI_BACKGROUND := [3]f64{f64(render.BACKGROUND.r), f64(render.BACKGROUND.g), f64
 @(private = "file")
 tri_run_train :: proc(run: ^Tri_Run) -> bool {
 	g, steps := run.g, run.o.steps
-	every := cpu.tri_every(steps)
+	every := cpu.tri_every(steps, len(run.used))
+	if passes := steps / len(run.used); passes < 12 do fmt.printfln("train: %d steps are %d passes over the photos, and the mesh is refined after each: at least 12 (%d steps), better 50, make a good one", steps, passes, 12 * len(run.used))
 	run.log = wgpu.DeviceCreateBuffer(g.device, &{label = "tri log", usage = {.MapRead, .CopyDst}, size = u64(every) * 32})
 	run.look = {alpha_max = cpu.ALPHA_MAX_TRAIN, sigma = 1}
 	tri_run_buffers(run, 1) or_return
@@ -233,15 +235,15 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 	gen := rand.default_random_generator(&rng)
 	order := slice.clone(run.used[:])
 	defer delete(order)
-	rand.shuffle(order, gen)
+	rand.shuffle(order, gen) // once: so any len(order) steps on end are all the photos, a refine's record of them
 	px := run.ps.w * run.ps.h
 	tgt := make([][4]f32, px)
 	defer delete(tgt)
 	tri_run_target(run, order[0], tgt)
 	fmt.printfln(
-		"train: %d steps on %d photos, cameras' radius %.2f m; a refine every %d steps, growing to step %d, opaque by step %d, up to %d x %d samples a pixel from step %d; position rate %.1e m a tenth of the way in",
+		"train: %d steps on %d photos, cameras' radius %.2f m; a refine every %d steps, growing to step %d, opaque by step %d, up to %d x %d samples a pixel from step %d; position rate at first %.3f of a triangle",
 		steps, len(run.used), run.radius, every, steps * cpu.TRI_GROW_UNTIL / cpu.TRI_STEPS, steps * cpu.TRI_FLOOR_UNTIL / cpu.TRI_STEPS, run.o.samples, run.o.samples,
-		steps * TRI_SAMPLES_FROM / cpu.TRI_STEPS, cpu.tri_lr_position(steps / 10, steps) * run.radius,
+		steps * TRI_SAMPLES_FROM / cpu.TRI_STEPS, cpu.TRI_LR_POSITION,
 	)
 	tri_report(run, "before") or_return
 	t0 := time.tick_now()
@@ -260,7 +262,7 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 		}
 		wgpu.QueueWriteBuffer(g.queue, run.st.fit.target, 0, raw_data(tgt), uint(px * 16))
 		tri_set(g, &run.st, photo_camera(&run.ps, i, run.extent), run.look, i, cpu.TRI_SEEN, sky)
-		tri_set_adam(g, &run.st, s, cpu.tri_lr_position(s, steps) * run.radius, cpu.TRI_LR_LOGIT, cpu.tri_lr_colour(s, steps))
+		tri_set_adam(g, &run.st, s, cpu.tri_lr_position(s, steps), cpu.TRI_LR_LOGIT, cpu.tri_lr_colour(s, steps))
 		if run.o.exposure do fit_set_exposure(g, &run.st.fit, i + 1)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		tri_encode(&run.st, enc, .Train)
@@ -269,13 +271,12 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 		wgpu.CommandEncoderCopyBufferToBuffer(enc, run.st.pair_args, 0, run.log, at + 16, 16)
 		gpu.submit_wait(g, enc)
 		// the next photo while the GPU runs this step
-		if s % len(order) == 0 do rand.shuffle(order, gen)
 		if s < steps do tri_run_target(run, order[s % len(order)], tgt)
 		wgpu.DevicePoll(g.device, true)
 		progress.count("train", s, steps)
 
 		if s % every == 0 || s == steps do tri_run_read_log(run, (s - 1) % every + 1) or_return
-		if cpu.tri_refine_due(s, steps) {
+		if cpu.tri_refine_due(s, steps, len(run.used)) {
 			rs := tri_run_refine(run, s, gen) or_return
 			sums = {sums.faint + rs.faint, sums.unseen + rs.unseen, sums.large + rs.large, sums.lone + rs.lone, sums.split + rs.split, rs.tris, rs.verts}
 			if rs.tris == 0 {
@@ -341,7 +342,7 @@ tri_run_refine :: proc(run: ^Tri_Run, s: int, gen: rand.Generator) -> (rs: cpu.T
 		prune     = x > cpu.TRI_PRUNE_FROM,
 		under     = cpu.tri_prune_under(s, steps),
 		size_most = cpu.TRI_SIZE_MOST * f64(max(run.ps.w, run.ps.h)),
-		grow      = cpu.TRI_GROW if x < cpu.TRI_GROW_UNTIL else 0,
+		grow      = cpu.tri_grow(s, steps, len(run.used)),
 		cap_tris  = run.most,
 		cap_verts = int(photo_binding_limit(run.g) / 32),
 		floor     = run.look.floor,

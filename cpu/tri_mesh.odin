@@ -20,9 +20,9 @@ import "core:strings"
 
 // the schedule's steps are of this many
 TRI_STEPS :: 30000
-TRI_EVERY :: 500              // a refine each
+TRI_EVERY :: 500              // a refine each, but not before every photo was trained on (tri_every)
 TRI_GROW_UNTIL :: 13000       // subdivides from the first refine to here
-TRI_GROW :: 0.23              // vertices added a refine, of the vertices
+TRI_GROW :: 0.23              // triangles added each TRI_EVERY, of the triangles
 TRI_PRUNE_FROM :: 4000
 TRI_FLOOR_FROM :: 5000        // from here every vertex is made more opaque, to opaque
 TRI_FLOOR_UNTIL :: 24000
@@ -39,8 +39,7 @@ TRI_SIZE_MOST :: 0.75         // of the photo's long side: larger goes (1400 px 
 
 TRI_INIT_OPACITY :: 0.28
 TRI_INIT_SIZE :: 1.2          // of the corners from the point, times the rms distance to its 3 nearest
-TRI_LR_POSITION :: 4e-4       // times the cameras' radius, to a hundredth of it
-TRI_LR_POSITION_MOST :: 4     // times that, in a run shorter than TRI_STEPS
+TRI_LR_POSITION :: 0.05       // of the size of a vertex's triangles, to a hundredth of it
 TRI_LR_POSITION_FROM :: 1000  // held still before
 TRI_LR_LOGIT :: 0.03
 TRI_LR_COLOUR :: 0.0016 * 0.28209479177387814 * 4 // theirs is a rate of SH's DC, on photos that take 30,000 steps to go round; four times it at the start, to it at the end
@@ -49,7 +48,7 @@ Tri_Vertex_32 :: struct {
 	pos:    [3]f32,
 	logit:  f32,
 	colour: [3]f32,
-	_pad:   f32,
+	reach:  f32, // the size of its triangles (tri_reach): its position's rate is of this
 }
 #assert(size_of(Tri_Vertex_32) == 32)
 
@@ -81,10 +80,20 @@ tri_sigma :: proc(s, steps: int) -> f64 {
 	return 1 - (1 - TRI_SIGMA_END) * clamp(f64(s) / f64(steps), 0, 1)
 }
 
-// steps between refines: 60 of them in a run of any length
-tri_every :: proc(steps: int) -> int {return max(steps * TRI_EVERY / TRI_STEPS, 1)}
+// Steps between refines: 60 of them in a run, fewer where that is less than a
+// pass over the photos. A refine drops what no photo showed since the last one,
+// so it must have asked them all: after 116 of 587 it dropped the house.
+tri_every :: proc(steps, photos: int) -> int {return max(steps * TRI_EVERY / TRI_STEPS, photos, 1)}
 
-tri_refine_due :: proc(s, steps: int) -> bool {return s % tri_every(steps) == 0 && s < steps}
+tri_refine_due :: proc(s, steps, photos: int) -> bool {return s % tri_every(steps, photos) == 0 && s < steps}
+
+// Triangles to add at a refine at step s, of the triangles: what the refines a
+// TRI_EVERY apart since the last one would have.
+tri_grow :: proc(s, steps, photos: int) -> f64 {
+	to := min(of_run(s, steps), TRI_GROW_UNTIL)
+	from := of_run(s - tri_every(steps, photos), steps)
+	return math.pow(1 + TRI_GROW, max(to - from, 0) / TRI_EVERY) - 1
+}
 
 // the least opacity, from the refine at step s on
 tri_floor :: proc(s, steps: int) -> f64 {
@@ -98,13 +107,16 @@ tri_prune_under :: proc(s, steps: int) -> f64 {
 	return TRI_PRUNE + TRI_PRUNE_RISE * max(math.floor((of_run(s, steps) - TRI_FLOOR_FROM) / TRI_EVERY), 0)
 }
 
-// Adam moves a vertex by about its rate a step whatever the gradient, so a short
-// run has less way to go in: its rate is up by the root of how much shorter. (11
-// photos of a castle, 800 steps: at the full run's rate the mesh never reached
-// the sky and the ground, 7.8 dB held out; at 4 times it 13.1.)
+// Of a vertex's reach (tri_reach): Adam moves it by about its rate a step
+// whatever the gradient, so the rate has to know how large the triangles are.
+// One by the cameras' radius, as the paper's, does not: a triangle is 6 % of it
+// in one scene, 0.2 % in a flight round a house with 300,000 points, whose mesh
+// was shredded by steps as long as its triangles. (128 photos of a building, 1,344
+// steps, held out: 13.7 dB by the radius; of the triangles 0.015 16.3, 0.05 18.7,
+// 0.15 17.7.)
 tri_lr_position :: proc(s, steps: int) -> f64 {
 	if of_run(s, steps) < TRI_LR_POSITION_FROM do return 0
-	return TRI_LR_POSITION * clamp(math.sqrt(f64(TRI_STEPS) / f64(steps)), 1, TRI_LR_POSITION_MOST) * math.pow(0.01, f64(s) / f64(steps))
+	return TRI_LR_POSITION * math.pow(0.01, f64(s) / f64(steps))
 }
 
 tri_lr_colour :: proc(s, steps: int) -> f64 {
@@ -113,7 +125,8 @@ tri_lr_colour :: proc(s, steps: int) -> f64 {
 
 // torch's Adam over the vertices, each kind of number at its rate; the colour
 // kept in [0, 1]. A vertex whose gradient is not finite stays as it is.
-tri_adam :: proc(verts, m, v, g: []Tri_Vertex, t: int, lr_position, lr_logit, lr_colour: f64) {
+// reach: per vertex, what lr_position is of.
+tri_adam :: proc(verts, m, v, g: []Tri_Vertex, reach: []f64, t: int, lr_position, lr_logit, lr_colour: f64) {
 	B1, B2, EPS :: 0.9, 0.999, 1e-15
 	bc1, bc2 := 1 - math.pow(f64(B1), f64(t)), 1 - math.pow(f64(B2), f64(t))
 	for &vert, i in verts {
@@ -124,7 +137,7 @@ tri_adam :: proc(verts, m, v, g: []Tri_Vertex, t: int, lr_position, lr_logit, lr
 		for j in 0 ..< TRI_VERTEX_FLOATS {
 			mi[j] = B1 * mi[j] + (1 - B1) * gi[j]
 			vi[j] = B2 * vi[j] + (1 - B2) * gi[j] * gi[j]
-			lr := lr_position if j < 3 else lr_logit if j == 3 else lr_colour
+			lr := lr_position * reach[i] if j < 3 else lr_logit if j == 3 else lr_colour
 			p[j] -= lr * (mi[j] / bc1) / (math.sqrt(vi[j] / bc2) + EPS)
 			if j > 3 do p[j] = clamp(p[j], 0, 1)
 		}
@@ -173,7 +186,26 @@ tri_from_points :: proc(points: []Colmap_Point, max_n: int, seed: u64 = 1) -> (m
 	}
 	resize(&mesh.m, len(mesh.verts))
 	resize(&mesh.v, len(mesh.verts))
+	tri_reach(&mesh)
 	return
+}
+
+// Each vertex's reach: the mean size of its triangles, one's size being the side
+// of the equilateral triangle of its area. By the area, so that a spike, long and
+// thin, does not move the faster for it.
+tri_reach :: proc(mesh: ^Tri_Mesh) {
+	n := make([]f32, len(mesh.verts))
+	defer delete(n)
+	for &v in mesh.verts do v.reach = 0
+	for t in mesh.index {
+		a, b, c := mesh.verts[t[0]].pos, mesh.verts[t[1]].pos, mesh.verts[t[2]].pos
+		size := math.sqrt(linalg.length(linalg.cross(b - a, c - a)) * 1.1547005)
+		for k in t {
+			mesh.verts[k].reach += size
+			n[k] += 1
+		}
+	}
+	for &v, i in mesh.verts do v.reach /= max(n[i], 1)
 }
 
 // Each point's normal, of either sign: the direction in which the points round
@@ -261,7 +293,7 @@ Tri_Refine_Options :: struct {
 	prune:       bool,
 	under:       f64, // opacity and weight
 	size_most:   f64, // pixels
-	grow:        f64, // vertices to add, of the vertices; 0: none
+	grow:        f64, // triangles to add, of the triangles; 0: none
 	cap_tris:    int,
 	cap_verts:   int,
 	floor, next: f64, // the least opacity now, and from now on
@@ -303,6 +335,7 @@ tri_refine :: proc(mesh: ^Tri_Mesh, weight, size: []f32, seen: []u32, o: Tri_Ref
 	}
 	if o.grow > 0 && len(mesh.index) > 0 do st.split = tri_subdivide(mesh, kept[:], o, gen)
 	tri_drop_unused(mesh)
+	tri_reach(mesh)
 	if o.next != o.floor do for &v in mesh.verts {
 		v.logit = f32(tri_logit(clamp(tri_opacity(f64(v.logit), o.floor), o.next + 1e-6, 1 - 1e-6), o.next))
 	}
@@ -315,7 +348,7 @@ tri_refine :: proc(mesh: ^Tri_Mesh, weight, size: []f32, seen: []u32, o: Tri_Ref
 @(private = "file")
 tri_subdivide :: proc(mesh: ^Tri_Mesh, weight: []f32, o: Tri_Refine_Options, gen: rand.Generator) -> (split: int) {
 	n := len(mesh.index)
-	want := int(o.grow * f64(len(mesh.verts)))
+	want := int(math.ceil(o.grow * f64(n) / 3)) // each adds three
 	room := min((o.cap_tris - n) / 3, (o.cap_verts - len(mesh.verts)) / 3)
 	want = min(want, room, n)
 	if want <= 0 do return 0

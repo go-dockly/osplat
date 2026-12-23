@@ -249,15 +249,38 @@ tri_refine_keeps_the_picture :: proc(t: ^testing.T) {
 
 @(test)
 tri_schedule :: proc(t: ^testing.T) {
-	for steps in ([]int{600, 3000, 30000}) {
-		n := 0
-		for s in 1 ..= steps do n += int(tri_refine_due(s, steps))
-		testing.expectf(t, n == 59, "%d refines in %d steps", n, steps)
+	for c in ([][2]int{{600, 10}, {3000, 40}, {30000, 300}, {7000, 587}, {1000, 112}}) {
+		steps, photos := c[0], c[1]
+		grown := 1.0
+		last := 0
+		for s in 1 ..= steps do if tri_refine_due(s, steps, photos) {
+			testing.expectf(t, s - last >= photos, "%v: a refine %d steps after the last has not seen every photo", c, s - last)
+			last = s
+			grown *= 1 + tri_grow(s, steps, photos)
+		}
+		// 26 times 23 %, in however many refines: as many triangles for as long a part of a run
+		testing.expectf(t, abs(grown / math.pow(f64(1.23), 26) - 1) < 0.02, "%v: grown %.0f times", c, grown)
 		testing.expect(t, tri_sigma(0, steps) == 1 && abs(tri_sigma(steps, steps) - TRI_SIGMA_END) < 1e-12)
 		testing.expect(t, tri_floor(steps / 6, steps) == 0 && tri_floor(steps * 5 / 6, steps) == TRI_FLOOR_END)
-		testing.expect(t, abs(tri_lr_position(steps, steps) - 0.01 * TRI_LR_POSITION * ([]f64{4, math.sqrt(f64(10)), 1})[0 if steps == 600 else 1 if steps == 3000 else 2]) < 1e-12, "the rate by the run's length")
 		testing.expect(t, tri_lr_position(steps / 60, steps) == 0 && tri_lr_position(steps / 2, steps) > 0)
 	}
+}
+
+// A vertex's reach is its triangles' size: the scene twice as large, twice it;
+// a spike of the same length, less.
+@(test)
+tri_reach_is_the_size :: proc(t: ^testing.T) {
+	reach :: proc(h, scale: f32) -> f32 {
+		mesh: Tri_Mesh
+		defer tri_mesh_destroy(&mesh)
+		for p in ([][3]f32{{0, 0, 0}, {1, 0, 0}, {0.5, h, 0}}) do append(&mesh.verts, Tri_Vertex_32{pos = p * scale})
+		append(&mesh.index, [3]u32{0, 1, 2})
+		tri_reach(&mesh)
+		return mesh.verts[0].reach
+	}
+	r := reach(0.8660254, 1)
+	testing.expectf(t, abs(r - 1) < 1e-5, "an equilateral triangle of side 1: %v", r)
+	testing.expect(t, abs(reach(0.8660254, 2) - 2) < 1e-5 && reach(0.01, 1) < 0.15)
 }
 
 // Adam as the splats' (cpu.adam_step), number by number.
@@ -266,11 +289,11 @@ tri_adam_is_adam :: proc(t: ^testing.T) {
 	v := []Tri_Vertex{{{1, 2, 3}, 0.5, {0.2, 0.4, 0.99}}}
 	m, s := []Tri_Vertex{{}}, []Tri_Vertex{{}}
 	g := []Tri_Vertex{{{0.3, -2, 0}, 4, {-1, 1e-6, -1}}}
-	tri_adam(v, m, s, g, 1, 0.01, 0.1, 0.02)
+	tri_adam(v, m, s, g, {0.5}, 1, 0.02, 0.1, 0.02)
 	want := Tri_Vertex{{0.99, 2.01, 3}, 0.4, {0.22, 0.38, 1}}
 	for x, j in transmute([TRI_VERTEX_FLOATS]f64)want do testing.expectf(t, abs((transmute([TRI_VERTEX_FLOATS]f64)v[0])[j] - x) < 1e-9, "%d: %v", j, v[0])
 	g[0].pos.x = math.nan_f64()
 	was := v[0]
-	tri_adam(v, m, s, g, 2, 0.01, 0.1, 0.02)
+	tri_adam(v, m, s, g, {0.5}, 2, 0.02, 0.1, 0.02)
 	testing.expect(t, v[0] == was, "a gradient that is no number leaves the vertex")
 }

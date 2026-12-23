@@ -68,6 +68,7 @@ tri_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cams: []cpu.Project
 	}
 	mesh := tri_check_mesh(cloud)
 	defer cpu.tri_mesh_destroy(&mesh)
+	cpu.tri_reach(&mesh)
 	Case :: struct {
 		cam:  int,
 		ss:   u32,
@@ -200,7 +201,7 @@ tri_check_case :: proc(g: ^gpu.Device, mesh: cpu.Tri_Mesh, cam: cpu.Project_Came
 	for k in 0 ..< 3 do l2 = max(l2, math.sqrt(diff2[k] / max(ref2[k], 1e-300)))
 
 	// Adam's first step, from the GPU's own gradients
-	adam_worst := tri_check_adam(g, &st, verts, vg) or_return
+	adam_worst := tri_check_adam(g, &st, mesh, verts, vg) or_return
 
 	same = culls * 1000 <= nt && pairs[2] <= st.capacity && f64(off) <= TRI_CHECK_OFF * f64(3 * px) && f64(solid_off) <= TRI_CHECK_OFF * f64(3 * px) &&
 		w_off * 200 <= nt && f64(bad) <= TRI_CHECK_GRADS * f64(max(moved, 1)) && moved > 0 && adam_worst <= 1
@@ -214,8 +215,8 @@ tri_check_case :: proc(g: ^gpu.Device, mesh: cpu.Tri_Mesh, cam: cpu.Project_Came
 
 // The worst of a parameter's change against cpu.tri_adam's, over what f32 allows.
 @(private = "file")
-tri_check_adam :: proc(g: ^gpu.Device, st: ^Tri_Step, verts: []cpu.Tri_Vertex, vg: []cpu.Tri_Vertex_32) -> (worst: f64, ok: bool) {
-	lr := [3]f64{0.003, 0.03, 0.002}
+tri_check_adam :: proc(g: ^gpu.Device, st: ^Tri_Step, mesh: cpu.Tri_Mesh, verts: []cpu.Tri_Vertex, vg: []cpu.Tri_Vertex_32) -> (worst: f64, ok: bool) {
+	lr := [3]f64{0.05, 0.03, 0.002}
 	target := make([][4]f32, int(st.w * st.h))
 	defer delete(target)
 	for &p, i in target do p = {f32(i % 7) / 7, 0.5, f32(i % 11) / 11, 1}
@@ -242,13 +243,16 @@ tri_check_adam :: proc(g: ^gpu.Device, st: ^Tri_Step, verts: []cpu.Tri_Vertex, v
 	defer delete(gr)
 	copy(want, verts)
 	for x, i in vg do gr[i] = cpu.tri_vertex_64(x)
-	cpu.tri_adam(want, m, v, gr, 1, lr[0], lr[1], lr[2])
+	reach := make([]f64, n)
+	defer delete(reach)
+	for x, i in mesh.verts do reach[i] = f64(x.reach)
+	cpu.tri_adam(want, m, v, gr, reach, 1, lr[0], lr[1], lr[2])
 	for x, i in after {
 		a, b, was := transmute([7]f64)cpu.tri_vertex_64(x), transmute([7]f64)want[i], transmute([7]f64)verts[i]
 		gi := transmute([7]f64)gr[i]
 		for j in 0 ..< 7 {
 			if abs(gi[j]) < 1e-18 do continue // g² under f32's smallest
-			r := lr[0] if j < 3 else lr[1] if j == 3 else lr[2]
+			r := lr[0] * reach[i] if j < 3 else lr[1] if j == 3 else lr[2]
 			worst = max(worst, abs(a[j] - b[j]) / (1e-3 * r + 2.4e-7 * abs(was[j])))
 		}
 	}

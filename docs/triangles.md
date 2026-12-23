@@ -36,7 +36,10 @@ After Triangle Splatting+ ([Held et al. 2025](https://arxiv.org/abs/2509.25122))
 - **Window.** Opacity falls from the inscribed circle's centre to the sides as `u^σ`. σ goes from 1 to 0.0001 over the run: from a pyramid, whose slope tells the vertices where to go, to a hard triangle.
 - **Opacity.** From a sixth of the run the least opacity rises, to 0.9999 at 80%. What is faint, or shows nowhere, is pruned harder each time.
 - **Two photos.** A triangle only one photo sees goes: it can hang anywhere on that photo's rays.
-- **Growth.** 59 refines whatever the run's length, the first 25 subdividing: triangles picked by how much of a pixel they ever cover, each made four. New vertices are shared.
+- **Refines.** 59 in a run, but never sooner than one pass over the photos: what a refine drops as unseen, every photo must have had the chance to show. The first of them subdivide: triangles picked by how much of a pixel they ever cover, each made four, 23 % more triangles every 60th of the run. New vertices are shared.
+- **Steps.** A vertex moves by a share of the size of its own triangles.
+
+**How long.** Refines wait for a pass, so the passes count: `--train` at least 12 times the photos, better 50. 7,000 steps are 12 passes over 587 photos, 30,000 are 51.
 
 **What differs from the paper**, & why:
 
@@ -47,18 +50,18 @@ After Triangle Splatting+ ([Held et al. 2025](https://arxiv.org/abs/2509.25122))
 | `u` is held at 0.01 near the sides: `u^σ` has no bounded slope there, & a sample beside a side threw its triangle about | not |
 | 2 x 2 samples at the end by default | 4 x 4 |
 | Base colour only | SH of degree 3 |
-| The vertices' rate is up to 4 times as high in a run shorter than 30,000 steps | one length of run |
+| A vertex's rate is of its triangles' size | the same for all, in the scene's units |
 | No loss on normals (theirs come from another network) | Metric3D's |
 
 ## How good is it
 
-Small runs on a software GPU, opaque as an engine draws it, one run each. Not yet judged on a full run or a real flight.
+Small runs on a software GPU, opaque as an engine draws it, one run each.
 
 | Held out, PSNR | Triangles | Splats, Brush's recipe |
 |---|---|---|
-| `photo_scene.py`, itself made of Gaussians, 480 px, 1,500 steps (before the shorter runs' higher rate) | 25.3 dB, 35 K triangles | 25.7 dB, 2.3 K splats |
-| 9 photos of a real castle (openMVG's Sceaux), 320 px, 800 steps | 13.1 dB | 15.0 dB |
+| COLMAP's South Building, 128 photos, 320 px, 1,344 steps | 18.7 dB, 56 K triangles | 21.3 dB |
+| 9 photos of a castle (openMVG's Sceaux), 320 px, 800 steps | 14.1 dB | 15.0 dB |
 
-On the castle large grey triangles still hang before the front, more than the splats leave: 9 photos hardly contradict them. In order of what is likely to help: more photos & steps, the Delaunay start, a loss on normals.
+Walls, windows & roofs come out; trees & what few photos show do worst, as large loose triangles. Likely to help, in this order: more steps, the Delaunay start, a loss on normals.
 
-A step took 1.1 to 1.7 times a splat step's time there. What a mesh saves is the drawing afterwards.
+A step took about as long as a splat step there. What a mesh saves is the drawing afterwards.

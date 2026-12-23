@@ -89,7 +89,7 @@ fn linear_id(gid: vec3<u32>, nwg: vec3<u32>, size: u32) -> u32 {
 
 TRI_SETUP_WGSL :: `
 @group(0) @binding(0) var<uniform> P: U;
-@group(0) @binding(1) var<storage, read> verts: array<vec4<f32>>;      // two a vertex: position and logit, colour
+@group(0) @binding(1) var<storage, read> verts: array<vec4<f32>>;      // two a vertex: position and logit, colour and reach
 @group(0) @binding(2) var<storage, read> index: array<u32>;
 @group(0) @binding(3) var<storage, read_write> tris: array<Tri>;
 @group(0) @binding(4) var<storage, read_write> flags: array<u32>;      // 1 if visible, then scanned: the slot
@@ -525,7 +525,7 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 		g[k] = vec4<f32>(atomicLoad(&vgrads[at]), atomicLoad(&vgrads[at + 1u]), atomicLoad(&vgrads[at + 2u]), atomicLoad(&vgrads[at + 3u]));
 	}
 	if (!finite4(g[0]) || !finite4(g[1])) { return; }
-	var lr = array<vec4<f32>, 2>(vec4<f32>(vec3<f32>(A.lr_position), A.lr_logit), vec4<f32>(vec3<f32>(A.lr_colour), 0.0));
+	var lr = array<vec4<f32>, 2>(vec4<f32>(vec3<f32>(A.lr_position * verts[2u * i + 1u].w), A.lr_logit), vec4<f32>(vec3<f32>(A.lr_colour), 0.0));
 	for (var k = 0u; k < 2u; k++) {
 		let j = 2u * i + k;
 		let mj = A.beta1 * m[j] + A.one_minus_beta1 * g[k];
@@ -535,7 +535,7 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 		verts[j] -= lr[k] * (mj / A.bc1) / (sqrt(vj / A.bc2) + A.eps);
 	}
 	let c = 2u * i + 1u;
-	verts[c] = vec4<f32>(clamp(verts[c].rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 0.0);
+	verts[c] = vec4<f32>(clamp(verts[c].rgb, vec3<f32>(0.0), vec3<f32>(1.0)), verts[c].w);
 }
 `
 
