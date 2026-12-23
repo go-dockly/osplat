@@ -16,7 +16,7 @@ package train
 import "core:fmt"
 
 import "vendor:wgpu"
-import "../gpu"
+import "../../owgpu/gpu"
 
 REFINE_WGSL :: `
 struct Camera {

@@ -27,7 +27,7 @@ import "core:time"
 import "vendor:wgpu"
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../render"
 
 SH_WGSL :: `

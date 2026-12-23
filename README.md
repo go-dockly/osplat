@@ -10,7 +10,7 @@ Sharp frames from the video, COLMAP's cameras, upright & in metres, trained, flo
 
 ## Start
 
-1. [Set up](docs/setup.md) Odin, wgpu-native, GLFW, ospz & ozstd, then `brew install ffmpeg colmap go`.
+1. [Set up](docs/setup.md) Odin, wgpu-native, GLFW, owgpu, ospz & ozstd, then `brew install ffmpeg colmap go`.
 2. Build:
    ```
    odin build . -out:osplat -o:speed

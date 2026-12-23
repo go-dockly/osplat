@@ -16,8 +16,8 @@ package viewer
 // -define:GUI=true builds it in; without, nothing of a toolkit is compiled or
 // linked and the viewer is keys and mouse, as before.
 
-import "../gpu"
-import "../render"
+import "../../owgpu/draw"
+import "../../owgpu/gpu"
 import "../ui"
 import toolkit "../ui/imgui"
 
@@ -41,7 +41,7 @@ toolkit_init :: proc() -> bool {
 }
 
 @(private)
-toolkit_destroy :: proc(m: ^render.Mesh) {
+toolkit_destroy :: proc(m: ^draw.Mesh) {
 	when GUI do toolkit.destroy(m)
 }
 
@@ -58,6 +58,6 @@ toolkit_wants_keyboard :: proc() -> bool {
 }
 
 @(private)
-toolkit_frame :: proc(g: ^gpu.Device, m: ^render.Mesh, view: ^ui.View, actions: ^[dynamic]ui.Action, mouse, size, scale: [2]f32, dt: f32) {
+toolkit_frame :: proc(g: ^gpu.Device, m: ^draw.Mesh, view: ^ui.View, actions: ^[dynamic]ui.Action, mouse, size, scale: [2]f32, dt: f32) {
 	when GUI do toolkit.frame(g, m, view, actions, mouse, size, scale, dt)
 }

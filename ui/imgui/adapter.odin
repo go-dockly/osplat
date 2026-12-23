@@ -1,7 +1,7 @@
 package imgui_ui
 
 // Dear ImGui under osplat's window: input in, a ui.View drawn, ui.Actions and
-// triangles (render.Mesh) out. With screens.odin, what the window looks like,
+// triangles (draw.Mesh) out. With screens.odin, what the window looks like,
 // this is all there is of ImGui in osplat: nothing outside ui/imgui imports
 // it. Neither of ImGui's own backends is used: the viewer has the window's
 // events already, and render/mesh.odin draws.
@@ -14,8 +14,8 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 
-import "../../gpu"
-import "../../render"
+import "../../../owgpu/draw"
+import "../../../owgpu/gpu"
 import "../../ui"
 import im "lib"
 
@@ -39,7 +39,7 @@ init :: proc() -> bool {
 	return true
 }
 
-destroy :: proc(m: ^render.Mesh) {
+destroy :: proc(m: ^draw.Mesh) {
 	if ctx == nil do return
 	textures := im.GetPlatformIO().Textures
 	for t in textures.Data[:textures.Size] do texture_free(m, t)
@@ -69,7 +69,7 @@ wants_keyboard :: proc() -> bool {
 
 // One frame: the view drawn into the mesh, and what was clicked. mouse and
 // size are in points; scale: pixels a point.
-frame :: proc(g: ^gpu.Device, m: ^render.Mesh, view: ^ui.View, actions: ^[dynamic]ui.Action, mouse, size, scale: [2]f32, dt: f32) {
+frame :: proc(g: ^gpu.Device, m: ^draw.Mesh, view: ^ui.View, actions: ^[dynamic]ui.Action, mouse, size, scale: [2]f32, dt: f32) {
 	io := im.GetIO()
 	io.DisplaySize = {size.x, size.y}
 	io.DisplayFramebufferScale = {scale.x, scale.y} // text is rasterised at the screen's own resolution
@@ -84,21 +84,21 @@ frame :: proc(g: ^gpu.Device, m: ^render.Mesh, view: ^ui.View, actions: ^[dynami
 // ---- ImGui's draw data as a mesh
 
 @(private = "file")
-to_mesh :: proc(g: ^gpu.Device, m: ^render.Mesh, d: ^im.DrawData) {
+to_mesh :: proc(g: ^gpu.Device, m: ^draw.Mesh, d: ^im.DrawData) {
 	if d.Textures != nil do for t in d.Textures.Data[:d.Textures.Size] do texture_sync(g, m, t)
-	render.mesh_clear(m)
+	draw.mesh_clear(m)
 	at := [2]f32{d.DisplayPos.x, d.DisplayPos.y}
 	for list in d.CmdLists.Data[:d.CmdLists.Size] {
 		base := u32(len(m.vertices))
 		for v in list.VtxBuffer.Data[:list.VtxBuffer.Size] {
-			append(&m.vertices, render.Mesh_Vertex{{v.pos.x - at.x, v.pos.y - at.y}, {v.uv.x, v.uv.y}, transmute([4]u8)v.col}) // ImGui packs R first in memory
+			append(&m.vertices, draw.Mesh_Vertex{{v.pos.x - at.x, v.pos.y - at.y}, {v.uv.x, v.uv.y}, transmute([4]u8)v.col}) // ImGui packs R first in memory
 		}
 		for &cmd in list.CmdBuffer.Data[:list.CmdBuffer.Size] {
 			if cmd.UserCallback != nil do continue // none of ours, and render state is the mesh's own
 			first := u32(len(m.indices))
 			for i in list.IdxBuffer.Data[cmd.IdxOffset:][:cmd.ElemCount] do append(&m.indices, base + cmd.VtxOffset + u32(i))
 			c := cmd.ClipRect
-			append(&m.parts, render.Mesh_Part{
+			append(&m.parts, draw.Mesh_Part{
 				texture = u64(im.DrawCmd_GetTexID(&cmd)), clip = {c.x - at.x, c.y - at.y, c.z - at.x, c.w - at.y}, first = first, count = cmd.ElemCount,
 			})
 		}
@@ -108,12 +108,12 @@ to_mesh :: proc(g: ^gpu.Device, m: ^render.Mesh, d: ^im.DrawData) {
 // Fonts are rasterised as they are needed (ImGui 1.92): the atlas asks to be
 // made, written to in places, and replaced when it grows.
 @(private = "file")
-texture_sync :: proc(g: ^gpu.Device, m: ^render.Mesh, t: ^im.TextureData) {
+texture_sync :: proc(g: ^gpu.Device, m: ^draw.Mesh, t: ^im.TextureData) {
 	#partial switch t.Status {
 	case .WantCreate:
 		assert(t.Format == .RGBA32)
 		w, h := u32(t.Width), u32(t.Height)
-		id := render.mesh_texture(g, m, w, h, mem.byte_slice(t.Pixels, int(w * h * 4)))
+		id := draw.mesh_texture(g, m, w, h, mem.byte_slice(t.Pixels, int(w * h * 4)))
 		im.TextureData_SetTexID(t, im.TextureID(id))
 		im.TextureData_SetStatus(t, .OK)
 	case .WantUpdates:
@@ -121,7 +121,7 @@ texture_sync :: proc(g: ^gpu.Device, m: ^render.Mesh, t: ^im.TextureData) {
 		all := mem.byte_slice(t.Pixels, int(stride) * int(t.Height))
 		for r in t.Updates.Data[:t.Updates.Size] {
 			from := int(r.y) * int(stride) + int(r.x) * 4
-			render.mesh_texture_write(g, m, u64(t.TexID), u32(r.x), u32(r.y), u32(r.w), u32(r.h), all[from:], stride)
+			draw.mesh_texture_write(g, m, u64(t.TexID), u32(r.x), u32(r.y), u32(r.w), u32(r.h), all[from:], stride)
 		}
 		im.TextureData_SetStatus(t, .OK)
 	case .WantDestroy:
@@ -130,8 +130,8 @@ texture_sync :: proc(g: ^gpu.Device, m: ^render.Mesh, t: ^im.TextureData) {
 }
 
 @(private = "file")
-texture_free :: proc(m: ^render.Mesh, t: ^im.TextureData) {
-	if t.TexID != 0 do render.mesh_texture_free(m, u64(t.TexID))
+texture_free :: proc(m: ^draw.Mesh, t: ^im.TextureData) {
+	if t.TexID != 0 do draw.mesh_texture_free(m, u64(t.TexID))
 	im.TextureData_SetTexID(t, 0)
 	im.TextureData_SetStatus(t, .Destroyed)
 }

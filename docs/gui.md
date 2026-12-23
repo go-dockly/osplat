@@ -37,7 +37,7 @@ It does nothing a command cannot. Making is `osplat make` as a process of its ow
 | `viewer/app.odin` | fills the view, carries out the actions |
 | `viewer/toolkit.odin` | the one import that says which toolkit, & the calls into it |
 | `ui/imgui/` | Dear ImGui: `adapter.odin` (input, triangles, look), `screens.odin` (the three screens), `lib/` (the bindings) |
-| `render/mesh.odin` | a toolkit's triangles, clips & textures over the frame, on our own wgpu |
+| `../owgpu/draw/mesh.odin` | a toolkit's triangles, clips & textures over the frame, on our own wgpu |
 | `progress/`, `workflow/job.odin` | how far a run is, & a process looked at once a frame |
 
 **Progress.** With `OSPLAT_PROGRESS=1` make, the training & the collector print lines like `@@osplat {"stage":"train","done":1200,"total":30000}` beside the rest (`progress/progress.odin`). Any other program may read them too.

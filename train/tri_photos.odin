@@ -39,7 +39,7 @@ import stbi "vendor:stb/image"
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../progress"
 import "../render"
 

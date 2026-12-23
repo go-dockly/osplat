@@ -17,7 +17,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 
 Art_Target :: struct {
 	color:      wgpu.Texture,

@@ -30,7 +30,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 
 // Pairs the buffers hold per projected splat. Splats in the orbit view are
 // mostly a few pixels across and touch 1 to 4 tiles; an overflow is counted

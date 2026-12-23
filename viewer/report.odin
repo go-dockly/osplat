@@ -8,7 +8,7 @@ import "core:strings"
 import "core:time"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../render"
 
 // How long each sweep phase settles (pipeline switch, readbacks of the

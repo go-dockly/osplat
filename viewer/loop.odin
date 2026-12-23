@@ -12,7 +12,7 @@ import "vendor:glfw"
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../progress"
 import "../render"
 

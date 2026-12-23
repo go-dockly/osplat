@@ -22,7 +22,7 @@ import "core:time"
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../render"
 
 LR_FINAL :: 1.6e-6 // the position's last rate, times the extent

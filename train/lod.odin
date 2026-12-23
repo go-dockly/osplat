@@ -18,7 +18,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 
 LOD_WGSL :: `
 struct Lod_Params {

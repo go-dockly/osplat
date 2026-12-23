@@ -24,7 +24,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 
 PROJ_WGSL :: `
 // cpu.Train_Splat in f32, and Train_Grad in the same layout

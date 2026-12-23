@@ -30,7 +30,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 
 PROJECT_WGSL :: SPLAT_WGSL + SH_BASIS_WGSL + `
 struct Params {

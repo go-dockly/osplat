@@ -20,7 +20,7 @@ import "vendor:wgpu"
 
 import "../check"
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 
 TRI_CHECK_MOST :: 20000
 TRI_CHECK_IMAGE :: 2e-3  // a channel this far off counts as off

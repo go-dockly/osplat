@@ -9,7 +9,7 @@ import "core:fmt"
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 
 Line_Vertex :: struct {
 	pos:   [3]f32,

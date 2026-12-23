@@ -42,7 +42,7 @@ import "core:time"
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 
 RESUME_MAGIC :: "osplat resume\n\x00\x00"
 RESUME_VERSION :: 2

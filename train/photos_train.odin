@@ -75,7 +75,7 @@ import "core:time"
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../progress"
 import "../render"
 

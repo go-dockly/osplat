@@ -28,7 +28,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 
 SORT_WG :: 256
 SORT_KPT :: 16                     // keys per thread

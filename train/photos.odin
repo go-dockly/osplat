@@ -39,7 +39,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../render"
 
 PHOTO_SIZE_DEFAULT :: 1920

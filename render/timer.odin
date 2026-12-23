@@ -3,7 +3,7 @@ package render
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 
 // ---------------------------------------------------------------------------
 // GPU timing: a pair of timestamp queries around each pass, resolved and

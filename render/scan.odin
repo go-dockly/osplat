@@ -10,7 +10,7 @@ package render
 import "core:fmt"
 
 import "vendor:wgpu"
-import "../gpu"
+import "../../owgpu/gpu"
 
 SCAN_BLOCK :: 512 // elements a scan workgroup handles
 SCAN_WG :: 256

@@ -10,7 +10,7 @@ import "core:os"
 import "vendor:glfw"
 
 import "cpu"
-import "gpu"
+import "../owgpu/gpu"
 import "train"
 import "viewer"
 

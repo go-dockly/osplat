@@ -15,7 +15,7 @@ import "core:strings"
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 
 POSE_WGSL :: `
 struct Train_Splat {

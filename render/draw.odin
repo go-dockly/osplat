@@ -12,13 +12,16 @@ package render
 // Instance i reads projected[values[i]]. Until the sort exists `values` is
 // the order the project pass happened to write, so overlaps blend in the
 // wrong order, but the draw costs what the sorted one will.
+//
+// Both test their depth, so what a program draws first into the same pass
+// hides the splats behind it. The viewer draws nothing first: all pass.
 
 import "core:fmt"
 
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 
 DRAW_WGSL :: `
 struct Projected {
@@ -140,12 +143,11 @@ draw_init :: proc(g: ^gpu.Device, p: ^Project) -> (d: Draw, ok: bool) {
 				targets = &wgpu.ColorTargetState{format = g.config.format, blend = blend, writeMask = wgpu.ColorWriteMaskFlags_All},
 			},
 			primitive = {topology = .TriangleStrip, cullMode = .None},
-			// soft splats: no depth test (sandtable tests them against GLB
-			// objects drawn first; there are none here) and no depth write
+			// soft splats write no depth: they blend over each other
 			depthStencil = &{
 				format = DEPTH_FORMAT,
 				depthWriteEnabled = .True if depth_write else .False,
-				depthCompare = .Less if depth_write else .Always,
+				depthCompare = .Less if depth_write else .LessEqual,
 				stencilFront = {compare = .Always},
 				stencilBack = {compare = .Always},
 			},
@@ -168,16 +170,18 @@ draw_init :: proc(g: ^gpu.Device, p: ^Project) -> (d: Draw, ok: bool) {
 	return d, true
 }
 
-draw_set_frame :: proc(g: ^gpu.Device, d: ^Draw, screen: [2]f32) {
-	params := Draw_Params{screen = screen, crisp_alpha = CRISP_ALPHA}
+draw_set_frame :: proc(g: ^gpu.Device, d: ^Draw, screen: [2]f32, crisp_alpha := CRISP_ALPHA) {
+	params := Draw_Params{screen = screen, crisp_alpha = crisp_alpha}
 	wgpu.QueueWriteBuffer(g.queue, d.params, 0, &params, size_of(params))
 }
 
-draw_encode :: proc(d: ^Draw, pass: wgpu.RenderPassEncoder, crisp: bool) {
+// first: only that many of the splats sorted, the farthest ones; 0: all.
+draw_encode :: proc(d: ^Draw, pass: wgpu.RenderPassEncoder, crisp: bool, first: u32 = 0) {
 	if d.soft == nil do return
 	wgpu.RenderPassEncoderSetPipeline(pass, d.crisp if crisp else d.soft)
 	wgpu.RenderPassEncoderSetBindGroup(pass, 0, d.group)
-	wgpu.RenderPassEncoderDrawIndirect(pass, d.args, 0)
+	if first > 0 do wgpu.RenderPassEncoderDraw(pass, 4, first, 0, 0)
+	else do wgpu.RenderPassEncoderDrawIndirect(pass, d.args, 0)
 }
 
 draw_destroy :: proc(d: ^Draw) {

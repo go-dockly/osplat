@@ -12,7 +12,7 @@ import "core:strings"
 
 import "check"
 import "cpu"
-import "gpu"
+import "../owgpu/gpu"
 import "render"
 import "train"
 import "viewer"

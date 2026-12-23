@@ -18,8 +18,8 @@ import "core:time"
 
 import "vendor:glfw"
 
-import "../gpu"
-import "../render"
+import "../../owgpu/draw"
+import "../../owgpu/gpu"
 import "../ui"
 import "../workflow"
 
@@ -35,7 +35,7 @@ Opening :: struct {
 App :: struct {
 	on:      bool, // there is an interface (--no-gui, checks and timed runs have none)
 	hidden:  bool, // F1
-	mesh:    render.Mesh,
+	mesh:    draw.Mesh,
 	actions: [dynamic]ui.Action,
 	later:   [dynamic]ui.Command, // for the next frame: they need the other camera first, or a word said before
 	haze:    ui.Haze,
@@ -61,7 +61,7 @@ app: App
 app_init :: proc(g: ^gpu.Device, window: glfw.WindowHandle, scene: Scene, opts: Options) -> bool {
 	if !opts.gui do return true
 	mesh_ok: bool
-	app.mesh, mesh_ok = render.mesh_init(g)
+	app.mesh, mesh_ok = draw.mesh_init(g)
 	if !mesh_ok || !toolkit_init() do return false
 	app.on = true
 	app.screen = .Start if opts.path == "" else .Scene
@@ -94,7 +94,7 @@ app_destroy :: proc() {
 	workflow.job_destroy(&app.opening.job)
 	workflow.job_destroy(&app.dialog)
 	toolkit_destroy(&app.mesh)
-	render.mesh_destroy(&app.mesh)
+	draw.mesh_destroy(&app.mesh)
 }
 
 // Nothing moves on screen but the interface: wait for events, and leave the
@@ -417,7 +417,7 @@ app_opening :: proc(window: glfw.WindowHandle) {
 // The interface for this frame, into app.mesh.
 app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options, camera: Camera_Kind, touring: bool, ed: Cut_Editor, er: Eraser, dt: f32) {
 	if !app.on do return
-	render.mesh_clear(&app.mesh)
+	draw.mesh_clear(&app.mesh)
 	if app.hidden do return
 	app.start.busy = app.dialog.running || app.opening.job.running
 	v := ui.View{screen = app.screen, notice = app.notice, start = app.start, work = app.work}

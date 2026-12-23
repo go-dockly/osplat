@@ -13,7 +13,8 @@ import "vendor:glfw"
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import ow "../../owgpu/draw"
+import "../../owgpu/gpu"
 import "../render"
 
 // How often the window title's readout refreshes, and how long the start is
@@ -410,7 +411,7 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 		wgpu.RenderPassEncoderEnd(up)
 		wgpu.RenderPassEncoderRelease(up)
 	}
-	if app.on do render.mesh_draw(g, &app.mesh, enc, target, g.config.width, g.config.height, f.points)
+	if app.on do ow.mesh_draw(g, &app.mesh, enc, target, g.config.width, g.config.height, f.points)
 	render.timer_encode(timer, enc, project.args, tiles.pair_args if mode == .Tiles else nil)
 
 	cmd := wgpu.CommandEncoderFinish(enc, nil)

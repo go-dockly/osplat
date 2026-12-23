@@ -12,7 +12,7 @@ package main
 //
 // The work itself is in the packages: viewer (the window: input, the loop,
 // the run's summary), spz (.spz files, and --export's copy), render (the viewer's passes), train
-// (training on the GPU), gpu (the device), check (--check's output) and cpu
+// (training on the GPU), ../owgpu/gpu (the device), check (--check's output) and cpu
 // (the f64 references and everything that needs no GPU).
 
 import "core:fmt"
@@ -22,12 +22,16 @@ import "vendor:glfw"
 
 import "check"
 import "cpu"
-import "gpu"
+import "../owgpu/gpu"
 import "render"
 import "spz"
 import "train"
 import "viewer"
 import "workflow"
+
+// One storage buffer of all 8.54 M splats at 32 bytes each. WebGPU's default
+// binding of 128 MiB does not hold it; the device asks for the adapter's most.
+SPLAT_BUFFER_BYTES :: u64(8_540_000 * 32)
 
 main :: proc() {
 	// the whole way from a video, each step this program again
@@ -110,7 +114,7 @@ main :: proc() {
 	defer glfw.DestroyWindow(window)
 	viewer.install_input(window)
 
-	g, gpu_ok := gpu.init(window, {vsync = opts.vsync}, viewer.surface_size(window, opts.hidpi || opts.gui))
+	g, gpu_ok := gpu.init(window, {vsync = opts.vsync, verbose = check.print_setup, storage_bytes = SPLAT_BUFFER_BYTES}, viewer.surface_size(window, opts.hidpi || opts.gui))
 	if !gpu_ok do os.exit(1)
 	defer gpu.destroy(&g)
 

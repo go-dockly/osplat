@@ -30,7 +30,7 @@ import "core:math/bits"
 import "vendor:wgpu"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../render"
 
 TRI_SCREEN_BYTES :: 96

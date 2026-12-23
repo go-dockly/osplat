@@ -1,7 +1,7 @@
 name: osplat toolchain
 description: >
   Odin at the pinned commit (built with LLVM 18, cached), wgpu-native from its
-  release zips, stb, ospz and ozstd beside the repo, GLFW, and Mesa's lavapipe
+  release zips, stb, owgpu, ospz and ozstd beside the repo, GLFW, and Mesa's lavapipe
   with Xvfb for a GPU without one. As docs/setup.md's Linux.
 
 inputs:
@@ -61,11 +61,12 @@ runs:
         echo "${{ runner.temp }}/odin" >> "$GITHUB_PATH"
         "${{ runner.temp }}/odin/odin" version
 
-    - name: ospz and ozstd beside the repo
+    - name: owgpu, ospz and ozstd beside the repo
       shell: bash
       run: |
         # spz/ imports "../../ospz", and ospz "../ozstd"
         cd "$GITHUB_WORKSPACE/.."
+        rm -rf owgpu && git clone -q --depth 1 https://github.com/go-dockly/owgpu
         for r in ospz:${{ inputs.ospz-commit }} ozstd:${{ inputs.ozstd-commit }}; do
           name=${r%%:*}; sha=${r#*:}
           rm -rf "$name"

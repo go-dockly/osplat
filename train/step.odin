@@ -42,7 +42,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../render"
 
 STEP_COMPACT_WGSL :: `

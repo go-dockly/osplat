@@ -13,7 +13,7 @@ import "vendor:wgpu"
 
 import "../cpu"
 import "../check"
-import "../gpu"
+import "../../owgpu/gpu"
 
 // The WGSL view of cpu.Packed_Splat. pos is three f32 rather than a vec3,
 // whose 16-byte alignment would not match the packed 12 bytes.

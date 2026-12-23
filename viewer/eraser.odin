@@ -12,7 +12,7 @@ import "core:fmt"
 import "core:time"
 
 import "../cpu"
-import "../gpu"
+import "../../owgpu/gpu"
 import "../render"
 
 CLICK_SLOP :: 4        // points the mouse may move and still have clicked
