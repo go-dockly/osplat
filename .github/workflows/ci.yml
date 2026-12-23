@@ -5,7 +5,7 @@ name: ci
 # by side:
 #   build     build, vet over every package, the CPU tests
 #   check     --check all on assets/lizard.spz (about 7 minutes on lavapipe)
-#   fixtures  testdata/run.sh: COLMAP's cameras, training on photos, from
+#   fixtures  tools/run.sh: COLMAP's cameras, training on photos, from
 #             COLMAP's points, a run resumed, --check all on a synthetic scene
 
 on:
@@ -32,8 +32,8 @@ jobs:
       - name: Vet with the interface
         # checked against the bindings; Dear ImGui itself is not built here
         run: odin check . -define:GUI=true -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui
-      - name: Vet testdata/synth
-        run: odin check testdata/synth -vet
+      - name: Vet tools/synth
+        run: odin check tools/synth -vet
       - name: CPU tests
         run: |
           odin test cpu
@@ -64,8 +64,8 @@ jobs:
       - uses: ./.github/actions/setup
       - name: Build
         run: odin build . -out:osplat -o:speed
-      - name: testdata/run.sh
-        run: xvfb-run -a -s "-screen 0 1280x1024x24" testdata/run.sh ./osplat "$RUNNER_TEMP/fixtures"
+      - name: tools/run.sh
+        run: xvfb-run -a -s "-screen 0 1280x1024x24" tools/run.sh ./osplat "$RUNNER_TEMP/fixtures"
       - name: Logs
         if: failure()
         uses: actions/upload-artifact@v4

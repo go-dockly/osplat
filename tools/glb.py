@@ -1,8 +1,8 @@
-# Whether OUT.glb (cpu/tri_mesh.odin) is a sound glTF: python3 testdata/glb.py OUT.glb
+# Whether OUT.glb (cpu/tri_mesh.odin) is a sound glTF: python3 tools/glb.py OUT.glb
 # The container's lengths, the views inside the buffer, every index on a vertex,
 # the bounds the ones written. Prints the counts; fails with what is wrong.
 # With "above": instead the area of what stands over photo_scene.py's box (2 m
-# high, y up; 0.3 m allowed), which is only ever sky: python3 testdata/glb.py OUT.glb above
+# high, y up; 0.3 m allowed), which is only ever sky: python3 tools/glb.py OUT.glb above
 import json, struct, sys
 import numpy as np
 b = open(sys.argv[1], "rb").read()

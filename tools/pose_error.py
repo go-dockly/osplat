@@ -1,4 +1,4 @@
-# python3 testdata/pose_error.py SCENE IMAGES.txt: how far the training photos' cameras in a COLMAP
+# python3 tools/pose_error.py SCENE IMAGES.txt: how far the training photos' cameras in a COLMAP
 # images.txt are from the true ones of a "knocked" photo_scene.py, in pixels of the 480 px photos: the
 # scene's points where each camera sees them and where it should.
 import ast, os, sys

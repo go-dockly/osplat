@@ -1,9 +1,9 @@
 # Test fixture for training on photos (osplat itself needs no Python; numpy
-# and Pillow make the fixture): python3 testdata/photo_scene.py OUT [sh [up]] [brush] [clean]
+# and Pillow make the fixture): python3 tools/photo_scene.py OUT [sh [up]] [brush] [clean]
 #   ./osplat --colmap OUT/undistorted --train 0 OUT/scene.ply          about 48 dB
 #   ./osplat --colmap OUT/undistorted --train 0 OUT/scene_flipped.ply  about 20 dB
 #   ./osplat --colmap OUT/undistorted --from-points --train N --export T.ply   from COLMAP's points
-# testdata/run.sh runs these and the rest of the photo paths, with limits.
+# tools/run.sh runs these and the rest of the photo paths, with limits.
 # With a second argument sh: the splats carry view-dependent colour (SH degree
 # 3, Brush's 59-property layout) and the photos show it:
 #   ./osplat --colmap OUT/undistorted --train 0 --photo-sh OUT/scene.ply  SH well above base
@@ -16,7 +16,7 @@
 # --check colmap passes.
 # "knocked" anywhere after OUT: every pose but the held-out photos' (every 8th) is
 # written a pixel or two off, as COLMAP's are, and the true ones beside them in
-# poses_true.txt: what --photo-poses has to find (testdata/pose_error.py).
+# poses_true.txt: what --photo-poses has to find (tools/pose_error.py).
 # "low" anywhere after OUT: taken from 1.2 m up under a pale sky, so the photos
 # show it over the horizon: what osplat sky, --sky and --photo-sky work on.
 # A test scene for osplat's photo judge, made without osplat's code: a 3DGS .ply

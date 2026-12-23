@@ -6,9 +6,9 @@ package synth
 // pitched roof, a tree and a few floating spheres: shapes whose upright pose
 // and colours are easy to check, at any size up to and past the 8.54 M of the
 // real capture, which stays private. A GPU check needs no photos, so this is
-// what CI runs --check on (testdata/run.sh), beside assets/lizard.spz.
+// what CI runs --check on (tools/run.sh), beside assets/lizard.spz.
 //
-//   odin run testdata/synth -- out.ply 8540000
+//   odin run tools/synth -- out.ply 8540000
 
 import "core:fmt"
 import "core:math"
@@ -36,7 +36,7 @@ main :: proc() {
 	}
 	defer os.close(f)
 
-	header := fmt.tprintf("ply\nformat binary_little_endian 1.0\ncomment synthetic scene from osplat testdata/synth\nelement vertex %d\n", n)
+	header := fmt.tprintf("ply\nformat binary_little_endian 1.0\ncomment synthetic scene from osplat tools/synth\nelement vertex %d\n", n)
 	os.write_string(f, header)
 	names := [?]string{"x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2"}
 	for s in names do os.write_string(f, fmt.tprintf("property float %s\n", s))

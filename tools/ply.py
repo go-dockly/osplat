@@ -1,8 +1,8 @@
-# Fixtures and measures on float .ply files, for testdata/run.sh:
-#   python3 testdata/ply.py dirty SCENE.ply OUT.ply   30% of the splats gone, 1,000 floaters in the air
-#   python3 testdata/ply.py wild SCENE.ply OUT.ply    some base colours far outside [0, 1]
-#   python3 testdata/ply.py floaters A.ply            how much is left in the scene's empty air
-#   python3 testdata/ply.py diff A.ply B.ply          the worst difference over every property
+# Fixtures and measures on float .ply files, for tools/run.sh:
+#   python3 tools/ply.py dirty SCENE.ply OUT.ply   30% of the splats gone, 1,000 floaters in the air
+#   python3 tools/ply.py wild SCENE.ply OUT.ply    some base colours far outside [0, 1]
+#   python3 tools/ply.py floaters A.ply            how much is left in the scene's empty air
+#   python3 tools/ply.py diff A.ply B.ply          the worst difference over every property
 # SCENE.ply is photo_scene.py's: a ground at y = 0 and a 2 m box on it, y down.
 import sys
 import numpy as np

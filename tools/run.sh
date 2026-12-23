@@ -5,10 +5,10 @@
 # checks on a synthetic scene. Each step prints PASS or FAIL with what it
 # measured; the exit code is the number that failed.
 #
-#   testdata/run.sh [./osplat] [WORKDIR]
+#   tools/run.sh [./osplat] [WORKDIR]
 #
-# Needs odin on PATH (for testdata/synth), python3 with numpy and Pillow (for
-# testdata/photo_scene.py), and a GPU or lavapipe with a display (Xvfb). The
+# Needs odin on PATH (for tools/synth), python3 with numpy and Pillow (for
+# tools/photo_scene.py), and a GPU or lavapipe with a display (Xvfb). The
 # limits are well inside what the fixtures give (the comments say what they
 # gave on lavapipe) and well outside what a break gives: each one was seen to
 # fail with the code it guards broken on purpose.

@@ -27,7 +27,7 @@ package train
 //
 // Steps are not bit for bit the same as an unbroken run's: the blend's f32
 // atomicAdd sums in the order the GPU runs, so two unbroken runs differ in the
-// last bits too. A resumed run is one more such run (testdata/run.sh checks
+// last bits too. A resumed run is one more such run (tools/run.sh checks
 // that it saves back to the same bytes and lands where an unbroken run does).
 
 import "core:fmt"
