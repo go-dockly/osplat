@@ -224,7 +224,7 @@ tri_refine_keeps_the_picture :: proc(t: ^testing.T) {
 		return tri_opaque(st.tris, st.order, cam.w, cam.h, {}, context.temp_allocator)
 	}
 	before := draw(mesh, cam, 0)
-	o := Tri_Refine_Options{prune = true, under = 0.3, size_most = 1e4, grow = 1, cap_tris = 100, cap_verts = 100, next = 0.5}
+	o := Tri_Refine_Options{prune = true, under = 0.3, share = 1, faint = 0.3, faint_share = 1, size_most = 1e4, grow = 1, cap_tris = 100, cap_verts = 100, next = 0.5}
 	st := tri_refine(&mesh, {0.9, 0.9, 0.1}, {50, 50, 2}, {3, 5, 3}, o, gen)
 	testing.expectf(t, st.unseen == 1 && st.split == 2 && st.tris == 8, "%v", st)
 	testing.expectf(t, st.verts == 9, "%d vertices: the shared side has one middle", st.verts)
@@ -234,17 +234,76 @@ tri_refine_keeps_the_picture :: proc(t: ^testing.T) {
 	for p, i in draw(mesh, cam, 0.5) do worst = max(worst, linalg.length(p - before[i]))
 	// between perspective's true colours at the corners and at the middles: small
 	testing.expectf(t, worst < 5e-2, "the picture changed by %v", worst)
-	o = {prune = true, under = 0.95, size_most = 1e4, floor = 0.5, next = 0.5}
+	o = {prune = true, under = 0.5, share = 1, faint = 0.5, faint_share = 1, size_most = 1e4, floor = 0.5, next = 0.5}
 	w := make([]f32, len(mesh.index), context.temp_allocator)
 	for &x in w do x = 1
 	seen := make([]u32, len(mesh.index), context.temp_allocator)
 	for &x, i in seen do x = 0x80000001 if i != 3 else 0x100 // one of them in a single photo
-	o.under = 0.5
 	st = tri_refine(&mesh, w, w, seen, o, gen)
 	testing.expectf(t, st.lone == 1 && st.tris == 7, "%v", st)
-	o.under = 0.95
+	o.faint = 0.95
 	st = tri_refine(&mesh, w[:7], w[:7], seen[:7], o, gen)
 	testing.expectf(t, st.faint == 7 && st.verts == 0, "%v", st)
+}
+
+// However many are under the weight, only the share that has least goes; and
+// sharpening takes an opacity over a half up, one under it down.
+@(test)
+tri_refine_is_gentle :: proc(t: ^testing.T) {
+	mesh: Tri_Mesh
+	defer tri_mesh_destroy(&mesh)
+	N :: 100
+	weight, size := make([]f32, N, context.temp_allocator), make([]f32, N, context.temp_allocator)
+	seen := make([]u32, N, context.temp_allocator)
+	for i in 0 ..< N {
+		for k in 0 ..< 3 {
+			append(&mesh.verts, Tri_Vertex_32{pos = {f32(i), f32(k % 2), f32(k / 2)}, logit = 1 if i % 2 == 0 else -1})
+			append(&mesh.m, Tri_Vertex_32{})
+			append(&mesh.v, Tri_Vertex_32{})
+		}
+		append(&mesh.index, [3]u32{u32(3 * i), u32(3 * i + 1), u32(3 * i + 2)})
+		weight[i], size[i], seen[i] = f32((i * 37) % N) / 1000, 10, 3 // all under 0.235
+	}
+	st := tri_refine(&mesh, weight, size, seen, {prune = true, under = 0.235, share = 0.1, faint = 0.1, faint_share = 0.5, sharpen = 1.5, size_most = 1e4}, {})
+	testing.expectf(t, st.unseen >= 10 && st.unseen <= 11 && st.tris == N - st.unseen, "%v", st)
+	for v in mesh.verts do testing.expect(t, abs(v.logit) == 1.5)
+	// all of them faint yet, when what is under a half goes: half stay, and
+	// sharpened, some are made more opaque
+	for t_, i in mesh.index do for c in t_ do mesh.verts[c].logit = -1 - f32(i) / 50
+	n := len(mesh.index)
+	st = tri_refine(&mesh, weight[:n], size[:n], seen[:n], {prune = true, faint = 0.5, faint_share = 0.5, sharpen = 2, size_most = 1e4}, {})
+	testing.expectf(t, abs(st.tris - n / 2) <= 1, "%v of %d", st, n)
+	up := 0
+	for v, i in mesh.verts do up += int(v.logit > -1 - f32(i / 3) / 50 + 1e-4)
+	testing.expectf(t, up > len(mesh.verts) / 4, "%d of %d more opaque", up, len(mesh.verts))
+}
+
+// A triangle from a splat lies in its plane, across its thinnest axis, as far
+// out along the others as it is wide; and a faint splat gives none.
+@(test)
+tri_starts_from_splats :: proc(t: ^testing.T) {
+	s := Train_Splat{pos = {1, 2, 3}, log_scale = {math.ln(f64(0.4)), math.ln(f64(0.001)), math.ln(f64(0.1))}, rot = {0, 0, 2 * math.sin(f64(0.3)), 2 * math.cos(f64(0.3))}, opacity_logit = 1.5, colour = {0.2, 1.4, 0.6}}
+	faint, small := s, s
+	faint.opacity_logit = -4
+	small.log_scale -= 1
+	mesh := tri_from_splats({faint, s, small}, 10)
+	defer tri_mesh_destroy(&mesh)
+	testing.expect(t, len(mesh.index) == 2 && len(mesh.verts) == 6 && len(mesh.m) == 6 && len(mesh.v) == 6)
+	c, sn := math.cos(f64(0.6)), math.sin(f64(0.6)) // turned by 0.6 about z
+	x, y := [3]f64{c, sn, 0}, [3]f64{-sn, c, 0}
+	mid: [3]f64
+	for v in mesh.verts[:3] {
+		d := [3]f64{f64(v.pos.x), f64(v.pos.y), f64(v.pos.z)} - s.pos
+		mid += d
+		testing.expectf(t, abs(linalg.dot(d, y)) < 1e-5, "off the splat's plane by %v", linalg.dot(d, y))
+		r := math.sqrt(math.pow(linalg.dot(d, x) / 0.4, 2) + math.pow(d.z / 0.1, 2))
+		testing.expectf(t, abs(r - TRI_SPLAT_CORNERS) < 1e-4, "a corner %v deviations out", r)
+		testing.expect(t, abs(tri_opacity(f64(v.logit), 0) - train_sigmoid(1.5)) < 1e-6 && v.colour == {0.2, 1, 0.6})
+	}
+	testing.expect(t, linalg.length(mid) < 1e-5)
+	one := tri_from_splats({small, faint, s}, 1) // no room for both: the one that covers more
+	defer tri_mesh_destroy(&one)
+	testing.expect(t, len(one.index) == 1 && one.verts[0].reach == mesh.verts[0].reach)
 }
 
 @(test)
@@ -261,7 +320,18 @@ tri_schedule :: proc(t: ^testing.T) {
 		// 26 times 23 %, in however many refines: as many triangles for as long a part of a run
 		testing.expectf(t, abs(grown / math.pow(f64(1.23), 26) - 1) < 0.02, "%v: grown %.0f times", c, grown)
 		testing.expect(t, tri_sigma(0, steps) == 1 && abs(tri_sigma(steps, steps) - TRI_SIGMA_END) < 1e-12)
-		testing.expect(t, tri_floor(steps / 6, steps) == 0 && tri_floor(steps * 5 / 6, steps) == TRI_FLOOR_END)
+		testing.expect(t, tri_floor(steps / 2, steps) == 0 && tri_floor(steps * 5 / 6, steps) == TRI_FLOOR_END)
+		testing.expect(t, tri_sigma(0, steps, 0.5) == 0.5 && abs(tri_sigma(steps, steps, 0.5) - TRI_SIGMA_END) < 1e-12)
+		// what is over half opaque only gets more so, and as much in few refines as in many
+		sharper, kept := 1.0, 1.0
+		for s in 1 ..= steps do if tri_refine_due(s, steps, photos) {
+			f := tri_sharpen(s, steps, photos)
+			testing.expect(t, f >= 1 && (tri_floor(s, steps) == 0 || f == 1))
+			sharper *= f
+			if x := s * TRI_STEPS / steps; x > TRI_PRUNE_FROM && x < TRI_SOLID_FROM do kept *= 1 - tri_prune_share(steps, photos)
+		}
+		testing.expectf(t, sharper > 4 && sharper < 9, "%v: the logits %.1f times", c, sharper)
+		testing.expectf(t, kept > 0.4, "%v: %.2f of the triangles must stay", c, kept)
 		testing.expect(t, tri_lr_position(steps / 60, steps) == 0 && tri_lr_position(steps / 2, steps) > 0)
 	}
 }
@@ -289,11 +359,16 @@ tri_adam_is_adam :: proc(t: ^testing.T) {
 	v := []Tri_Vertex{{{1, 2, 3}, 0.5, {0.2, 0.4, 0.99}}}
 	m, s := []Tri_Vertex{{}}, []Tri_Vertex{{}}
 	g := []Tri_Vertex{{{0.3, -2, 0}, 4, {-1, 1e-6, -1}}}
-	tri_adam(v, m, s, g, {0.5}, 1, 0.02, 0.1, 0.02)
+	n := []int{0}
+	tri_adam(v, m, s, g, {0.5}, n, 0.02, 0.1, 0.02)
 	want := Tri_Vertex{{0.99, 2.01, 3}, 0.4, {0.22, 0.38, 1}}
 	for x, j in transmute([TRI_VERTEX_FLOATS]f64)want do testing.expectf(t, abs((transmute([TRI_VERTEX_FLOATS]f64)v[0])[j] - x) < 1e-9, "%d: %v", j, v[0])
 	g[0].pos.x = math.nan_f64()
 	was := v[0]
-	tri_adam(v, m, s, g, {0.5}, 2, 0.02, 0.1, 0.02)
+	tri_adam(v, m, s, g, {0.5}, n, 0.02, 0.1, 0.02)
 	testing.expect(t, v[0] == was, "a gradient that is no number leaves the vertex")
+	mw, sw := m[0], s[0]
+	g[0] = {}
+	for _ in 0 ..< 50 do tri_adam(v, m, s, g, {0.5}, n, 0.02, 0.1, 0.02)
+	testing.expect(t, v[0] == was && m[0] == mw && s[0] == sw && n[0] == 1, "photos that do not show it leave the vertex and its moments")
 }

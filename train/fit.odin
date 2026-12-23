@@ -86,7 +86,7 @@ struct Loss_Params {
 	exp_slot: u32, // 0: no exposure
 	n_slots: u32,  // the photos' slots are 1 to n_slots − 1; slot n_slots is the one the loss uses
 	masked: u32,   // 1: the target's w says what is sky
-	_p0: u32,
+	open_most: f32, // the exposure is fitted where no more than this of the background shows; 0: everywhere
 	_p1: u32,
 	_p2: u32,
 	bg: vec4<f32>,  // the image's background
@@ -281,7 +281,7 @@ fn exp_stats(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
 	var one = 0.0;
 	if (gid.x < P.w && gid.y < P.h) {
 		let p = gid.y * P.w + gid.x;
-		if (kind(p) == 0u) {
+		if (kind(p) == 0u && (P.open_most == 0.0 || image[p].w <= P.open_most)) {
 			x = image[p].rgb;
 			y = tgt[p].rgb;
 			one = 1.0;
@@ -315,7 +315,13 @@ fn exp_solve() {
 		gain[c] = ((exy + mu) * (1.0 + mu) - ex * ey) / det;
 		off[c] = ((exx + mu) * ey - ex * (exy + mu)) / det;
 	}
-	exposure[2u * P.exp_slot] = vec4<f32>(gain, 1.0); // w: fitted
+	var fitted = 1.0;
+	if (P.open_most > 0.0 && atomicLoad(&stats[12]) * 100.0 < f32(P.w * P.h)) { // too little to go by
+		gain = vec3<f32>(1.0);
+		off = vec3<f32>(0.0);
+		fitted = 0.0;
+	}
+	exposure[2u * P.exp_slot] = vec4<f32>(gain, fitted); // w: fitted
 	exposure[2u * P.exp_slot + 1u] = vec4<f32>(off, 0.0);
 	// the mean over the fitted photos, and this photo's relative to it
 	var mg = vec3<f32>(0.0);
@@ -328,6 +334,10 @@ fn exp_solve() {
 			mo += exposure[2u * s + 1u].xyz;
 			k += 1.0;
 		}
+	}
+	if (k == 0.0) { // none is yet
+		mg = vec3<f32>(1.0);
+		k = 1.0;
 	}
 	mg /= k;
 	mo /= k;
@@ -557,7 +567,8 @@ Loss_Params :: struct {
 	exp_slot: u32,
 	n_slots:  u32,
 	masked:   u32,
-	_pad:     [3]u32,
+	open_most: f32,
+	_pad:     [2]u32,
 	bg, sky:  [4]f32,
 }
 #assert(size_of(Loss_Params) == 80)
@@ -753,6 +764,15 @@ fit_set_sky :: proc(g: ^gpu.Device, f: ^Fit, on: bool, bg, sky: [3]f32) {
 	f.lp.masked = u32(on)
 	f.lp.bg = {bg.r, bg.g, bg.b, 0}
 	f.lp.sky = {sky.r, sky.g, sky.b, 0}
+	wgpu.QueueWriteBuffer(g.queue, f.loss_params, 0, &f.lp, size_of(f.lp))
+}
+
+// The exposure from the pixels alone where at most `most` of the background shows
+// (0: from all, as for splats). Behind triangles it is any colour, another every
+// step, & they start with much of it showing: fitted to that, a photo's gain was
+// noise & the mesh was lost (synthetic scene: 9 dB for 16).
+fit_set_open_most :: proc(g: ^gpu.Device, f: ^Fit, most: f32) {
+	f.lp.open_most = most
 	wgpu.QueueWriteBuffer(g.queue, f.loss_params, 0, &f.lp, size_of(f.lp))
 }
 
@@ -1007,6 +1027,7 @@ fit_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cams: []cpu.Project
 	fit_check_nonfinite(fc) or_return
 	fit_check_exposure(fc, false) or_return
 	fit_check_exposure(fc, true) or_return
+	fit_check_exposure(fc, true, 0.3) or_return
 	fit_check_brush_noise(fc) or_return
 	all_ok := fc.zero_ok && fc.loss_ok && fc.adam_ok && fc.fall_ok && fc.freeze_ok && fc.live_ok && fc.nf_ok && fc.exp_ok && fc.bn_ok
 	if !all_ok do fc.line, _ = strings.replace(fc.line, "ok", "MISMATCH", 1, context.temp_allocator)
@@ -1557,7 +1578,7 @@ fit_check_nonfinite :: proc(fc: ^Fit_Check) -> bool {
 
 // The per-photo exposure against the CPU's.
 @(private = "file")
-fit_check_exposure :: proc(fc: ^Fit_Check, masked: bool) -> bool {
+fit_check_exposure :: proc(fc: ^Fit_Check, masked: bool, open_most: f32 = 0) -> bool {
 	// exposure: view 0's target through a known gain and offset, the image as
 	// the splats draw it now, exposure slot 1, with slot 2 already fitted to
 	// SG, SO. The GPU's fitted gain and offset, and the exposure relative to
@@ -1565,6 +1586,7 @@ fit_check_exposure :: proc(fc: ^Fit_Check, masked: bool) -> bool {
 	// loss and dL/dC against the CPU's loss on the image through the relative
 	// exposure, and that loss's dL/dC times its gain. masked: once more with
 	// a third of the target marked sky and a third its edge (fit_set_sky).
+	// open_most: fitted where little of the background shows (fit_set_open_most).
 	before := fc.exp_ok || !masked
 	fc.exp_ok = false
 	exp_err: f64
@@ -1598,6 +1620,8 @@ fit_check_exposure :: proc(fc: ^Fit_Check, masked: bool) -> bool {
 		SKY := [3]f32{0.9, 0.2, 0.6}
 		fit_set_sky(fc.g, &fc.f, masked, bg, SKY)
 		defer fit_set_sky(fc.g, &fc.f, false, {}, {})
+		fit_set_open_most(fc.g, &fc.f, open_most)
+		defer fit_set_open_most(fc.g, &fc.f, 0)
 
 		e_img := u64(0)
 		e_tgt := e_img + u64(fc.px) * 16
@@ -1640,7 +1664,7 @@ fit_check_exposure :: proc(fc: ^Fit_Check, masked: bool) -> bool {
 		// the photo's own pixels alone fit the exposure
 		own_x := make([dynamic][3]f64, 0, fc.px, context.temp_allocator)
 		own_y := make([dynamic][3]f64, 0, fc.px, context.temp_allocator)
-		for i in 0 ..< fc.px do if ety[i].a == 1 {
+		for i in 0 ..< fc.px do if ety[i].a == 1 && (open_most == 0 || ei[i].a <= open_most) {
 			append(&own_x, x64[i])
 			append(&own_y, y64[i])
 		}
@@ -1689,7 +1713,7 @@ fit_check_exposure :: proc(fc: ^Fit_Check, masked: bool) -> bool {
 	}
 	check.line(
 		"check fit      %s target through gain 0.8 0.9 1.1, offset 0.05 0 -0.03: fitted gain %.3f %.3f %.3f, it and the relative %.1e off the CPU's  |  loss %.1e relative  |  dL/dC: worst %.1e of the largest (%d of %d channels at L1's kink left out)  |  %s",
-		"exposure" if !masked else "sky, edge",
+		"exposure" if !masked else "sky, edge" if open_most == 0 else "covered",
 		exp_gain[0], exp_gain[1], exp_gain[2], exp_err, exp_loss_err, exp_dl_err, exp_kinks, 3 * fc.px, "ok" if fc.exp_ok else "MISMATCH",
 	)
 	return true

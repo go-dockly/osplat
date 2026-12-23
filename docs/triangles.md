@@ -3,14 +3,17 @@
 `--recipe triangles` trains a mesh of coloured triangles instead of splats. They start soft, so that they can learn, & end opaque, so that any engine draws them as they are: no sorting, no blending, no splat renderer.
 
 ```
-./osplat --colmap flights/home/recon/undistorted --from-points --recipe triangles \
-         --train 30000 --export home.glb --photo-renders look/
+./osplat flights/home/train/scene_baked.ply --colmap flights/home/recon/undistorted \
+         --recipe triangles --train 15000 --export home.glb --photo-renders look/
 ```
+
+They start from a trained scene of splats, here `make`'s. `--from-points` in its place starts from COLMAP's points; that is enough where nearly every photo shows the whole object, not for a flight round a house (below).
 
 | Flag | |
 |---|---|
 | `--export OUT.glb` | glTF, y up, a colour a vertex, unlit, both sides drawn. `OUT.ply`: the same as a mesh in COLMAP's frame, as osplat's other `.ply` |
-| `--max-splats N` | the most triangles, default 3000000 |
+| `SCENE.ply` | the splats to start from, base colour only: with SH, take the baked file. The cameras must be those it was trained with: after `--photo-poses` the corrected ones |
+| `--max-splats N` | the most triangles, default 3000000; of a scene with more splats, those that cover most |
 | `--tri-samples N` | N x N samples a pixel by the end: 1, 2 (default), 4. Draw the mesh with as much anti-aliasing as it was trained with |
 | `--photo-renders DIR` | the held-out photos, each beside what an engine draws |
 | `--photo-sky` | no triangles where the photos show open sky, & the sky left out of the scores. Worth more here than for splats: a triangle in the sky ends opaque |
@@ -33,11 +36,14 @@ After Triangle Splatting+ ([Held et al. 2025](https://arxiv.org/abs/2509.25122))
 | The same on the GPU, on the splats' sort, bins & loss | `train/tri.odin`, checked by `--check tri` |
 | Training on photos | `train/tri_photos.odin` |
 
-- **Window.** Opacity falls from the inscribed circle's centre to the sides as `u^σ`. σ goes from 1 to 0.0001 over the run: from a pyramid, whose slope tells the vertices where to go, to a hard triangle.
-- **Opacity.** From a sixth of the run the least opacity rises, to 0.9999 at 80%. What is faint, or shows nowhere, is pruned harder each time.
-- **Two photos.** A triangle only one photo sees goes: it can hang anywhere on that photo's rays.
+- **Window.** Opacity falls from the inscribed circle's centre to the sides as `u^σ`. σ goes from 1 (0.5 from splats) to 0.0001 over the run: from a pyramid, whose slope tells the vertices where to go, to a hard triangle.
+- **Opacity.** From 2/15 to 3/5 of the run each refine makes what is over half opaque more so, what is under it less, & drops what is faint. Then what is still under a half goes, & the rest turns solid by 3/4 of the run.
+- **Prune.** What takes little of every photo goes, the least first, no more than 19 % of the triangles each 4000th of 30000 steps.
+- **Any colour behind.** Each step has another background. In front of black a dark drive costs nothing when it is missing.
+- **Two photos.** A triangle that one photo sees well & no other goes: it can hang anywhere on that photo's rays.
 - **Refines.** 59 in a run, but never sooner than one pass over the photos: what a refine drops as unseen, every photo must have had the chance to show. The first of them subdivide: triangles picked by how much of a pixel they ever cover, each made four, 23 % more triangles every 60th of the run. New vertices are shared.
-- **Steps.** A vertex moves by a share of the size of its own triangles.
+- **Steps.** A vertex moves by a share of the size of its own triangles, & only in a step whose photo shows it.
+- **Exposure.** `--photo-exposure` is fitted where triangles cover the picture, not where the background shows.
 
 **How long.** Refines wait for a pass, so the passes count: `--train` at least 12 times the photos, better 50. 7,000 steps are 12 passes over 587 photos, 30,000 are 51.
 
@@ -46,7 +52,10 @@ After Triangle Splatting+ ([Held et al. 2025](https://arxiv.org/abs/2509.25122))
 | Here | There |
 |---|---|
 | Colour true to perspective inside a triangle, as a GPU interpolates | linear on the screen |
-| Each COLMAP point starts as a triangle lying in the surface round it | a Delaunay triangulation of the points |
+| Each splat of a trained scene, or COLMAP point, starts as a triangle lying in its surface | a Delaunay triangulation of the points |
+| Each triangle turns solid or goes | the least opacity of all rises alike |
+| A prune takes the least useful few | all under a threshold |
+| Adam steps a vertex only in photos that show it | every vertex every step |
 | `u` is held at 0.01 near the sides: `u^σ` has no bounded slope there, & a sample beside a side threw its triangle about | not |
 | 2 x 2 samples at the end by default | 4 x 4 |
 | Base colour only | SH of degree 3 |
@@ -55,13 +64,16 @@ After Triangle Splatting+ ([Held et al. 2025](https://arxiv.org/abs/2509.25122))
 
 ## How good is it
 
-Small runs on a software GPU, opaque as an engine draws it, one run each.
+COLMAP's South Building on a software GPU, 320 px, opaque as an engine draws it, one run each. PSNR & SSIM on held-out photos, the sky left out. *Close-ups*: each photo cut in nine & two of them kept, so that a tenth of the photos shows a given place, as in a flight round a house.
 
-| Held out, PSNR | Triangles | Splats, Brush's recipe |
+| | Whole photos, 1,344 steps | Close-ups, 3,360 steps |
 |---|---|---|
-| COLMAP's South Building, 128 photos, 320 px, 1,344 steps | 18.7 dB, 56 K triangles | 21.3 dB |
-| 9 photos of a castle (openMVG's Sceaux), 320 px, 800 steps | 14.1 dB | 15.0 dB |
+| From splats | 19.1 dB, 0.593, 54 K triangles | 15.8 dB, 0.331, 117 K triangles |
+| From COLMAP's points | 18.5 dB, 0.561 | 14.8 dB, 0.332 |
+| From COLMAP's points, before the changes below | 19.0 dB, 0.576 | 16.0 dB, 0.287 |
 
-Walls, windows & roofs come out; trees & what few photos show do worst, as large loose triangles. Likely to help, in this order: more steps, the Delaunay start, a loss on normals.
+From splats windows, cornices & drainpipes are sharp where they were smears; PSNR, which forgives a smear, does not show it. Splats themselves are about 3 dB better. What is worst: trees, what few photos show, & here and there a loose triangle close to a camera.
 
-A step took about as long as a splat step there. What a mesh saves is the drawing afterwards.
+The changes: steps only in photos that show a vertex, any colour behind, a gentle prune, each triangle solid or gone. They came from a flight of 490 photos whose first prune took 1.4 of 1.5 M triangles & left the drive empty.
+
+A step takes about as long as a splat step. What a mesh saves is the drawing afterwards.

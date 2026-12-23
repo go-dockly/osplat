@@ -24,7 +24,6 @@ package train
 // --check tri (train/tri_check.odin) compares all of it with cpu.tri_step.
 
 import "core:fmt"
-import "core:math"
 import "core:math/bits"
 
 import "vendor:wgpu"
@@ -457,15 +456,11 @@ struct Adam {
 	lr_position: f32,
 	lr_logit: f32,
 	lr_colour: f32,
-	bc1: f32,
-	bc2: f32,
 	beta1: f32,
 	beta2: f32,
 	one_minus_beta1: f32,
 	one_minus_beta2: f32,
 	eps: f32,
-	_a: u32,
-	_b: u32,
 }
 
 @group(0) @binding(0) var<uniform> P: U;
@@ -525,6 +520,10 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 		g[k] = vec4<f32>(atomicLoad(&vgrads[at]), atomicLoad(&vgrads[at + 1u]), atomicLoad(&vgrads[at + 2u]), atomicLoad(&vgrads[at + 3u]));
 	}
 	if (!finite4(g[0]) || !finite4(g[1])) { return; }
+	if (all(g[0] == vec4<f32>(0.0)) && all(g[1] == vec4<f32>(0.0))) { return; } // not in this photo
+	let t = v[2u * i + 1u].w + 1.0;
+	let bc1 = 1.0 - pow(A.beta1, t);
+	let bc2 = 1.0 - pow(A.beta2, t);
 	var lr = array<vec4<f32>, 2>(vec4<f32>(vec3<f32>(A.lr_position * verts[2u * i + 1u].w), A.lr_logit), vec4<f32>(vec3<f32>(A.lr_colour), 0.0));
 	for (var k = 0u; k < 2u; k++) {
 		let j = 2u * i + k;
@@ -532,8 +531,9 @@ fn adam(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 		let vj = A.beta2 * v[j] + A.one_minus_beta2 * g[k] * g[k];
 		m[j] = mj;
 		v[j] = vj;
-		verts[j] -= lr[k] * (mj / A.bc1) / (sqrt(vj / A.bc2) + A.eps);
+		verts[j] -= lr[k] * (mj / bc1) / (sqrt(vj / bc2) + A.eps);
 	}
+	v[2u * i + 1u].w = t;
 	let c = 2u * i + 1u;
 	verts[c] = vec4<f32>(clamp(verts[c].rgb, vec3<f32>(0.0), vec3<f32>(1.0)), verts[c].w);
 }
@@ -577,10 +577,9 @@ Tri_Uniform :: struct {
 
 Tri_Adam_Uniform :: struct {
 	lr_position, lr_logit, lr_colour: f32,
-	bc1, bc2, beta1, beta2, one_minus_beta1, one_minus_beta2, eps: f32,
-	_a, _b: u32,
+	beta1, beta2, one_minus_beta1, one_minus_beta2, eps: f32,
 }
-#assert(size_of(Tri_Adam_Uniform) == 48)
+#assert(size_of(Tri_Adam_Uniform) == 32)
 
 // A shader module's entry points over one set of buffers.
 @(private = "file")
@@ -813,12 +812,11 @@ tri_set :: proc(g: ^gpu.Device, st: ^Tri_Step, cam: cpu.Project_Camera, look: cp
 	wgpu.QueueWriteBuffer(g.queue, st.uniform, 0, &st.u, size_of(st.u))
 }
 
-// Adam's step t (from 1), and its rates.
-tri_set_adam :: proc(g: ^gpu.Device, st: ^Tri_Step, t: int, lr_position, lr_logit, lr_colour: f64) {
+// Adam's rates; which step it is, each vertex counts for itself (cpu.tri_adam).
+tri_set_adam :: proc(g: ^gpu.Device, st: ^Tri_Step, lr_position, lr_logit, lr_colour: f64) {
 	B1, B2 :: 0.9, 0.999
 	a := Tri_Adam_Uniform{
 		lr_position = f32(lr_position), lr_logit = f32(lr_logit), lr_colour = f32(lr_colour),
-		bc1 = f32(1 - math.pow(f64(B1), f64(t))), bc2 = f32(1 - math.pow(f64(B2), f64(t))),
 		beta1 = B1, beta2 = B2, one_minus_beta1 = f32(1 - f64(B1)), one_minus_beta2 = f32(1 - f64(B2)), eps = 1e-15,
 	}
 	wgpu.QueueWriteBuffer(g.queue, st.adam_uniform, 0, &a, size_of(a))

@@ -1,15 +1,16 @@
 package train
 
-// --colmap DIR --from-points --recipe triangles --train N --export OUT.glb: a
-// mesh of coloured triangles trained on the photos (cpu/tri.odin, train/tri.odin)
+// SCENE.ply (or --from-points) --colmap DIR --recipe triangles --train N
+// --export OUT.glb: a mesh of coloured triangles trained on the photos (cpu/tri.odin, train/tri.odin)
 // that ends opaque, for an engine to draw as it is.
 //
 // The photos are train/photos.odin's, held out as for the splats. A step takes a
 // photo: the loss's L1 and SSIM, Adam on the vertices, the window a little
 // harder than the step before (cpu.tri_sigma). Every 60th of the run, or once all
 // photos had their turn if that takes longer (cpu.tri_every), the mesh is
-// read back, pruned and subdivided (cpu.tri_refine) and, in the run's second
-// sixth and after, its least opacity raised (cpu.tri_floor). From two thirds of
+// read back, pruned and subdivided (cpu.tri_refine), each triangle taken a little
+// nearer to solid or to gone (cpu.tri_sharpen) and, from three fifths of the run,
+// what is left made solid (cpu.tri_floor). From two thirds of
 // the run the picture has several samples a pixel, as an engine's anti-aliasing:
 // a hard side with one sample a pixel has no slope to learn from. At the end
 // what no photo shows half a pixel of is dropped.
@@ -48,11 +49,13 @@ TRI_SAMPLES_FROM :: 20000       // of cpu.TRI_STEPS: more than one sample a pixe
 TRI_SAMPLES_FULL_FROM :: 25000  // all of --tri-samples
 TRI_ROOM :: 1.5                 // times what is needed, when buffers are made
 TRI_LOG_LINES :: 30
+TRI_OPEN_MOST :: 0.1            // of the background, where the exposure is fitted
 
 Tri_Train_Options :: struct {
 	colmap_dir: string,
 	long_side:  int,
 	steps:      int,
+	splats:     string, // a trained .ply to start from; "": COLMAP's points
 	export:     string, // OUT.glb or OUT.ply
 	most:       int,    // triangles; 0: TRI_MOST
 	samples:    int,    // a pixel each way, at the end: 1, 2 or 4
@@ -162,6 +165,18 @@ tri_run_photos :: proc(run: ^Tri_Run) -> bool {
 	}
 
 	run.most = min(run.o.most if run.o.most > 0 else TRI_MOST, tri_cap(run.g))
+	if run.o.splats != "" {
+		c, err := cpu.load_ply_train(run.o.splats)
+		if err != "" {
+			fmt.eprintfln("triangles: %s: %s", run.o.splats, err)
+			return false
+		}
+		defer cpu.train_capture_destroy(&c)
+		run.mesh = cpu.tri_from_splats(c.splats, run.most)
+		fmt.printfln("triangles: %d of the %d splats of %s as triangles, those of opacity %.1f and more; at most %d triangles", len(run.mesh.index), len(c.splats), run.o.splats, cpu.TRI_SPLAT_LEAST, run.most)
+		if len(run.mesh.index) == 0 do fmt.eprintln("triangles: no splat to start from")
+		return len(run.mesh.index) > 0
+	}
 	run.mesh = cpu.tri_from_points(ps.model.points, max(run.most / 2, 1))
 	fmt.printfln(
 		"triangles: %d of COLMAP's %d points as triangles in their surface (opacity %.2f); at most %d triangles%s",
@@ -215,6 +230,7 @@ tri_run_buffers :: proc(run: ^Tri_Run, ss: int) -> bool {
 		return false
 	}
 	run.st = tri_step_init(run.g, u32(ct), u32(cv), u32(run.ps.w), u32(run.ps.h), u32(ss), u32(cp), len(run.ps.model.images) if run.o.exposure else 0) or_return
+	if run.o.exposure do fit_set_open_most(run.g, &run.st.fit, TRI_OPEN_MOST)
 	if exposure != nil do wgpu.QueueWriteBuffer(run.g.queue, run.st.fit.exposure, 0, raw_data(exposure), uint(len(exposure) * 32))
 	tri_upload(run.g, &run.st, run.mesh)
 	return true
@@ -229,7 +245,8 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 	every := cpu.tri_every(steps, len(run.used))
 	if passes := steps / len(run.used); passes < 12 do fmt.printfln("train: %d steps are %d passes over the photos, and the mesh is refined after each: at least 12 (%d steps), better 50, make a good one", steps, passes, 12 * len(run.used))
 	run.log = wgpu.DeviceCreateBuffer(g.device, &{label = "tri log", usage = {.MapRead, .CopyDst}, size = u64(every) * 32})
-	run.look = {alpha_max = cpu.ALPHA_MAX_TRAIN, sigma = 1}
+	sigma := cpu.TRI_SIGMA_SPLATS if run.o.splats != "" else 1.0
+	run.look = {alpha_max = cpu.ALPHA_MAX_TRAIN, sigma = sigma}
 	tri_run_buffers(run, 1) or_return
 	rng := rand.create(11)
 	gen := rand.default_random_generator(&rng)
@@ -242,7 +259,7 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 	tri_run_target(run, order[0], tgt)
 	fmt.printfln(
 		"train: %d steps on %d photos, cameras' radius %.2f m; a refine every %d steps, growing to step %d, opaque by step %d, up to %d x %d samples a pixel from step %d; position rate at first %.3f of a triangle",
-		steps, len(run.used), run.radius, every, steps * cpu.TRI_GROW_UNTIL / cpu.TRI_STEPS, steps * cpu.TRI_FLOOR_UNTIL / cpu.TRI_STEPS, run.o.samples, run.o.samples,
+		steps, len(run.used), run.radius, every, steps * cpu.TRI_GROW_UNTIL / cpu.TRI_STEPS, steps * cpu.TRI_SOLID_UNTIL / cpu.TRI_STEPS, run.o.samples, run.o.samples,
 		steps * TRI_SAMPLES_FROM / cpu.TRI_STEPS, cpu.TRI_LR_POSITION,
 	)
 	tri_report(run, "before") or_return
@@ -252,17 +269,20 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 	log_every := max(steps / TRI_LOG_LINES / every, 1) * every
 	for s in 1 ..= steps {
 		i := order[(s - 1) % len(order)]
-		run.look.sigma = cpu.tri_sigma(s, steps)
-		bg := cpu.brush_background(gen)
+		run.look.sigma = cpu.tri_sigma(s, steps, sigma)
+		// any colour, another every step: what is left open must cost something in
+		// front of a dark ground too. Over the splats' near black it did not, and
+		// the ground went
+		bg, sky: [3]f32
+		for &c in bg do c = rand.float32(gen)
 		run.look.background = {f64(bg.r), f64(bg.g), f64(bg.b)}
-		sky: [3]f32 // any colour, another every step
 		if run.sky != nil {
 			for &c in sky do c = rand.float32(gen)
 			fit_set_sky(g, &run.st.fit, true, bg, sky)
 		}
 		wgpu.QueueWriteBuffer(g.queue, run.st.fit.target, 0, raw_data(tgt), uint(px * 16))
 		tri_set(g, &run.st, photo_camera(&run.ps, i, run.extent), run.look, i, cpu.TRI_SEEN, sky)
-		tri_set_adam(g, &run.st, s, cpu.tri_lr_position(s, steps), cpu.TRI_LR_LOGIT, cpu.tri_lr_colour(s, steps))
+		tri_set_adam(g, &run.st, cpu.tri_lr_position(s, steps), cpu.TRI_LR_LOGIT, cpu.tri_lr_colour(s, steps))
 		if run.o.exposure do fit_set_exposure(g, &run.st.fit, i + 1)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 		tri_encode(&run.st, enc, .Train)
@@ -341,6 +361,10 @@ tri_run_refine :: proc(run: ^Tri_Run, s: int, gen: rand.Generator) -> (rs: cpu.T
 	rs = cpu.tri_refine(&run.mesh, weight, size, seen, {
 		prune     = x > cpu.TRI_PRUNE_FROM,
 		under     = cpu.tri_prune_under(s, steps),
+		share     = cpu.tri_prune_share(steps, len(run.used)),
+		faint     = 0.5 if run.look.floor == 0 && next > 0 else cpu.TRI_FAINT,
+		faint_share = 0.5,
+		sharpen   = cpu.tri_sharpen(s, steps, len(run.used)),
 		size_most = cpu.TRI_SIZE_MOST * f64(max(run.ps.w, run.ps.h)),
 		grow      = cpu.tri_grow(s, steps, len(run.used)),
 		cap_tris  = run.most,
@@ -369,7 +393,7 @@ tri_run_finish :: proc(run: ^Tri_Run) -> bool {
 	defer delete(weight)
 	defer delete(seen)
 	defer delete(size)
-	rs := cpu.tri_refine(&run.mesh, weight, size, seen, {prune = true, under = cpu.TRI_PRUNE_LAST, size_most = math.F64_MAX, floor = run.look.floor, next = run.look.floor}, {})
+	rs := cpu.tri_refine(&run.mesh, weight, size, seen, {prune = true, under = cpu.TRI_PRUNE_LAST, share = 1, faint_share = 1, size_most = math.F64_MAX, floor = run.look.floor, next = run.look.floor}, {})
 	fmt.printfln("train: at the end %d triangles that no photo shows or only one does went, %d are left", rs.unseen + rs.faint + rs.lone, rs.tris)
 	if rs.tris == 0 do return false
 	return tri_run_buffers(run, int(run.st.ss))

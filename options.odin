@@ -149,8 +149,9 @@ usage :: proc() {
                  (gsplat's 3DGS-MCMC, 0052). With a capture instead: mcmc, the splats the photos
                  do not need fade and move to where they are needed; the whole capture trains, its
                  count kept unless --max-splats is more
-                 Or triangles, with --from-points: no splats but a mesh of coloured triangles, soft at first
-                 and opaque at the end, for an engine to draw as it is (docs/triangles.md). --export takes
+                 Or triangles: no splats but a mesh of coloured triangles, soft at first and opaque at
+                 the end, for an engine to draw as it is (docs/triangles.md). They start from a trained
+                 SCENE.ply, the better way, or with --from-points from COLMAP's points. --export takes
                  OUT.glb or OUT.ply (a mesh), --max-splats is the most triangles (default 3000000), and
                  --photo-renders DIR writes the held-out photos beside what an engine draws
   --tri-samples N  --recipe triangles: N x N samples a pixel by the end of the run, 1, 2 (default) or 4: as the
@@ -505,8 +506,20 @@ is_photo_training :: proc(o: Options) -> bool {
 
 // --recipe triangles: what it needs, and what of the splats' it has not.
 resolve_triangles :: proc(o: ^Options) -> bool {
-	if !is_photo_training(o^) || !o.from_points || o.path != "" {
-		fmt.eprintln("triangles: --recipe triangles goes with --colmap DIR, --from-points and --train N")
+	if !is_photo_training(o^) || o.from_points == (o.path != "") {
+		fmt.eprintln("triangles: --recipe triangles goes with --colmap DIR, --train N and a trained SCENE.ply to start from, or --from-points")
+		return false
+	}
+	if o.path != "" && !strings.has_suffix(strings.to_lower(o.path, context.temp_allocator), ".ply") {
+		fmt.eprintfln("triangles: they start from a .ply of splats, not %s", o.path)
+		return false
+	}
+	if o.path != "" && (o.keep < 1 || o.crop != nil || cpu.clean_active(o.clean)) {
+		fmt.eprintln("triangles: --keep, --crop, --min-opacity, --max-size, --below and --attached do not go with --recipe triangles: write the cleaned scene first (--export), then start from that")
+		return false
+	}
+	if o.path == o.export {
+		fmt.eprintln("triangles: --export would write over the scene they start from")
 		return false
 	}
 	if lower := strings.to_lower(o.export, context.temp_allocator); !strings.has_suffix(lower, ".glb") && !strings.has_suffix(lower, ".ply") {

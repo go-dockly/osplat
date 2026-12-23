@@ -29,7 +29,7 @@ It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandta
 | Render the held-out photos as Brush's eval does | `./osplat --colmap DIR --train 0 --photo-sh --photo-renders R FILE` |
 | Train a capture further on photos | `./osplat --colmap DIR --cut "…" --photo-lr 0.1 --photo-bake-sh --train 5000 --export OUT.ply FILE` |
 | Train a scene from COLMAP points | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --bake-repair 3000 --export OUT.ply` (`OUT.ply` with its SH, `OUT_baked.ply` without for sandtable) |
-| Train a mesh for an engine, [triangles](triangles.md) not splats | `./osplat --colmap DIR --from-points --recipe triangles --train 30000 --export OUT.glb` |
+| Train a mesh for an engine, [triangles](triangles.md) not splats | `./osplat SCENE.ply --colmap DIR --recipe triangles --train 15000 --export OUT.glb` |
 | Train a Brush export on, floaters recycled (3DGS-MCMC) | `./osplat --colmap DIR --recipe mcmc --sh-degree 3 --bake-repair 1000 --train 10000 --export OUT.ply export.ply` |
 | Clear what floats before the open sky: look, `Backspace`, `X` | `./osplat --sky VIDEO_FOLDER FILE` |
 | The same without a window | `./osplat --sky VIDEO_FOLDER --export OUT.ply FILE` |

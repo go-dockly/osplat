@@ -24,13 +24,20 @@ TRI_EVERY :: 500              // a refine each, but not before every photo was t
 TRI_GROW_UNTIL :: 13000       // subdivides from the first refine to here
 TRI_GROW :: 0.23              // triangles added each TRI_EVERY, of the triangles
 TRI_PRUNE_FROM :: 4000
-TRI_FLOOR_FROM :: 5000        // from here every vertex is made more opaque, to opaque
-TRI_FLOOR_UNTIL :: 24000
-TRI_FLOOR_START :: 0.1
+TRI_PRUNE_SHARE :: 0.19       // of the triangles: no more go for their weight, those of the least first, in each TRI_SHARPEN_EVERY
+TRI_FAINT :: 0.1              // opacity: under this a triangle goes, until TRI_SOLID_FROM
+TRI_LONE :: 0.5               // weight: with this much in one photo, one that no other sees goes
+TRI_SHARPEN :: 1.7            // times this every logit in each TRI_SHARPEN_EVERY, from TRI_PRUNE_FROM to TRI_SOLID_FROM
+TRI_SHARPEN_EVERY :: 4000
+TRI_SHARPEN_DOWN :: 0.65      // of the vertices, the most it makes fainter
+TRI_SOLID_FROM :: 18000       // what is under half opaque goes, but no more than half the triangles; the least opacity rises from a half
+TRI_SOLID_UNTIL :: 22500      // to this
 TRI_FLOOR_END :: 0.9999
-TRI_SIGMA_END :: 1e-4         // from 1, linearly over the run
-TRI_PRUNE :: 0.235            // a triangle goes if its opacity or its weight in every photo is under this
-TRI_PRUNE_RISE :: 0.01        // more each refine from TRI_FLOOR_FROM on
+TRI_SIGMA_SPLATS :: 0.5       // sigma's start from trained splats: their surfaces are found
+TRI_SIGMA_END :: 1e-4         // linearly over the run
+TRI_PRUNE :: 0.235            // a triangle can go if its weight in every photo is under this
+TRI_PRUNE_RISE :: 0.01        // more each TRI_EVERY from TRI_PRUNE_RISE_FROM on
+TRI_PRUNE_RISE_FROM :: 5000
 TRI_PRUNE_LAST :: 0.5         // and at the end: what no photo shows at least half of a pixel of
 TRI_SEEN :: 0.1               // of a pixel: what a photo must take of a triangle to have seen it
 TRI_SPLIT_LARGEST :: 100      // of the triangles, subdivided each growing refine whatever their weight
@@ -39,6 +46,8 @@ TRI_SIZE_MOST :: 0.75         // of the photo's long side: larger goes (1400 px 
 
 TRI_INIT_OPACITY :: 0.28
 TRI_INIT_SIZE :: 1.2          // of the corners from the point, times the rms distance to its 3 nearest
+TRI_SPLAT_CORNERS :: 3.0      // from a trained splat: its deviations from the middle to a corner. Its window at TRI_SIGMA_SPLATS then takes as much as the splat
+TRI_SPLAT_LEAST :: 0.1        // opacity: fainter splats get no triangle
 TRI_LR_POSITION :: 0.05       // of the size of a vertex's triangles, to a hundredth of it
 TRI_LR_POSITION_FROM :: 1000  // held still before
 TRI_LR_LOGIT :: 0.03
@@ -48,7 +57,7 @@ Tri_Vertex_32 :: struct {
 	pos:    [3]f32,
 	logit:  f32,
 	colour: [3]f32,
-	reach:  f32, // the size of its triangles (tri_reach): its position's rate is of this
+	reach:  f32, // the size of its triangles (tri_reach): its position's rate is of this; in Adam's v, its turns
 }
 #assert(size_of(Tri_Vertex_32) == 32)
 
@@ -76,8 +85,8 @@ tri_vertex_64 :: proc(v: Tri_Vertex_32) -> Tri_Vertex {
 @(private = "file")
 of_run :: proc(s, steps: int) -> f64 {return f64(s) * TRI_STEPS / f64(steps)}
 
-tri_sigma :: proc(s, steps: int) -> f64 {
-	return 1 - (1 - TRI_SIGMA_END) * clamp(f64(s) / f64(steps), 0, 1)
+tri_sigma :: proc(s, steps: int, from := 1.0) -> f64 {
+	return from - (from - TRI_SIGMA_END) * clamp(f64(s) / f64(steps), 0, 1)
 }
 
 // Steps between refines: 60 of them in a run, fewer where that is less than a
@@ -98,13 +107,34 @@ tri_grow :: proc(s, steps, photos: int) -> f64 {
 // the least opacity, from the refine at step s on
 tri_floor :: proc(s, steps: int) -> f64 {
 	x := of_run(s, steps)
-	if x <= TRI_FLOOR_FROM do return 0
-	a := min((x - TRI_FLOOR_FROM) / (TRI_FLOOR_UNTIL - TRI_FLOOR_FROM), 1)
-	return TRI_FLOOR_START + (TRI_FLOOR_END - TRI_FLOOR_START) * a
+	if x < TRI_SOLID_FROM do return 0
+	return 0.5 + (TRI_FLOOR_END - 0.5) * min((x - TRI_SOLID_FROM) / (TRI_SOLID_UNTIL - TRI_SOLID_FROM), 1)
+}
+
+// How many TRI_SHARPEN_EVERY since the last refine.
+@(private = "file")
+sharpenings :: proc(steps, photos: int) -> f64 {return of_run(tri_every(steps, photos), steps) / TRI_SHARPEN_EVERY}
+
+// What the refine at step s multiplies every logit with: before all are solid
+// each triangle takes a side, over half opaque more so, under it less, & can go
+// back while its photos want it to. Where nearly all are under a half yet, in a
+// short run, the side is that of TRI_SHARPEN_DOWN of them (tri_refine). The paper raises the least opacity of all
+// alike instead: a haze in front of a wall then turns solid with the wall.
+tri_sharpen :: proc(s, steps, photos: int) -> f64 {
+	x := of_run(s, steps)
+	return math.pow(TRI_SHARPEN, sharpenings(steps, photos)) if x > TRI_PRUNE_FROM && x < TRI_SOLID_FROM else 1
+}
+
+// The most of the triangles that may go for their weight at one refine. Where
+// many share a pixel none of them has much of it, all are under tri_prune_under,
+// & with them all goes the surface (a flight's first prune took 1.4 of 1.5 M).
+// The few that share least gone, the others have more of it by the next.
+tri_prune_share :: proc(steps, photos: int) -> f64 {
+	return 1 - math.pow(1 - TRI_PRUNE_SHARE, sharpenings(steps, photos))
 }
 
 tri_prune_under :: proc(s, steps: int) -> f64 {
-	return TRI_PRUNE + TRI_PRUNE_RISE * max(math.floor((of_run(s, steps) - TRI_FLOOR_FROM) / TRI_EVERY), 0)
+	return TRI_PRUNE + TRI_PRUNE_RISE * max(math.floor((of_run(s, steps) - TRI_PRUNE_RISE_FROM) / TRI_EVERY), 0)
 }
 
 // Of a vertex's reach (tri_reach): Adam moves it by about its rate a step
@@ -124,16 +154,21 @@ tri_lr_colour :: proc(s, steps: int) -> f64 {
 }
 
 // torch's Adam over the vertices, each kind of number at its rate; the colour
-// kept in [0, 1]. A vertex whose gradient is not finite stays as it is.
-// reach: per vertex, what lr_position is of.
-tri_adam :: proc(verts, m, v, g: []Tri_Vertex, reach: []f64, t: int, lr_position, lr_logit, lr_colour: f64) {
+// kept in [0, 1]. A vertex whose gradient is not finite stays as it is, & so does
+// one the photo does not show (no gradient at all), with its moments: a step is
+// one photo, & in a flight round a house nine of ten do not show a given vertex.
+// Over those m's memory of ten steps would run out, leaving it to every photo
+// alone, & v would shrink: steps three times as long, each after another photo.
+// reach: per vertex, what lr_position is of; turns: how often it was stepped.
+tri_adam :: proc(verts, m, v, g: []Tri_Vertex, reach: []f64, turns: []int, lr_position, lr_logit, lr_colour: f64) {
 	B1, B2, EPS :: 0.9, 0.999, 1e-15
-	bc1, bc2 := 1 - math.pow(f64(B1), f64(t)), 1 - math.pow(f64(B2), f64(t))
 	for &vert, i in verts {
 		p, mi, vi, gi := ([^]f64)(&vert), ([^]f64)(&m[i]), ([^]f64)(&v[i]), ([^]f64)(&g[i])
 		fine := true
 		for j in 0 ..< TRI_VERTEX_FLOATS do fine &&= !math.is_nan(gi[j]) && !math.is_inf(gi[j])
-		if !fine do continue
+		if !fine || g[i] == {} do continue
+		turns[i] += 1
+		bc1, bc2 := 1 - math.pow(f64(B1), f64(turns[i])), 1 - math.pow(f64(B2), f64(turns[i]))
 		for j in 0 ..< TRI_VERTEX_FLOATS {
 			mi[j] = B1 * mi[j] + (1 - B1) * gi[j]
 			vi[j] = B2 * vi[j] + (1 - B2) * gi[j] * gi[j]
@@ -181,6 +216,61 @@ tri_from_points :: proc(points: []Colmap_Point, max_n: int, seed: u64 = 1) -> (m
 				logit  = f32(tri_logit(TRI_INIT_OPACITY, 0)),
 				colour = {f32(points[i].rgb[0]), f32(points[i].rgb[1]), f32(points[i].rgb[2])} / 255,
 			})
+		}
+		append(&mesh.index, [3]u32{first, first + 1, first + 2})
+	}
+	resize(&mesh.m, len(mesh.verts))
+	resize(&mesh.v, len(mesh.verts))
+	tri_reach(&mesh)
+	return
+}
+
+// A triangle for each splat of a trained scene: in the plane of its two longer
+// axes & stretched as it is, its corners TRI_SPLAT_CORNERS deviations from its
+// middle, turned at random; its colour & opacity. The training that comes finds
+// its surfaces there, where from COLMAP's points it has to clear a fog first, for
+// which a flight's photos show each of them too seldom. Splats too faint to
+// matter get none; of more than max_n, those with the most opacity times area.
+tri_from_splats :: proc(splats: []Train_Splat, max_n: int, seed: u64 = 1) -> (mesh: Tri_Mesh) {
+	Pick :: struct {
+		cover: f64,
+		i:     int,
+	}
+	picks := make([dynamic]Pick, 0, len(splats))
+	defer delete(picks)
+	thin :: proc(s: Train_Splat) -> (k: int) { // the shortest axis
+		for j in 1 ..< 3 do if s.log_scale[j] < s.log_scale[k] do k = j
+		return
+	}
+	for s, i in splats {
+		op := train_sigmoid(s.opacity_logit)
+		if op < TRI_SPLAT_LEAST do continue
+		k := thin(s)
+		append(&picks, Pick{op * math.exp(s.log_scale[(k + 1) % 3] + s.log_scale[(k + 2) % 3]), i})
+	}
+	if len(picks) > max_n {
+		slice.sort_by(picks[:], proc(a, b: Pick) -> bool {return a.cover > b.cover || a.cover == b.cover && a.i < b.i})
+		resize(&picks, max_n)
+	}
+	rng := rand.create(seed + 1)
+	gen := rand.default_random_generator(&rng)
+	reserve(&mesh.verts, 3 * len(picks))
+	reserve(&mesh.index, len(picks))
+	for pick in picks {
+		s := splats[pick.i]
+		k := thin(s)
+		i, j := (k + 1) % 3, (k + 2) % 3
+		R := quat_mat_64(linalg.normalize(s.rot))
+		a := [3]f64{R[0, i], R[1, i], R[2, i]} * math.exp(s.log_scale[i]) * TRI_SPLAT_CORNERS
+		b := [3]f64{R[0, j], R[1, j], R[2, j]} * math.exp(s.log_scale[j]) * TRI_SPLAT_CORNERS
+		logit := f32(tri_logit(clamp(train_sigmoid(s.opacity_logit), 0.01, 0.99), 0))
+		c := linalg.clamp(s.colour, 0, 1)
+		turn := rand.float64_range(0, 2 * math.PI, gen)
+		first := u32(len(mesh.verts))
+		for m in 0 ..< 3 {
+			w := turn + f64(m) * 2 * math.PI / 3
+			p := s.pos + math.cos(w) * a + math.sin(w) * b
+			append(&mesh.verts, Tri_Vertex_32{pos = {f32(p.x), f32(p.y), f32(p.z)}, logit = logit, colour = {f32(c.r), f32(c.g), f32(c.b)}})
 		}
 		append(&mesh.index, [3]u32{first, first + 1, first + 2})
 	}
@@ -291,7 +381,11 @@ symmetric_eigen :: proc(a: matrix[3, 3]f64) -> (val: [3]f64, vec: matrix[3, 3]f6
 
 Tri_Refine_Options :: struct {
 	prune:       bool,
-	under:       f64, // opacity and weight
+	under:       f64, // weight
+	share:       f64, // of the triangles, the most that go for their weight
+	faint:       f64, // opacity
+	faint_share: f64, // of the triangles, the most that go for that
+	sharpen:     f64, // times the logits; 0: as they are
 	size_most:   f64, // pixels
 	grow:        f64, // triangles to add, of the triangles; 0: none
 	cap_tris:    int,
@@ -310,20 +404,40 @@ Tri_Refine_Stats :: struct {
 // largest extent in pixels, and a bit for each photo that saw it (by its number
 // mod 32), since the last refine. Seen by one photo it can hang anywhere on its
 // rays, and what is opaque there hides the place from everywhere else: gone, as
-// in Triangle Splatting.
+// in Triangle Splatting; but only where that photo sees it well (TRI_LONE), for a
+// faint one can be in many photos and take too little of each to count as seen.
 tri_refine :: proc(mesh: ^Tri_Mesh, weight, size: []f32, seen: []u32, o: Tri_Refine_Options, gen: rand.Generator) -> (st: Tri_Refine_Stats) {
 	kept := make([dynamic]f32, 0, len(mesh.index)) // the weights of the triangles that stay
 	defer delete(kept)
 	if o.prune {
+		under := o.under
+		if n := len(mesh.index); o.share < 1 && n > 0 {
+			sorted := slice.clone(weight[:n])
+			defer delete(sorted)
+			slice.sort(sorted)
+			under = min(under, f64(sorted[int(o.share * f64(n))]))
+		}
+		opacity := make([]f32, len(mesh.index))
+		defer delete(opacity)
+		for t, i in mesh.index {
+			opacity[i] = 1
+			for c in t do opacity[i] = min(opacity[i], f32(tri_opacity(f64(mesh.verts[c].logit), o.floor)))
+		}
+		faint := o.faint
+		if n := len(mesh.index); o.faint_share < 1 && n > 0 {
+			sorted := slice.clone(opacity)
+			defer delete(sorted)
+			slice.sort(sorted)
+			faint = min(faint, f64(sorted[int(o.faint_share * f64(n))]))
+		}
 		k := 0
 		for t, i in mesh.index {
-			op := 1.0
-			for c in t do op = min(op, tri_opacity(f64(mesh.verts[c].logit), o.floor))
+			op := f64(opacity[i])
 			switch {
-			case op <= o.under:                 st.faint += 1; continue
-			case f64(weight[i]) <= o.under:     st.unseen += 1; continue
+			case op < faint:                    st.faint += 1; continue
+			case f64(weight[i]) <= under:     st.unseen += 1; continue
 			case f64(size[i]) > o.size_most:    st.large += 1; continue
-			case seen[i] & (seen[i] - 1) == 0:  st.lone += 1; continue
+			case seen[i] & (seen[i] - 1) == 0 && weight[i] >= TRI_LONE:  st.lone += 1; continue
 			}
 			mesh.index[k] = t
 			append(&kept, weight[i] if size[i] >= TRI_SPLIT_LEAST else 0)
@@ -336,6 +450,14 @@ tri_refine :: proc(mesh: ^Tri_Mesh, weight, size: []f32, seen: []u32, o: Tri_Ref
 	if o.grow > 0 && len(mesh.index) > 0 do st.split = tri_subdivide(mesh, kept[:], o, gen)
 	tri_drop_unused(mesh)
 	tri_reach(mesh)
+	if n := len(mesh.verts); o.sharpen > 0 && o.sharpen != 1 && n > 0 {
+		sorted := make([]f32, n)
+		defer delete(sorted)
+		for v, i in mesh.verts do sorted[i] = v.logit
+		slice.sort(sorted)
+		side := f64(min(sorted[int(TRI_SHARPEN_DOWN * f64(n))], 0))
+		for &v in mesh.verts do v.logit = f32(clamp(side + (f64(v.logit) - side) * o.sharpen, -12, 12))
+	}
 	if o.next != o.floor do for &v in mesh.verts {
 		v.logit = f32(tri_logit(clamp(tri_opacity(f64(v.logit), o.floor), o.next + 1e-6, 1 - 1e-6), o.next))
 	}

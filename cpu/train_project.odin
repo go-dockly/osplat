@@ -122,7 +122,7 @@ to_m4 :: proc(m: Mat4) -> (r: M4) {
 	return
 }
 
-@(private = "file")
+@(private)
 quat_mat_64 :: proc(q: [4]f64) -> M3 {
 	x, y, z, w := q[0], q[1], q[2], q[3]
 	return M3{

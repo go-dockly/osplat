@@ -30,6 +30,8 @@ TRI_CHECK_GRADS :: 5e-3  // the share that may be
 
 @(private = "file")
 tri_check_mesh :: proc(cloud: []cpu.Packed_Splat) -> (mesh: cpu.Tri_Mesh) {
+	// a packed opacity of 1/255 is just what is culled under: in f32 to one side, in f64 to the other
+	faintest := f32(math.ln(f64(1.5 / 253.5)))
 	every := max(1, (len(cloud) + TRI_CHECK_MOST - 1) / TRI_CHECK_MOST)
 	for i := 0; i < len(cloud); i += every {
 		s := cpu.train_splat_from_packed(cloud[i])
@@ -50,7 +52,7 @@ tri_check_mesh :: proc(cloud: []cpu.Packed_Splat) -> (mesh: cpu.Tri_Mesh) {
 		for d, j in ([3][3]f32{u, -0.5 * u + v, -0.5 * u - v}) {
 			c := p.colour
 			c[j] = 1 - c[j]
-			append(&mesh.verts, cpu.Tri_Vertex_32{pos = p.pos + d, logit = p.opacity_logit + 0.4 * f32(j), colour = c})
+			append(&mesh.verts, cpu.Tri_Vertex_32{pos = p.pos + d, logit = max(p.opacity_logit, faintest) + 0.4 * f32(j), colour = c})
 			append(&mesh.m, cpu.Tri_Vertex_32{})
 			append(&mesh.v, cpu.Tri_Vertex_32{})
 		}
@@ -221,7 +223,7 @@ tri_check_adam :: proc(g: ^gpu.Device, st: ^Tri_Step, mesh: cpu.Tri_Mesh, verts:
 	defer delete(target)
 	for &p, i in target do p = {f32(i % 7) / 7, 0.5, f32(i % 11) / 11, 1}
 	wgpu.QueueWriteBuffer(g.queue, st.fit.target, 0, raw_data(target), uint(len(target) * 16))
-	tri_set_adam(g, st, 1, lr[0], lr[1], lr[2])
+	tri_set_adam(g, st, lr[0], lr[1], lr[2])
 	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 	tri_encode(st, enc, .Train)
 	gpu.submit_wait(g, enc)
@@ -246,10 +248,13 @@ tri_check_adam :: proc(g: ^gpu.Device, st: ^Tri_Step, mesh: cpu.Tri_Mesh, verts:
 	reach := make([]f64, n)
 	defer delete(reach)
 	for x, i in mesh.verts do reach[i] = f64(x.reach)
-	cpu.tri_adam(want, m, v, gr, reach, 1, lr[0], lr[1], lr[2])
+	turns := make([]int, n)
+	defer delete(turns)
+	cpu.tri_adam(want, m, v, gr, reach, turns, lr[0], lr[1], lr[2])
 	for x, i in after {
 		a, b, was := transmute([7]f64)cpu.tri_vertex_64(x), transmute([7]f64)want[i], transmute([7]f64)verts[i]
 		gi := transmute([7]f64)gr[i]
+		if turns[i] == 0 && a != was do worst = max(worst, 1e9) // one not in the picture moved
 		for j in 0 ..< 7 {
 			if abs(gi[j]) < 1e-18 do continue // g² under f32's smallest
 			r := lr[0] * reach[i] if j < 3 else lr[1] if j == 3 else lr[2]

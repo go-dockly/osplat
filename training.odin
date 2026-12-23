@@ -29,6 +29,7 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 			colmap_dir = opts.colmap,
 			long_side  = size,
 			steps      = opts.train,
+			splats     = opts.path,
 			export     = opts.export,
 			most       = opts.max_splats,
 			samples    = opts.tri_samples,
