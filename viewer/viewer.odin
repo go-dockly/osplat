@@ -30,6 +30,7 @@ Draw_Mode :: enum {
 	Gaussians, // the hardware draw: one quad per visible splat
 	Points,    // one point per splat, all of them (the step 2 stand-in)
 	None,      // project only
+	Mesh,      // the triangles of --mesh, by the GPU's rasteriser (render/mesh.odin): no splat pass runs
 }
 
 Camera_Kind :: enum {
@@ -44,6 +45,8 @@ Options :: struct {
 	gui:           bool, // the interface (app.odin): built in, and not switched off
 	seconds:       f64, // > 0: quit after this long and print the summary
 	path:          string, // the .ply; none: the grid alone
+	mesh:          string, // --mesh, or a .glb for the path: triangles, beside the splats or alone
+	mesh_samples:  int,    // --mesh-samples: a pixel
 	draw:          Draw_Mode,
 	crisp:         bool,
 	no_sort:       bool,   // draw in the project pass's order, to measure the sort
@@ -76,6 +79,7 @@ Scene :: struct {
 	default_heights: [2]f32, // a new cut's bottom and top
 	sh:              []cpu.Splat_Sh, // the splats' view-dependent colour, or nil; freed once on the GPU
 	sh_degree:       int,
+	mesh:            cpu.Mesh_File, // freed once on the GPU
 	is_ply:          bool,   // a .ply, whose records an export copies; false: a .spz or COLMAP's points
 }
 
@@ -97,6 +101,7 @@ Input :: struct {
 	reset:    bool,
 	grid:     bool, // G toggles it
 	cycle:    bool, // P: next draw mode
+	mesh:     bool, // M: the mesh, or back to the splats
 	crisp:    bool, // C toggles it
 	tour:     bool, // T: the tour on or off
 	sh:       bool, // H: the view-dependent colour on or off
@@ -179,6 +184,8 @@ install_input :: proc(window: glfw.WindowHandle) {
 			input.grid = !input.grid
 		case glfw.KEY_P:
 			input.cycle = true
+		case glfw.KEY_M:
+			input.mesh = true
 		case glfw.KEY_C:
 			input.crisp = !input.crisp
 		case glfw.KEY_V:
@@ -218,6 +225,7 @@ input_moved :: proc(at: [2]f32) {
 Viewer :: struct {
 	scene:         render.Grid,
 	splats:        render.Splats,
+	mesh:          render.Mesh,
 	project:       render.Project,
 	sorter:        render.Sort,
 	draw:          render.Draw,
@@ -242,6 +250,9 @@ init :: proc(g: ^gpu.Device, vw: ^Viewer, cloud: []cpu.Packed_Splat, scene: Scen
 		vw.splats, splats_ok = render.splats_init(g, cloud, vw.scene.uniforms, scene.sh, scene.sh_degree)
 		if !splats_ok do return false
 	}
+	mesh_ok: bool
+	vw.mesh, mesh_ok = render.mesh_init(g, scene.mesh.verts, scene.mesh.index, vw.scene.uniforms, u32(opts.mesh_samples))
+	if !mesh_ok do return false
 	if vw.splats.count > 0 {
 		project_ok: bool
 		vw.project, project_ok = render.project_init(g, &vw.splats)
@@ -267,7 +278,7 @@ init :: proc(g: ^gpu.Device, vw: ^Viewer, cloud: []cpu.Packed_Splat, scene: Scen
 	vw.want_stats = opts.check_tiles || opts.stats
 	input.crisp = opts.crisp
 	// with a cloud the grid starts hidden: in tiles mode it is drawn over the image
-	input.grid = vw.splats.count == 0
+	input.grid = vw.splats.count == 0 && vw.mesh.tris == 0
 	render.timer_init(g, &vw.timer)
 	return true
 }
@@ -283,6 +294,7 @@ destroy :: proc(vw: ^Viewer) {
 	render.draw_destroy(&vw.draw)
 	render.sort_destroy(&vw.sorter)
 	render.project_destroy(&vw.project)
+	render.mesh_destroy(&vw.mesh)
 	render.splats_destroy(&vw.splats)
 	render.grid_destroy(&vw.scene)
 }
@@ -356,7 +368,7 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 	defer wgpu.CommandEncoderRelease(enc)
 
 	project_all := !f.game || f.resort
-	if project.pipeline != nil {
+	if project.pipeline != nil && mode != .Mesh {
 		if project_all do render.project_encode(project, enc, timer)
 		else do render.reproject_encode(project, enc, timer)
 	}
@@ -368,11 +380,13 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 	// target, which a second pass lays over the window, as does the orbit
 	// camera on a surface sharper than its picture
 	color_view, depth_view := target, depth.view
-	if f.game do color_view, depth_view = art.color_view, art.depth.view
-	else if f.scaled do color_view, depth_view = vw.points.color_view, vw.points.depth.view
+	w, h := g.config.width, g.config.height
+	if f.game do color_view, depth_view, w, h = art.color_view, art.depth.view, art.w, art.h
+	else if f.scaled do color_view, depth_view, w, h = vw.points.color_view, vw.points.depth.view, vw.points.w, vw.points.h
+	if mode == .Mesh do render.mesh_encode(g, &vw.mesh, enc, color_view, w, h, timer)
 	bg := render.BACKGROUND
 	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
-		timestampWrites = render.timer_writes(timer, .Draw),
+		timestampWrites = render.timer_writes(timer, .Draw) if mode != .Mesh else nil,
 		depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{
 			view = depth_view,
 			depthLoadOp = .Clear,
@@ -382,7 +396,7 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 		colorAttachmentCount = 1,
 		colorAttachments = &wgpu.RenderPassColorAttachment{
 			view       = color_view,
-			loadOp     = .Clear,
+			loadOp     = .Clear if mode != .Mesh else .Load, // the grid over the mesh
 			storeOp    = .Store,
 			depthSlice = wgpu.DEPTH_SLICE_UNDEFINED,
 			clearValue = {f64(bg.r) / 255, f64(bg.g) / 255, f64(bg.b) / 255, 1},
@@ -392,7 +406,7 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 	if mode == .Tiles && tiles.blit != nil do render.tiles_blit(tiles, pass)
 	if input.grid do render.grid_draw(scene, pass)
 	switch mode {
-	case .Tiles:
+	case .Tiles, .Mesh:
 	case .Gaussians: render.draw_encode(draw, pass, crisp)
 	case .Points:    render.splats_draw(splats, pass)
 	case .None:

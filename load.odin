@@ -140,6 +140,21 @@ load_source :: proc(opts: Options) -> Source {
 		default_heights = {ground_y - 0.5, cpu.height_quantile(cloud, 0.95) + 1}
 	}
 	src := Source{cloud = cloud, cloud_alloc = cloud_alloc, train_full = train_full, scene = {info = info, ground_y = ground_y, default_heights = default_heights, is_ply = source_is_ply}}
+	if opts.mesh != "" {
+		t0 := time.tick_now()
+		err: string
+		if src.mesh, err = cpu.mesh_file_read(opts.mesh); err == "" && len(src.mesh.index) == 0 do err = "no triangles in it"
+		if err != "" {
+			fmt.eprintfln("%s: %s", opts.mesh, err)
+			os.exit(1)
+		}
+		fmt.printfln("mesh: %d triangles, %d corners; %.2f s", len(src.mesh.index), len(src.mesh.verts), time.duration_seconds(time.tick_since(t0)))
+		if len(src.cloud) == 0 {
+			high: f32
+			src.info.center, src.info.extent, src.ground_y, high = cpu.mesh_file_bounds(src.mesh)
+			src.default_heights = {src.ground_y - 0.5, high + 1}
+		}
+	}
 	// the view-dependent colour, to look at: training reads its own
 	if opts.path != "" && opts.train < 0 && !opts.no_sh {
 		t0 := time.tick_now()

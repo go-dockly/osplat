@@ -19,12 +19,13 @@ import "../render"
 // cloud: the splats shown, for click to remove; nil if they are not opts.path's.
 run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu.Packed_Splat, scene: Scene, opts: Options) {
 	mode := opts.draw
+	before := Draw_Mode.Tiles // what M goes back to
 	art_px := art_px_of(opts)
 
 	// Frame the cloud as sandtable's frame_camera does; with no cloud, a
 	// 10 m scene around the origin.
 	center, extent := cpu.Vec3{}, f32(10)
-	if vw.splats.count > 0 do center, extent = scene.info.center, scene.info.extent
+	if vw.splats.count > 0 || vw.mesh.tris > 0 do center, extent = scene.info.center, scene.info.extent
 	cam := cpu.orbit_frame(center, extent)
 	// --tour, T: round the cut (or the bounds), from where the camera is
 	tour := cpu.Tour_State{tour = cpu.tour_init(opts.cut, center, extent, scene.ground_y, scene.default_heights[1] - 1, opts.tour_lap, opts.tour_radius)}
@@ -181,6 +182,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		}
 		if input.tour && camera != .Orbit do fmt.println("tour: T flies the orbit camera (V)")
 		input.tour = false
+		remode := false
 		if input.sh {
 			input.sh = false
 			if vw.project.sh_degree == 0 {
@@ -196,10 +198,24 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		input.select, input.shape, input.apply, input.clear = false, false, false, false
 		input.contain, input.export = false, false
 		input.top_steps, input.bottom_steps = 0, 0
-		if input.cycle || input.switch_camera {
-			if input.cycle do mode = Draw_Mode((int(mode) + 1) % len(Draw_Mode))
+		if input.mesh {
+			input.mesh = false
+			switch {
+			case vw.mesh.tris == 0:   fmt.println("mesh: none loaded (--mesh OUT.glb)")
+			case vw.splats.count == 0: fmt.println("mesh: no splats loaded to go back to")
+			case:
+				if mode == .Mesh do mode = before
+				else do mode, before = .Mesh, mode
+				remode = true
+			}
+		}
+		if input.cycle || input.switch_camera || remode {
+			if input.cycle && vw.splats.count > 0 { // a mesh alone has one way to be drawn
+				mode = Draw_Mode((int(mode) + 1) % len(Draw_Mode))
+				if mode == .Mesh && vw.mesh.tris == 0 do mode = .Tiles
+			}
 			if input.switch_camera do camera = .Game if camera == .Orbit else .Orbit
-			input.cycle, input.switch_camera = false, false
+			input.cycle, input.switch_camera, remode = false, false, false
 			// a mode that skipped the sort, or the other camera, left no order to keep
 			sorted_view = {}
 			// the readout's half-second window would mix two modes

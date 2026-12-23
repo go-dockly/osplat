@@ -5,6 +5,7 @@ import "core:log"
 import "core:math"
 import "core:math/linalg"
 import "core:math/rand"
+import "core:strings"
 import "core:testing"
 
 @(private = "file")
@@ -371,4 +372,39 @@ tri_adam_is_adam :: proc(t: ^testing.T) {
 	g[0] = {}
 	for _ in 0 ..< 50 do tri_adam(v, m, s, g, {0.5}, n, 0.02, 0.1, 0.02)
 	testing.expect(t, v[0] == was && m[0] == mw && s[0] == sw && n[0] == 1, "photos that do not show it leave the vertex and its moments")
+}
+
+// What tri_export writes is what the viewer reads; what it did not write, or
+// not to the end, is refused and not read past.
+@(test)
+tri_glb_read_back :: proc(t: ^testing.T) {
+	mesh := Tri_Mesh{}
+	defer tri_mesh_destroy(&mesh)
+	for i in 0 ..< 256 {
+		c := f32(i) / 255
+		append(&mesh.verts, Tri_Vertex_32{pos = {f32(i) - 100, f32(i % 7), -0.3 * f32(i)}, colour = {c, 1 - c, c * c}})
+	}
+	for i in 0 ..< 85 do append(&mesh.index, [3]u32{u32(3 * i), u32(3 * i + 1), u32(255 - i)})
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	tri_glb(mesh, &b)
+	m, err := mesh_from_glb(b.buf[:])
+	defer mesh_file_destroy(&m)
+	testing.expect(t, err == "" && len(m.verts) == 256 && len(m.index) == 85, err)
+	for v, i in m.verts {
+		w := mesh.verts[i]
+		testing.expect(t, v.pos == w.pos && v.colour.a == 255)
+		for k in 0 ..< 3 do testing.expectf(t, abs(int(v.colour[k]) - int(w.colour[k] * 255 + 0.5)) == 0, "%v for %v", v.colour, w.colour * 255)
+	}
+	for x, i in m.index do testing.expect(t, x == mesh.index[i])
+	center, extent, low, high := mesh_file_bounds(m)
+	testing.expect(t, extent > 200 && extent < 256 && abs(center.x - 27.5) < 8 && low >= 0 && high <= 6)
+	for n in 0 ..< len(b.buf) do if n < 2000 || n % 97 == 0 || n == len(b.buf) - 1 {
+		short, serr := mesh_from_glb(b.buf[:n])
+		testing.expectf(t, serr != "" && short.verts == nil, "%d of %d bytes taken", n, len(b.buf))
+	}
+	last := len(b.buf) - 4
+	b.buf[last], b.buf[last + 1] = 0, 1 // corner 256 of 256
+	_, serr := mesh_from_glb(b.buf[:])
+	testing.expect(t, serr != "")
 }

@@ -6,7 +6,7 @@ package train
 // share. Three looks (soft; half way, the cap low enough to bite; nearly hard),
 // from outside with one sample a pixel and with 2 x 2, and from inside, where
 // triangles are large and many are culled: the picture, the opaque picture,
-// each triangle's weight, dL/d(every vertex) for a smooth dL/dC, one step of
+// the same drawn as the viewer draws a mesh, each triangle's weight, dL/d(every vertex) for a smooth dL/dC, one step of
 // Adam. In a third of the pixels dL/dC is as if they showed sky (--photo-sky),
 // which has another background. The depth order is the GPU's: the keys come from f32 depths, and equal
 // neighbours may swap.
@@ -21,12 +21,14 @@ import "vendor:wgpu"
 import "../check"
 import "../cpu"
 import "../../owgpu/gpu"
+import "../render"
 
 TRI_CHECK_MOST :: 20000
 TRI_CHECK_IMAGE :: 2e-3  // a channel this far off counts as off
 TRI_CHECK_OFF :: 1e-3    // the share that may be: a sample on a side is in for one, out for the other
 TRI_CHECK_GRAD :: 2e-2   // a vertex's gradient, relative to it or to a hundredth of the largest
 TRI_CHECK_GRADS :: 5e-3  // the share that may be
+TRI_CHECK_DRAWN :: 2e-2  // of the pixels, drawn as a mesh by the GPU's rasteriser
 
 @(private = "file")
 tri_check_mesh :: proc(cloud: []cpu.Packed_Splat) -> (mesh: cpu.Tri_Mesh) {
@@ -181,6 +183,9 @@ tri_check_case :: proc(g: ^gpu.Device, mesh: cpu.Tri_Mesh, cam: cpu.Project_Came
 	w_off := 0
 	for x, i in ref.weight do if abs(f64(weight[i]) - x) > TRI_CHECK_IMAGE do w_off += 1
 
+	hw_off, hw_worst := 0, 0.0
+	if S == 1 do hw_off, hw_worst = tri_check_drawn(g, mesh, cam, ref.tris, order, big, context.temp_allocator) or_return
+
 	// the gradients, position, opacity and colour apart
 	KINDS := [3][2]int{{0, 3}, {3, 4}, {4, 7}}
 	largest, diff2, ref2: [3]f64
@@ -205,14 +210,54 @@ tri_check_case :: proc(g: ^gpu.Device, mesh: cpu.Tri_Mesh, cam: cpu.Project_Came
 	// Adam's first step, from the GPU's own gradients
 	adam_worst := tri_check_adam(g, &st, mesh, verts, vg) or_return
 
-	same = culls * 1000 <= nt && pairs[2] <= st.capacity && f64(off) <= TRI_CHECK_OFF * f64(3 * px) && f64(solid_off) <= TRI_CHECK_OFF * f64(3 * px) &&
+	same = culls * 1000 <= nt && pairs[2] <= st.capacity && f64(off) <= TRI_CHECK_OFF * f64(3 * px) && f64(solid_off) <= TRI_CHECK_OFF * f64(3 * px) && f64(hw_off) <= TRI_CHECK_DRAWN * f64(px) &&
 		w_off * 200 <= nt && f64(bad) <= TRI_CHECK_GRADS * f64(max(moved, 1)) && moved > 0 && adam_worst <= 1
 	check.headline(
-		"check tri      %-8s %s  |  sigma %.2f, floor %.1f, %dx%d samples: %d triangles, %d visible (%d culled otherwise), %d pairs  |  image off %.3f%% (worst %.0e), opaque %.3f%% (%.0e)  |  weights off %d  |  gradients of %d vertices: %.3f%% off, L2 %.0e  |  adam %.2f of allowed  |  %.0f ms",
+		"check tri      %-8s %s  |  sigma %.2f, floor %.1f, %dx%d samples: %d triangles, %d visible (%d culled otherwise), %d pairs  |  image off %.3f%% (worst %.0e), opaque %.3f%% (%.0e)%s  |  weights off %d  |  gradients of %d vertices: %.3f%% off, L2 %.0e  |  adam %.2f of allowed  |  %.0f ms",
 		name, "ok" if same else "MISMATCH", look.sigma, look.floor, ss, ss, nt, args[1], culls, pairs[2], 100 * f64(off) / f64(3 * px), worst, 100 * f64(solid_off) / f64(3 * px), solid_worst,
+		fmt.tprintf(", drawn as a mesh %.3f%% (%.0e)", 100 * f64(hw_off) / f64(px), hw_worst) if S == 1 else "",
 		w_off, moved, 100 * f64(bad) / f64(max(moved, 1)), l2, adam_worst, best,
 	)
 	return same, true
+}
+
+// The viewer's draw (render/mesh.odin) of what cpu.tri_opaque draws: the pixels
+// further off than its 8 bits. Its rasteriser puts corners on a grid of a 256th
+// of a pixel, so where a side passes that near a pixel's middle they differ.
+@(private = "file")
+tri_check_drawn :: proc(g: ^gpu.Device, mesh: cpu.Tri_Mesh, cam: cpu.Project_Camera, tris: []cpu.Tri_Screen, order: []u32, big: cpu.Tri_Camera, allocator := context.allocator) -> (off: int, worst: f64, ok: bool) {
+	verts := make([]cpu.Mesh_Vertex, len(mesh.verts), allocator)
+	for &v, i in verts {
+		c := mesh.verts[i].colour
+		v = {mesh.verts[i].pos, {u8(clamp(c.r, 0, 1) * 255 + 0.5), u8(clamp(c.g, 0, 1) * 255 + 0.5), u8(clamp(c.b, 0, 1) * 255 + 0.5), 255}}
+	}
+	index := make([dynamic][3]u32, allocator)
+	for t, i in tris do if t.visible do append(&index, mesh.index[i])
+	vp := cam.proj * cam.view
+	uniforms := wgpu.DeviceCreateBuffer(g.device, &{label = "mesh check", usage = {.Uniform, .CopyDst}, size = size_of(vp)})
+	defer gpu.release_buffer(uniforms)
+	wgpu.QueueWriteBuffer(g.queue, uniforms, 0, &vp, size_of(vp))
+	m := render.mesh_init(g, verts, index[:], uniforms, 1) or_return
+	defer render.mesh_destroy(&m)
+	w, h := u32(big.w), u32(big.h)
+	picture := wgpu.DeviceCreateTexture(g.device, &{
+		label = "mesh check", usage = {.RenderAttachment, .CopySrc}, dimension = ._2D, size = {w, h, 1}, format = g.config.format, mipLevelCount = 1, sampleCount = 1,
+	})
+	defer wgpu.TextureRelease(picture)
+	view := wgpu.TextureCreateView(picture, nil)
+	defer wgpu.TextureViewRelease(view)
+	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+	render.mesh_encode(g, &m, enc, view, w, h)
+	gpu.submit_wait(g, enc)
+	got := gpu.read_texture(g, picture, w, h, allocator) or_return
+	bg := render.BACKGROUND
+	for want, i in cpu.tri_opaque(tris, order, big.w, big.h, {f64(bg.r), f64(bg.g), f64(bg.b)} / 255, allocator) {
+		d: f64
+		for c in 0 ..< 3 do d = max(d, abs(f64(got[i][c]) / 255 - want[c]))
+		worst = max(worst, d)
+		off += int(d > 1.6 / 255)
+	}
+	return off, worst, true
 }
 
 // The worst of a parameter's change against cpu.tri_adam's, over what f32 allows.

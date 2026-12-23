@@ -117,6 +117,11 @@ window_title :: proc(g: ^gpu.Device, vw: ^Viewer, fs: ^Frame_Stats, mode: Draw_M
 	cam_part := fmt.tprintf("orbit SH %d", vw.project.sh_degree) if vw.project.sh_on else "orbit"
 	if camera == .Game do cam_part = fmt.tprintf("game az %.0f h %.3g, %dx%d px%s", game.azimuth, game.view_height, i32(art_px.x), i32(art_px.y), cut_editor_status(ed))
 	cam_part = fmt.tprintf("%s%s%s", cam_part, eraser_status(er), spotter_status(spotter))
+	if mode == .Mesh do return fmt.ctprintf(
+		"osplat  %.0f fps  %.2f ms  p95 %.2f  |  %s  mesh  |  gpu ms: %s  |  %.2f M triangles, %d samples a pixel  |  %dx%d %v  %v  |  %d errors",
+		s.mean_fps, s.mean_ms, s.p95_ms, cam_part, strings.join(gpu_parts[:], "  ", context.temp_allocator), f64(vw.mesh.tris) / 1e6, vw.mesh.samples,
+		g.config.width, g.config.height, g.config.presentMode, g.backend, gpu.errors,
+	)
 	return fmt.ctprintf(
 		"osplat  %.0f fps  %.2f ms  p95 %.2f  |  %s  %v%s  |  gpu ms: %s  |  %.1f M pairs  |  %.2f of %.2f M %s  |  %dx%d %v  %v  |  %d errors",
 		s.mean_fps, s.mean_ms, s.p95_ms, cam_part, mode, " crisp" if input.crisp && mode == .Gaussians else "", strings.join(gpu_parts[:], "  ", context.temp_allocator),
@@ -138,7 +143,8 @@ print_summary :: proc(g: ^gpu.Device, vw: ^Viewer, fs: ^Frame_Stats, sw: ^Sweep,
 	if vw.timer.queries != nil {
 		variant_part := ""
 		if mode == .Tiles do variant_part = fmt.tprintf(" (%s, %s binning)", render.RASTER_SHAPES[vw.tiles.variant].name, "folded" if vw.tiles.bin == .Folded else "count")
-		fmt.printfln("gpu: %v%s%s at the end, %.2f M visible, %.2f M tile pairs", mode, " crisp" if input.crisp && mode == .Gaussians else "", variant_part, f64(vw.timer.visible) / 1e6, f64(vw.timer.pairs) / 1e6)
+		if mode == .Mesh do fmt.printfln("gpu: mesh at the end, %.2f M triangles, %d samples a pixel", f64(vw.mesh.tris) / 1e6, vw.mesh.samples)
+		else do fmt.printfln("gpu: %v%s%s at the end, %.2f M visible, %.2f M tile pairs", mode, " crisp" if input.crisp && mode == .Gaussians else "", variant_part, f64(vw.timer.visible) / 1e6, f64(vw.timer.pairs) / 1e6)
 		for which in render.Timed {
 			a := cpu.summarize(vw.timer.all[which][:])
 			if a.frames == 0 && vw.timer.invalid[which] == 0 do continue

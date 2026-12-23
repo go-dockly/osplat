@@ -134,6 +134,7 @@ main :: proc() {
 	}
 	delete(src.sh)
 	src.sh = nil
+	cpu.mesh_file_destroy(&src.mesh)
 	// the GPU has its copy; ours is for click to remove. What was just trained
 	// is not what is in the file, so there is nothing to remove it from
 	defer delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud)

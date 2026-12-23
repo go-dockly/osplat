@@ -76,4 +76,13 @@ From splats windows, cornices & drainpipes are sharp where they were smears; PSN
 
 The changes: steps only in photos that show a vertex, any colour behind, a gentle prune, each triangle solid or gone. They came from a flight of 490 photos whose first prune took 1.4 of 1.5 M triangles & left the drive empty.
 
-A step takes about as long as a splat step. What a mesh saves is the drawing afterwards.
+That flight again, 1920 x 1080, 15,000 steps on an M4 Pro, 85 photos held out:
+
+| | Opaque | Brightness fitted | Triangles | Time |
+|---|---|---|---|---|
+| From 3 M of its 10 M splats | 15.9 dB, 0.458 | 18.2 dB | 1.7 M | 26 min |
+| From 6 M | 15.8 dB, 0.457 | 18.1 dB | 2.9 M | 31 min |
+
+Twice the triangles are better while soft (0.526 for 0.499 at step 5,000) & no better solid: what costs most is turning solid.
+
+A step takes about as long as a splat step. What a mesh saves is the drawing afterwards: `./osplat --mesh OUT.glb SCENE.ply` shows both ([commands](commands.md)).

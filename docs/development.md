@@ -22,7 +22,7 @@ Each folder is one Odin package; a package imports only the ones below it in thi
 | `ui/` | what the interface shows & may be asked, without a toolkit |
 | `workflow/` | `osplat make`: the steps from a video, each its own process; a process run beside a window |
 | `train/` | training on the GPU: blend, projection, step, loss & Adam, SH, Brush's refine, repair, photos, the sensitivity score, export |
-| `render/` | the viewer's passes: splats, grid, draw, project, sort, scan, tiles, the game camera's target, the GPU timer |
+| `render/` | the viewer's passes: splats, mesh, grid, draw, project, sort, scan, tiles, the game camera's target, the GPU timer |
 | `../owgpu/` | `gpu/`: the device & surface, and the buffer helpers every pass uses; `draw/mesh.odin`: the interface's triangles over the frame |
 | `progress/` | the lines that say how far a run is |
 | `check/` | `--check`'s output: detail lines, headlines, the summary |

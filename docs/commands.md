@@ -21,6 +21,9 @@ It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandta
 | Task | Command |
 |---|---|
 | Screen saver round a cut | `./osplat --tour --cut "…" FILE` (`--tour-lap S`, default 36 s) |
+| Look at a mesh of triangles | `./osplat OUT.glb` |
+| Splats & mesh from one camera (`M` switches) | `./osplat --mesh OUT.glb FILE` |
+| Time either on the same way round | `./osplat --mesh OUT.glb --draw mesh --tour --seconds 20 FILE`, then `--draw tiles` |
 | Time the game cam | `./osplat --camera game --view X,Y,Z,AZ,H --seconds 15 FILE` |
 | Prune to share that shows most | `./osplat --keep 0.5 --export out.spz FILE` |
 | Prune, then repair by training | `./osplat --keep 0.35 --train 3000 --view $V --export repaired.spz FILE` |
@@ -50,7 +53,8 @@ It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandta
 | `T` | tour on/off (orbit cam) |
 | `H` | view-dependent colour (SH) on/off |
 | `V` | orbit or game cam |
-| `P` | draw mode: tiles, Gaussians, points, none |
+| `P` | draw mode: tiles, Gaussians, points, none, mesh |
+| `M` | the triangles of `--mesh`, or back to the splats |
 | `C`, `G`, `R` | crisp, grid, reset |
 | `F1` | hides the interface, in a build with [one](gui.md) |
 | `E` | click to remove, below on/off (orbit cam) |

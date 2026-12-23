@@ -70,7 +70,10 @@ usage :: proc() {
                  tiles, view, all; colmap (with --colmap, needs no cloud); a failing check prints its details
                  and the exit code is 1
   --verbose      every check's detail lines, and the set-up lines --check leaves out
-  --draw MODE    tiles (default), gaussians, points or none: what is drawn of the splats
+  --draw MODE    tiles (default), gaussians, points or none: what is drawn of the splats; mesh: --mesh's triangles
+  --mesh OUT.glb  triangles that --recipe triangles wrote, loaded beside the splats for comparison: M switches between
+                 the two. OUT.glb in place of FILE shows it alone
+  --mesh-samples N  a pixel, 1 or 4 (default)
   --crisp        start in sandtable's crisp mode (opaque ellipses, depth tested)
   --footprint F  the viewer's splat size: sandtable (default: 3σ, 0.5 to 1024 px, as the game draws) or
                  brush (where alpha falls to 1/255, no cap: as Brush and training draw); --check view and
@@ -252,9 +255,16 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			case "tiles":     o.draw = .Tiles
 			case "gaussians": o.draw = .Gaussians
 			case "points":    o.draw = .Points
+			case "mesh":      o.draw = .Mesh
 			case "none":      o.draw = .None
 			case:             return o, false
 			}
+		case "--mesh":
+			o.mesh = next(args, &i) or_return
+		case "--mesh-samples":
+			v := next(args, &i) or_return
+			o.mesh_samples = strconv.parse_int(v) or_return
+			if o.mesh_samples != 1 && o.mesh_samples != 4 do return o, false // what every WebGPU device has
 		case "--size":
 			v := next(args, &i) or_return
 			parts := strings.split(v, "x", context.temp_allocator)
@@ -538,6 +548,28 @@ resolve_triangles :: proc(o: ^Options) -> bool {
 // the defaults that depend on other flags; false if the flags cannot run.
 resolve_options :: proc(o: ^Options) -> bool {
 	photo_training := is_photo_training(o^)
+	if strings.has_suffix(strings.to_lower(o.path, context.temp_allocator), ".glb") && o.mesh == "" && !(o.recipe_set && o.recipe == .Triangles) {
+		o.mesh, o.path = o.path, ""
+	}
+	if o.mesh == "" && (o.draw == .Mesh || o.mesh_samples > 0) {
+		fmt.eprintln("mesh: --draw mesh and --mesh-samples go with a mesh: OUT.glb, or SCENE.ply --mesh OUT.glb")
+		return false
+	}
+	if o.mesh != "" {
+		if o.train >= 0 || o.export != "" || o.check != {} || o.colmap != "" {
+			fmt.eprintln("mesh: a .glb is only looked at: not with --train, --export, --colmap or --check")
+			return false
+		}
+		if o.path == "" {
+			if o.cut.kind != .None || o.crop != nil || cpu.clean_active(o.clean) || o.keep < 1 || o.sky != "" || o.photos != "" || o.sweep > 0 || o.stats || (o.draw != .Tiles && o.draw != .Mesh) {
+				fmt.eprintln("mesh: with a .glb alone there are no splats to cut, clean, sweep or draw: give SCENE.ply --mesh OUT.glb")
+				return false
+			}
+			o.draw = .Mesh
+			o.no_gui = true // its panel is about splats
+		}
+		if o.mesh_samples == 0 do o.mesh_samples = 4
+	}
 	if (o.tour_lap > 0 || o.tour_radius > 0) && !o.tour {
 		fmt.eprintln("tour: --tour-lap and --tour-radius go with --tour")
 		return false
@@ -547,7 +579,7 @@ resolve_options :: proc(o: ^Options) -> bool {
 			fmt.eprintln("tour: --tour flies the orbit camera, not --camera game")
 			return false
 		}
-		o.vsync = true // a screen saver: no tearing, no fan at full tilt
+		if o.seconds == 0 do o.vsync = true // a screen saver: no tearing, no fan at full tilt; timed, as fast as it goes
 	}
 	o.gui = viewer.GUI && !o.no_gui && o.check == {} && o.train < 0 && o.seconds == 0 && o.sweep == 0
 	if o.gui do o.vsync = true // as many frames as are seen

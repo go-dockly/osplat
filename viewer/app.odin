@@ -100,7 +100,7 @@ app_destroy :: proc() {
 // Nothing moves on screen but the interface: wait for events, and leave the
 // GPU to the training.
 app_idle :: proc(vw: ^Viewer) -> bool {
-	return app.on && vw.splats.count == 0
+	return app.on && vw.splats.count == 0 && vw.mesh.tris == 0
 }
 
 app_has_mouse :: proc() -> bool {
@@ -256,7 +256,7 @@ app_chosen :: proc(path: string) {
 	path := strings.trim_right(path, "/") if len(path) > 1 else path
 	app_say("")
 	switch strings.to_lower(filepath.ext(path), context.temp_allocator) {
-	case ".ply", ".spz":
+	case ".ply", ".spz", ".glb":
 		app_open(path, {}, leave = !app.making.running)
 		return
 	}
