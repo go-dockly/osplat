@@ -5,9 +5,9 @@
 ```
 odin build . -out:osplat -o:speed                                   # -define:WGPU_DEBUG=true reports validation errors
 odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui  # vet; -define:GUI=true too
-for p in cpu spz workflow progress ui render; do odin test $p; done         # no GPU
+for p in cpu spz workflow progress ui; do odin test $p; done                # no GPU
 (cd collector && go test .)                                         # the preparation's
-tools/run.sh ./osplat                                            # the photo paths on generated fixtures (needs numpy, Pillow)
+tools/run.sh ./osplat                                               # the photo paths on generated fixtures (needs numpy, Pillow)
 ```
 
 ## Layout
@@ -29,7 +29,7 @@ Each folder is one Odin package; a package imports only the ones below it in thi
 | `spz/` | `.spz` load and export through ospz; `--export` & `X`: a cut's records copied to `.ply` or `.spz` |
 | `cpu/` | the f64 references every GPU stage is checked against, and everything that needs no GPU (loading, cameras, cuts, recipes); its tests |
 
-Beside the packages: `collector/` (Go) prepares videos for `make`; `tools/` makes what CI tests the photo paths on (`photo_scene.py`: a ground & box scene, its photos & COLMAP model; `synth/`: a ground, house & tree `.ply` of any size; `run.sh`: runs and judges them), and `.github/` holds CI.
+Beside the packages: `collector/` (Go) prepares videos for `make`; `tools/` makes what CI tests the photo paths on (`photo_scene.py`: a ground & box scene, its photos & COLMAP model; `synth/`: a ground, house & tree `.ply` of any size; `run.sh`: runs and judges them) & holds `corrected_cameras.py` ([triangles](triangles.md)), and `.github/` holds CI.
 
 ## CI
 

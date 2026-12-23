@@ -12,7 +12,7 @@ They start from a trained scene of splats, here `make`'s. `--from-points` in its
 | Flag | |
 |---|---|
 | `--export OUT.glb` | glTF, y up, a colour a vertex, unlit, both sides drawn. `OUT.ply`: the same as a mesh in COLMAP's frame, as osplat's other `.ply` |
-| `SCENE.ply` | the splats to start from, base colour only: with SH, take the baked file. The cameras must be those it was trained with: after `--photo-poses` the corrected ones |
+| `SCENE.ply` | the splats to start from, base colour only: with SH, take the baked file. The cameras must be those it was trained with: after `--photo-poses` the corrected ones, which `tools/corrected_cameras.py` puts into a copy of the model |
 | `--max-splats N` | the most triangles, default 3000000; of a scene with more splats, those that cover most |
 | `--tri-samples N` | N x N samples a pixel by the end: 1, 2 (default), 4. Draw the mesh with as much anti-aliasing as it was trained with |
 | `--photo-renders DIR` | the held-out photos, each beside what an engine draws |

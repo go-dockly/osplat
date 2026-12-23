@@ -1,4 +1,4 @@
-# python3 corrected_cameras.py SCENE_images.txt MODEL/sparse/0/images.txt
+# python3 tools/corrected_cameras.py SCENE_images.txt MODEL/sparse/0/images.txt
 # Puts the cameras that --photo-poses corrected into a copy of COLMAP's model.
 # A corrected photo's list of seen points goes: it is COLMAP's evidence for the
 # old camera, and osplat would leave out photos that moved far from it. A photo

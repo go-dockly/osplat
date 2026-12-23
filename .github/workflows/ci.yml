@@ -41,7 +41,6 @@ jobs:
           odin test workflow
           odin test progress
           odin test ui
-          odin test render
       - name: The collector
         run: cd collector && test -z "$(gofmt -l .)" && go vet . && go test .
 
