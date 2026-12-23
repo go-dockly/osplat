@@ -250,7 +250,7 @@ tri_forward :: proc(tris: []Tri_Screen, order: []u32, w, h: int, look: Tri_Look,
 			if T < BLEND_T_STOP do break
 		}
 		image[y * w + x] = c + T * look.background
-		pixels[y * w + x] = {i32(last), T}
+		pixels[y * w + x] = {last = i32(last), T = T}
 	}
 	return
 }

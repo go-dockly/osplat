@@ -56,7 +56,7 @@ struct Splat {
 	opacity: f32,
 	radius: f32,
 	conic: vec4<f32>,  // a, b, c, -
-	colour: vec4<f32>, // r, g, b, -
+	colour: vec4<f32>, // r, g, b, and training's projection: the depth along the view
 }
 
 struct Train_Params {
@@ -65,8 +65,8 @@ struct Train_Params {
 	n: u32,                 // slots
 	background: vec4<f32>,  // rgb, and alpha_max in w
 	refine_on: u32,         // 0062: add Brush's refine weight per fragment into refine_step
-	_r0: u32,
-	_r1: u32,
+	solid: f32,             // --photo-solid: a pixel's price for light stopped off its surface; 0: none
+	solid_soft: f32,        // what counts as off it, in shares of the depth
 	_r2: u32,
 	sky: vec4<f32>,         // the background of the pixels whose dl_dc.w is 1 (--photo-sky)
 }
@@ -76,7 +76,7 @@ struct Train_Params {
 @group(0) @binding(2) var<storage, read_write> splats: array<Splat>;
 @group(0) @binding(3) var<storage, read> pair_vals: array<u32>;   // sorted by tile, far to near in each
 @group(0) @binding(4) var<storage, read> ranges: array<u32>;
-@group(0) @binding(5) var<storage, read_write> pixels: array<vec2<u32>>; // last pair index (the range's end: none), T bits
+@group(0) @binding(5) var<storage, read_write> pixels: array<vec2<u32>>; // last pair index (the range's end: none), the depth's bits where T falls under a half (0: nowhere)
 @group(0) @binding(6) var<storage, read_write> image: array<vec4<f32>>;  // rgb with the background, T
 @group(0) @binding(7) var<storage, read> dl_dc: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read_write> grads: array<atomic<f32>>; // 9 per slot
@@ -98,6 +98,7 @@ fn from_projected(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
 	splats[i] = s;
 }
 
+// cpu.blend_fragment
 // cpu.blend_fragment
 struct Fragment {
 	alpha: f32,
@@ -159,6 +160,7 @@ fn forward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocati
 	var c = vec3<f32>(0.0);
 	var T = 1.0;
 	var last = end; // none
+	var surface = 0.0;
 	var done = !inside;
 	if (done) { atomicAdd(&done_count, 1u); }
 	// the list is far to near; walk it from the end
@@ -180,7 +182,9 @@ fn forward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocati
 				let f = fragment(s, pc);
 				if (!f.ok) { continue; }
 				c += T * f.alpha * s.colour.rgb;
+				let before = T;
 				T *= 1.0 - f.alpha;
+				if (before >= 0.5 && T < 0.5) { surface = s.colour.w; }
 				last = hi - 1u - k;
 				drawn[b_slot[k]] = 1u; // Brush's visible (rasterize.rs): it drew
 				if (T < 1e-4) {
@@ -198,7 +202,7 @@ fn forward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocati
 	if (inside) {
 		let i = py * u32(TP.screen.x) + px;
 		image[i] = vec4<f32>(c + T * TP.background.rgb, T);
-		pixels[i] = vec2<u32>(last, bitcast<u32>(T));
+		pixels[i] = vec2<u32>(last, bitcast<u32>(surface));
 	}
 }
 
@@ -213,11 +217,16 @@ fn backward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocat
 	var T = 0.0;
 	var g = vec3<f32>(0.0);
 	var acc = TP.background.rgb; // the colour behind, unoccluded
+	var surface = 0.0;
+	var solid = 0.0;
+	var acc_off = 1.0; // how far off the surface what is behind is: the background, all the way
 	if (inside) {
 		let i = py * u32(TP.screen.x) + px;
 		let pr = pixels[i];
 		mine = pr.x;
-		T = bitcast<f32>(pr.y);
+		T = image[i].w;
+		surface = bitcast<f32>(pr.y);
+		if (surface > 0.0 && dl_dc[i].w == 0.0) { solid = TP.solid; }
 		g = dl_dc[i].rgb;
 		if (dl_dc[i].w > 0.5) { acc = TP.sky.rgb; }
 	}
@@ -257,9 +266,16 @@ fn backward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocat
 			atomicAdd(&grads[at + 7u], gc.z);
 			let dl_dalpha = T * dot(s.colour.rgb - acc, g);
 			acc = f.alpha * s.colour.rgb + (1.0 - f.alpha) * acc;
+			var solid_da = 0.0;
+			if (solid > 0.0) {
+				let d = (s.colour.w - surface) / (TP.solid_soft * surface);
+				let off = d * d / (1.0 + d * d);
+				solid_da = solid * T * (off - acc_off);
+				acc_off = f.alpha * off + (1.0 - f.alpha) * acc_off;
+			}
 			if (f.clamped) { continue; }
-			atomicAdd(&grads[at + 8u], dl_dalpha * f.g);
-			let dp = dl_dalpha * f.alpha; // dL/dpower
+			atomicAdd(&grads[at + 8u], (dl_dalpha + solid_da) * f.g);
+			let dp = (dl_dalpha + solid_da) * f.alpha; // dL/dpower
 			atomicAdd(&grads[at + 2u], dp * -0.5 * f.dx * f.dx);
 			atomicAdd(&grads[at + 3u], dp * -f.dx * f.dy);
 			atomicAdd(&grads[at + 4u], dp * -0.5 * f.dy * f.dy);
@@ -269,7 +285,7 @@ fn backward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocat
 			atomicAdd(&grads[at + 1u], dp * dp_ddy);  // dy = centre.y - py
 			if (TP.refine_on != 0u) {
 				// cpu.brush_refine_weight: |dL/dcentre * (w, h)| / the pixel's alpha
-				let dc = vec2<f32>(dp * -dp_ddx, dp * dp_ddy) * TP.screen;
+				let dc = dl_dalpha * f.alpha * vec2<f32>(-dp_ddx, dp_ddy) * TP.screen; // the photo's part: surfaces do not ask for more splats
 				atomicAdd(&refine_step[b_slot[k]], length(dc) / a_final);
 			}
 		}
@@ -284,7 +300,9 @@ Blend_Params :: struct {
 	n:          u32,
 	background: [4]f32, // alpha_max in w
 	refine_on:  u32,
-	_r:         [3]u32,
+	solid:      f32,    // --photo-solid, a pixel's
+	solid_soft: f32,
+	_r:         u32,
 	sky:        [4]f32, // the background where dl_dc's w is 1 (--photo-sky)
 }
 #assert(size_of(Blend_Params) == 64)
@@ -305,6 +323,7 @@ Blend :: struct {
 	refine_step: wgpu.Buffer, // 0062: per slot, Brush's refine weight of the step (when refine_on)
 	drawn:     wgpu.Buffer, // per slot, u32: 1 if the forward blended a fragment of it (Brush's visible)
 	refine_on: bool,
+	solid:     f32,  // --photo-solid: the price, the picture's; 0: none
 	module:    wgpu.ShaderModule,
 	from_projected, forward, backward: wgpu.ComputePipeline,
 	bgl:       wgpu.BindGroupLayout,
@@ -399,6 +418,7 @@ blend_set :: proc(g: ^gpu.Device, tb: ^Blend, background: [3]f32, alpha_max: f32
 		screen = {f32(tb.w), f32(tb.h)}, tiles_x = tb.tiles_x, n = tb.n,
 		background = {background.r, background.g, background.b, alpha_max},
 		refine_on = 1 if tb.refine_on else 0,
+		solid = tb.solid / f32(tb.w * tb.h), solid_soft = cpu.SOLID_SOFT,
 		sky = {sky.r, sky.g, sky.b, 0},
 	}
 	wgpu.QueueWriteBuffer(g.queue, tb.params, 0, &params, size_of(params))

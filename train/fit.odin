@@ -41,7 +41,7 @@ package train
 // only way to a small loss is to let it through: splats fade there, which a
 // fixed colour would only teach them to take on. The exposure is neither
 // fitted nor used in either. dL/dC's w tells the blend's backward pass which
-// background a pixel had.
+// background a pixel had: 0 the photo's, 1 the sky's, -1 its edge.
 //
 // Train_Adam: Adam per parameter (cpu.adam_step), one thread per splat over
 // its 16 floats (the pads have rate 0), the bias corrections from the CPU.
@@ -266,7 +266,7 @@ fn grad(@builtin(global_invocation_id) gid: vec3<u32>) {
 	let y = want(p);
 	let k = kind(p);
 	if (k == 1u) {
-		dl_dc[p] = vec4<f32>(0.0);
+		dl_dc[p] = vec4<f32>(0.0, 0.0, 0.0, -1.0); // w: 0 the photo's, 1 sky, -1 its edge
 		return;
 	}
 	var dl = bm + 2.0 * x * bxx + y * bxy + (1.0 - P.lambda) * P.inv_n * sign(x - y);
@@ -1674,7 +1674,7 @@ fit_check_exposure :: proc(fc: ^Fit_Check, masked: bool) -> bool {
 		// where the exposed colour meets the target within f32's rounding, L1's
 		// sign may differ between the GPU's f32 and the CPU's f64: left out
 		flags := 0
-		for i in 0 ..< fc.px do if edl[i].a != (1 if ety[i].a == 0 else 0) do flags += 1
+		for i in 0 ..< fc.px do if edl[i].a != (1 if ety[i].a == 0 else -1 if ety[i].a == 0.5 else 0) do flags += 1
 		for i in 0 ..< fc.px do for c in 0 ..< 3 {
 			if ety[i].a != 0.5 && abs(x64[i][c] - y64[i][c]) < FIT_EXPOSURE_KINK {
 				exp_kinks += 1

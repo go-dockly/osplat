@@ -102,9 +102,9 @@ resume_fingerprint :: proc(run: ^Photo_Run) -> string {
 	sky: u64 // and which sky: masks painted over are another
 	for v in run.sky do sky = sky * 1099511628211 + hash.fnv64a(v.mask)
 	return fmt.tprintf(
-		"steps=%d recipe=%v densify=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v from %d poses=%v held=%x sky=%x bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
+		"steps=%d recipe=%v densify=%v cap=%d live0=%d train=%d sh=%d colmap=%s size=%dx%d images=%d cut=%v lr=%g exposure=%v from %d poses=%v solid=%v held=%x sky=%x bake=%s opacity_reg=%g noise_lr=%g min_scale=%g all_photos=%v capture=%s",
 		o.steps, o.recipe, run.mcmc, run.n, len(run.splats), run.n_train, o.sh_degree, o.colmap_dir, run.w, run.h, len(run.m.images),
-		o.cut, o.lr_scale, o.exposure, o.exposure_from if o.exposure else 0, o.poses, held, sky, o.bake_path, o.opacity_reg, o.noise_lr, o.min_scale_factor, o.all_photos, o.capture,
+		o.cut, o.lr_scale, o.exposure, o.exposure_from if o.exposure else 0, o.poses, o.solid, held, sky, o.bake_path, o.opacity_reg, o.noise_lr, o.min_scale_factor, o.all_photos, o.capture,
 	)
 }
 

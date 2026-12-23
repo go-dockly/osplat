@@ -41,7 +41,7 @@ train_depth_key :: proc(s: Train_Splat, cam: Project_Camera) -> u32 {
 	return depth_key(-v.z, cam.near, cam.far)
 }
 
-train_step :: proc(splats: []Train_Splat, cam: Project_Camera, background: [3]f64, alpha_max: f64, dL_dC: [][3]f64, keys: []u32 = nil, allocator := context.allocator) -> (st: Train_Step) {
+train_step :: proc(splats: []Train_Splat, cam: Project_Camera, background: [3]f64, alpha_max: f64, dL_dC: [][3]f64, keys: []u32 = nil, allocator := context.allocator, solid: f64 = 0) -> (st: Train_Step) {
 	context.allocator = allocator
 	n := len(splats)
 	w, h := int(cam.screen.x), int(cam.screen.y)
@@ -68,7 +68,7 @@ train_step :: proc(splats: []Train_Splat, cam: Project_Camera, background: [3]f6
 	st.image, st.pixels = blend_forward(st.blend, st.order, w, h, background, alpha_max, drawn = st.drawn)
 	st.blend_grads = make([]Blend_Grad, n)
 	st.refine = make([]f64, n)
-	blend_backward(st.blend, st.order, w, h, background, alpha_max, st.pixels, dL_dC, st.blend_grads, st.refine)
+	blend_backward(st.blend, st.order, w, h, background, alpha_max, st.pixels, dL_dC, st.blend_grads, st.refine, solid)
 	st.extent = make([]f64, n)
 	for i in st.order do st.extent[i] = brush_screen_extent(st.blend[i], w, h)
 	st.grads = make([]Train_Grad, n)

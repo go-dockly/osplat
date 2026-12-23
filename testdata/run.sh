@@ -116,7 +116,7 @@ grep -q "lod 1/1" "$work/brush_cut.resumed.log" && pass "brush: the LOD cut ran 
 echo "== from COLMAP's points with per-photo exposure, photos held out by a list"
 printf 'frame_03.jpg\nframe_04.jpg\nframe_05.jpg\n' > "$work/held.txt"
 printf 'frame_03.jpg\nframe_04.jpg\nframe_06.jpg\n' > "$work/held_other.txt"
-exposed() { "$bin" --colmap "$D" --from-points --max-splats 50000 --train 90 --save-every 30 --photo-exposure --photo-exposure-from 40 --photo-poses --export "$work/exposed.ply" "$@"; }
+exposed() { "$bin" --colmap "$D" --from-points --max-splats 50000 --train 90 --save-every 30 --photo-exposure --photo-exposure-from 40 --photo-poses --photo-solid --export "$work/exposed.ply" "$@"; }
 run_until_saved "$work/exposed.log" 60 exposed --hold-out "$work/held.txt" || fail "exposure: never saved step 60 (see $work/exposed.log)"
 pkill -9 -f "$work/exposed.ply" 2> /dev/null
 grep -q "12 to train, 3 held out: those in" "$work/exposed.log" && pass "hold-out: the three listed, and frame_09 left out" || fail "hold-out: not the three listed (see $work/exposed.log)"

@@ -279,6 +279,7 @@ Photo_Train_Options :: struct {
 	lr_scale:         f64,         // every Adam rate times this; 1: as trained
 	exposure:         bool,        // --photo-exposure: a gain and offset per photo
 	exposure_from:    int,         // --photo-exposure-from: after this many steps
+	solid:            f64,         // --photo-solid: its price (cpu/blend.odin); 0: none
 	poses:            bool,        // --photo-poses: each photo's camera corrected (cpu/pose.odin)
 	hold_out:         cpu.Hold_Out, // --hold-out, --hold-out-video
 	sky:              bool,        // --photo-sky: open sky is kept empty (train/sky.odin)
@@ -881,8 +882,10 @@ photo_run_target :: proc(run: ^Photo_Run, i: int) {
 @(private = "file")
 photo_run_background :: proc(run: ^Photo_Run) {
 	bg := cpu.brush_background(run.bg_gen) if run.brush else run.bg
+	run.st.tb.solid = f32(run.o.solid)
+	defer run.st.tb.solid = 0 // the scores' passes have none
 	if run.sky == nil {
-		if run.brush do blend_set(run.g, &run.st.tb, bg, cpu.ALPHA_MAX_TRAIN)
+		if run.brush || run.o.solid > 0 do blend_set(run.g, &run.st.tb, bg, cpu.ALPHA_MAX_TRAIN)
 		return
 	}
 	sky: [3]f32

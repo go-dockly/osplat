@@ -24,6 +24,8 @@ Options :: struct {
 	photo_lr:      f64,      // --photo-lr: every Adam rate of training on photos times this (default 1)
 	photo_exposure: bool,    // --photo-exposure: per-photo gain and offset in training on photos
 	photo_poses:   bool,     // --photo-poses: training corrects each photo's camera (cpu/pose.odin)
+	photo_solid:   bool,     // --photo-solid: light stopped off a line of sight's surface has a price (cpu/blend.odin)
+	photo_solid_price: f64,  // --photo-solid-price F; 0: cpu.SOLID_PRICE
 	photo_sky:     bool,     // --photo-sky: training keeps the photos' open sky empty (train/sky.odin)
 	photo_exposure_from: int, // --photo-exposure-from: after this many steps
 	hold_out:      cpu.Hold_Out, // --hold-out, --hold-out-video: these photos, not every 8th
@@ -117,6 +119,11 @@ usage :: proc() {
                  the splats carry the photos' mean brightness, not each photo's own
   --photo-poses  training on photos: each photo's camera is corrected a little while the splats train;
                  COLMAP's are good to about a pixel, & that pixel blurs tiles & bricks
+  --photo-solid  training on photos: walls & roofs become solid. Without it a wall may let part of the light
+                 through & what stands behind it make up the colour, which is right only from where the photos
+                 were taken
+  --photo-solid-price F  how much light stopped off the surface costs (default 0.05): more is more solid,
+                 & finer things suffer
   --photo-sky    no splats where the photos show open sky (found as by osplat sky): haze over a roof is
                  often sky that training has built out of splats
   --photo-exposure-from N  only after N steps, once the render has the photos' brightness; default 0:
@@ -372,6 +379,12 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.photo_exposure = true
 		case "--photo-poses":
 			o.photo_poses = true
+		case "--photo-solid":
+			o.photo_solid = true
+		case "--photo-solid-price":
+			v := next(args, &i) or_return
+			o.photo_solid_price = strconv.parse_f64(v) or_return
+			if !(o.photo_solid_price > 0) do return o, false
 		case "--photo-sky":
 			o.photo_sky = true
 		case "--photo-exposure-from":
@@ -496,8 +509,8 @@ resolve_triangles :: proc(o: ^Options) -> bool {
 		fmt.eprintln("triangles: --recipe triangles writes a mesh: --export OUT.glb (or OUT.ply)")
 		return false
 	}
-	if o.sh_degree > 0 || o.bake || o.bake_repair > 0 || o.lod.levels > 0 || o.lod.splats > 0 || o.resume || o.save_every > 0 || o.min_scale >= 0 || o.photo_lr > 0 || o.photo_exposure_from > 0 || o.photo_poses || o.photo_bake_sh || o.cut.kind != .None {
-		fmt.eprintln("triangles: not with --recipe triangles (yet): --sh-degree, --bake, --lod-*, --resume, --save-every, --min-scale-factor, --photo-lr, --photo-exposure-from, --photo-poses, --cut")
+	if o.sh_degree > 0 || o.bake || o.bake_repair > 0 || o.lod.levels > 0 || o.lod.splats > 0 || o.resume || o.save_every > 0 || o.min_scale >= 0 || o.photo_lr > 0 || o.photo_exposure_from > 0 || o.photo_poses || o.photo_solid || o.photo_bake_sh || o.cut.kind != .None {
+		fmt.eprintln("triangles: not with --recipe triangles (yet): --sh-degree, --bake, --lod-*, --resume, --save-every, --min-scale-factor, --photo-lr, --photo-exposure-from, --photo-poses, --photo-solid, --cut")
 		return false
 	}
 	if o.tri_samples == 0 do o.tri_samples = 2
@@ -535,6 +548,14 @@ resolve_options :: proc(o: ^Options) -> bool {
 	}
 	if o.photo_sky && (o.colmap == "" || o.train <= 0 || o.check != {}) {
 		fmt.eprintln("photos: --photo-sky goes with --colmap DIR and --train N; --sky DIR clears the sky of a finished file")
+		return false
+	}
+	if o.photo_solid_price > 0 && !o.photo_solid {
+		fmt.eprintln("photos: --photo-solid-price goes with --photo-solid")
+		return false
+	}
+	if o.photo_solid && (o.colmap == "" || o.train <= 0 || o.check != {}) {
+		fmt.eprintln("photos: --photo-solid goes with --colmap DIR and --train N")
 		return false
 	}
 	if o.photo_poses && (o.colmap == "" || o.train <= 0 || o.check != {}) {

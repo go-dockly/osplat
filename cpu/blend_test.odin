@@ -304,3 +304,59 @@ blend_forward_drawn :: proc(t: ^testing.T) {
 	testing.expectf(t, drawn2[0] && !drawn2[4], "drawn %v: in front, it draws", drawn2)
 
 }
+
+// --photo-solid: the price of light stopped off the surface as blend_forward's
+// one more channel (the surface held where it was), its gradient against
+// changing each splat; a pixel never half stopped pays nothing.
+@(test)
+solid_gradients :: proc(t: ^testing.T) {
+	PRICE :: 0.7
+	paid :: proc(sc: Scene, px0: []Blend_Pixel) -> (l: f64) {
+		_, px := blend_forward(sc.splats, sc.order, sc.w, sc.h, sc.bg, sc.alpha_max, context.temp_allocator)
+		lists := blend_lists(sc.splats, sc.order, sc.w, sc.h, context.temp_allocator)
+		for p, i in px {
+			if px0[i].surface == 0 do continue
+			pc := [2]f64{f64(i % sc.w) + 0.5, f64(i / sc.w) + 0.5}
+			T := 1.0
+			for slot in blend_list_at(lists, i % sc.w, i / sc.w)[:p.last] {
+				f := blend_fragment(sc.splats[slot], pc, sc.alpha_max) or_continue
+				l += PRICE * solid_off(sc.splats[slot].depth, px0[i].surface) * f.alpha * T
+				T *= 1 - f.alpha
+			}
+			l += PRICE * T
+		}
+		return
+	}
+	checked, with, without: int
+	for seed in 0 ..< 12 {
+		rng := rand.create(u64(7000 + seed))
+		context.random_generator = rand.default_random_generator(&rng)
+		sc := make_scene(6, 0.8, 4, 0.2, 0.9, {0, 0, 0})
+		for &w in sc.weights do w = {}
+		n := len(sc.splats)
+		for &s, i in sc.splats do s.depth = 10 - 0.15 * f64(i) // order is far to near
+		_, px := blend_forward(sc.splats, sc.order, sc.w, sc.h, sc.bg, sc.alpha_max, context.temp_allocator)
+		for p in px do if p.surface > 0 do with += 1; else do without += 1
+		grads := make([]Blend_Grad, n, context.temp_allocator)
+		refine := make([]f64, n, context.temp_allocator)
+		blend_backward(sc.splats, sc.order, sc.w, sc.h, sc.bg, sc.alpha_max, px, sc.weights, grads, refine, PRICE)
+		for r in refine do testing.expect(t, r == 0)
+		_, s0 := scene_loss(sc)
+		for si in 0 ..< n do for j in 0 ..< BLEND_PARAMS {
+			p := &([^]f64)(&sc.splats[si])[j]
+			v := p^
+			p^ = v + 1e-6
+			_, sp := scene_loss(sc)
+			lp := paid(sc, px)
+			p^ = v - 1e-6
+			_, sm := scene_loss(sc)
+			lm := paid(sc, px)
+			p^ = v
+			if sp != s0 || sm != s0 do continue
+			checked += 1
+			got, want := ([^]f64)(&grads[si])[j], (lp - lm) / 2e-6
+			testing.expectf(t, abs(got - want) <= 1e-6 * max(1, abs(want)), "seed %d splat %d parameter %d: backward %.9g, finite difference %.9g", seed, si, j, got, want)
+		}
+	}
+	testing.expectf(t, checked > 400 && with > 100 && without > 100, "%d checked, %d pixels with a surface, %d without", checked, with, without)
+}

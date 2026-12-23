@@ -647,6 +647,9 @@ Step_Check :: struct {
 }
 
 @(private = "file")
+STEP_CHECK_SOLID :: 0.5
+
+@(private = "file")
 step_check_destroy :: proc(sc: ^Step_Check) {
 	cpu.train_step_destroy(&sc.ref)
 	delete(sc.sort_keys)
@@ -696,6 +699,7 @@ step_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cam: cpu.Project_C
 	if !ok do return false
 	bg8 := render.BACKGROUND
 	sc.bg = [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
+	sc.st.tb.solid = STEP_CHECK_SOLID * f32(sc.w * sc.h) // --photo-solid's price as well, as large as the dL/dC
 	step_set(sc.g, &sc.st, sc.cam, sc.bg, sc.alpha_max)
 	// 0071: with no 1024 px cap the splats by the inside camera want more
 	// pairs than step_capacity's share: grow to what a forward wants,
@@ -714,6 +718,7 @@ step_check :: proc(g: ^gpu.Device, cloud: []cpu.Packed_Splat, cam: cpu.Project_C
 		if wanted > sc.st.capacity {
 			step_destroy(&sc.st)
 			sc.st = step_init(sc.g, u32(sc.n), u32(sc.w), u32(sc.h), wanted + wanted / 4) or_return
+			sc.st.tb.solid = STEP_CHECK_SOLID * f32(sc.w * sc.h)
 			step_set(sc.g, &sc.st, sc.cam, sc.bg, sc.alpha_max)
 		}
 	}
@@ -846,7 +851,7 @@ step_check_cpu :: proc(sc: ^Step_Check) -> bool {
 	for c, i in sc.weights do dl[i] = {f64(c.r), f64(c.g), f64(c.b)}
 	bg64 := [3]f64{f64(sc.bg.r), f64(sc.bg.g), f64(sc.bg.b)}
 	t0 := time.tick_now()
-	sc.ref = cpu.train_step(sc.splats64, sc.cam, bg64, f64(sc.alpha_max), dl, sc.sort_keys)
+	sc.ref = cpu.train_step(sc.splats64, sc.cam, bg64, f64(sc.alpha_max), dl, sc.sort_keys, solid = STEP_CHECK_SOLID)
 	sc.cpu_ms = time.duration_milliseconds(time.tick_since(t0))
 
 	sc.culls_differ = 0

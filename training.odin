@@ -61,6 +61,7 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 			exposure         = opts.photo_exposure,
 			exposure_from    = opts.photo_exposure_from,
 			poses            = opts.photo_poses,
+			solid            = (opts.photo_solid_price if opts.photo_solid_price > 0 else cpu.SOLID_PRICE) if opts.photo_solid else 0,
 			hold_out         = opts.hold_out,
 			sky              = opts.photo_sky,
 			bake_path        = bake,

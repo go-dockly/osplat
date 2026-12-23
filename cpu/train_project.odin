@@ -213,6 +213,7 @@ project_train_full :: proc(s: Train_Splat, cam: Project_Camera, floor: f64 = 0) 
 
 	b.centre = {(ndc.x + 1) * half.x, (1 - ndc.y) * half.y}
 	b.opacity = opacity
+	b.depth = abs(k.t.z)
 	// 0072: the colour drawn is clamped at 0, as Brush's rasteriser does
 	// (max(colour, 0)); the parameter itself may leave [0, 1]
 	for c in 0 ..< 3 do b.colour[c] = max(s.colour[c], 0)

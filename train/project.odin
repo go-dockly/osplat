@@ -185,7 +185,7 @@ fn project_full(sp: Train_Splat) -> Proj {
 
 	k.out.centre = vec2<f32>((ndc.x + 1.0) * half.x, (1.0 - ndc.y) * half.y);
 	k.out.opacity = opacity;
-	k.out.colour = vec4<f32>(max(sp.colour, vec3<f32>(0.0)), 0.0); // 0072: Brush's draw clamp at 0
+	k.out.colour = vec4<f32>(max(sp.colour, vec3<f32>(0.0)), abs(k.t.z)); // 0072: Brush's draw clamp at 0
 	k.cull = VISIBLE;
 	return k;
 }

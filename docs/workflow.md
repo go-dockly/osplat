@@ -199,6 +199,7 @@ Once the footage is right. Each of these trains again.
 | Keep the sky empty from the start, instead of clearing it afterwards | `… -- --photo-sky` |
 | Correct each photo's exposure, if the drone's was not locked: the same wall in two brightnesses is one cause of haze | `… -- --photo-exposure` |
 | Correct each photo's camera while training: COLMAP's are about a pixel off, which softens tiles & bricks | `… -- --photo-poses` |
+| Make walls & roofs solid that one can see through from new angles | `… -- --photo-solid` |
 | See how the model looks where nobody flew: a whole pass is kept for judging. To compare settings, not for the final file | `… -- --hold-out-video DJI_0004` |
 | Train at more than 1920 px, if the video is 4K & sharp (slower, more memory) | `… -- --photo-size 2560` |
 | Take more frames, if the report speaks of jumps between samples | `… --interval 125ms --redo` |

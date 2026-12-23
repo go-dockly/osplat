@@ -36,12 +36,27 @@ package cpu
 // (y down in pixels, sandtable's vPix y up), which gives opacity, conic and
 // the 2D centre.
 //
+// Solid surfaces (--photo-solid; Blend_Solid). The photos only say what a line
+// of sight adds up to, so a wall may let a third of the light through as long
+// as what stands behind it, in the house, is of the right colour: right from
+// where the photos were taken and see-through from anywhere else. So light
+// stopped off the surface has a price. The surface is where T falls under a
+// half; a fragment at depth z costs
+//   off = d² / (1 + d²),  d = (z - surface) / (SOLID_SOFT surface)
+// a unit of light it stops, the background 1. That is one more channel,
+// blended as a colour is: Σ off_j α_j T_j + T_N, whose gradient to α the same
+// walk gives. The surface and the depths are held fixed for the step, so
+// nothing moves for it: what is off fades, what is on grows denser. A pixel
+// that never gets to a half has no surface and no price: sky, thin twigs.
+//
 // In f64: the finite differences (blend_test.odin) need it, and the GPU's f32
 // will be checked against this.
 
 import "core:math"
 
 ALPHA_MAX_TRAIN :: 0.999
+SOLID_PRICE :: 0.05 // --photo-solid: of a whole picture stopped off its surface, beside a loss that starts near 0.2 and ends near 0.03
+SOLID_SOFT :: 0.02  // a fiftieth of the depth off costs half
 BLEND_ALPHA_MIN :: 1.0 / 255.0 // render/tiles.odin's fragment cut
 BLEND_T_STOP :: 1e-4 // render/tiles.odin's opaque test
 
@@ -52,6 +67,7 @@ Blend_Splat :: struct {
 	colour:  [3]f64,
 	opacity: f64,
 	radius:  f64, // the quad's half size: a hard edge, no gradient
+	depth:   f64, // along the view, for the surface; no gradient
 }
 
 // dL/d of each Blend_Splat field but the radius, in the same order.
@@ -69,6 +85,7 @@ BLEND_PARAMS :: 9
 Blend_Pixel :: struct {
 	last: i32, // entries of the pixel's tile list walked, up to and including the last kept fragment; 0 if none
 	T:    f64, // transmittance after the walk
+	surface: f64, // the depth where it fell under a half; 0: nowhere
 }
 
 // One kept fragment. alpha is after the clamp; g = exp(power).
@@ -183,11 +200,13 @@ blend_forward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background
 		c: [3]f64
 		T := 1.0
 		last := 0
+		surface := 0.0
 		for slot, k in blend_list_at(lists, x, y) { 	// near to far
 			s := splats[slot]
 			f, ok := blend_fragment(s, pc, alpha_max)
 			if !ok do continue
 			c += T * f.alpha * s.colour
+			if T >= 0.5 && T * (1 - f.alpha) < 0.5 do surface = s.depth
 			T *= 1 - f.alpha
 			last = k + 1
 			if drawn != nil do drawn[slot] = true
@@ -195,17 +214,24 @@ blend_forward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background
 			if T < BLEND_T_STOP do break
 		}
 		image[y * w + x] = c + T * background
-		pixels[y * w + x] = {i32(last), T}
+		pixels[y * w + x] = {i32(last), T, surface}
 	}
 	return
+}
+
+// What a unit of light stopped at depth z costs, 0 on the surface to 1.
+solid_off :: proc(z, surface: f64) -> f64 {
+	d := (z - surface) / (SOLID_SOFT * surface)
+	return d * d / (1 + d * d)
 }
 
 // Adds dL/d(parameters) into `grads` (indexed like `splats`), given dL/dC per
 // pixel and the forward's `pixels` from the same splats, order and alpha_max.
 // refine (0062, optional, per slot): Brush's refine weight of the step, the
 // sum over a splat's unclamped fragments of |dL/dcentre * (w, h)| over the
-// pixel's final alpha (at least 1e-5): brush_refine_weight.
-blend_backward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background: [3]f64, alpha_max: f64, pixels: []Blend_Pixel, dL_dC: [][3]f64, grads: []Blend_Grad, refine: []f64 = nil) {
+// pixel's final alpha (at least 1e-5): brush_refine_weight. solid: a pixel's
+// price for light stopped off its surface; it counts for no splat's refine.
+blend_backward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, background: [3]f64, alpha_max: f64, pixels: []Blend_Pixel, dL_dC: [][3]f64, grads: []Blend_Grad, refine: []f64 = nil, solid: f64 = 0) {
 	lists := blend_lists(splats, order, w, h, context.temp_allocator)
 	for y in 0 ..< h do for x in 0 ..< w {
 		i := y * w + x
@@ -214,6 +240,8 @@ blend_backward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, backgroun
 		T := pixels[i].T
 		a_final := 1 - T
 		acc := background // the colour behind the fragment, unoccluded
+		acc_off := 1.0
+		price := solid if pixels[i].surface > 0 else 0
 		list := blend_list_at(lists, x, y)
 		for k := int(pixels[i].last) - 1; k >= 0; k -= 1 { 	// far to near
 			slot := list[k]
@@ -226,17 +254,23 @@ blend_backward :: proc(splats: []Blend_Splat, order: []u32, w, h: int, backgroun
 			d := s.colour - acc
 			dL_dalpha := T * (d.x * g.x + d.y * g.y + d.z * g.z)
 			acc = f.alpha * s.colour + (1 - f.alpha) * acc
+			solid_dalpha := 0.0
+			if price > 0 {
+				off := solid_off(s.depth, pixels[i].surface)
+				solid_dalpha = price * T * (off - acc_off)
+				acc_off = f.alpha * off + (1 - f.alpha) * acc_off
+			}
 			if f.clamped do continue
-			gr.opacity += dL_dalpha * f.g
-			dL_dpower := dL_dalpha * f.alpha
+			gr.opacity += (dL_dalpha + solid_dalpha) * f.g
+			dL_dpower := (dL_dalpha + solid_dalpha) * f.alpha
 			a, b, c := s.conic[0], s.conic[1], s.conic[2]
 			gr.conic += dL_dpower * [3]f64{-0.5 * f.dx * f.dx, -f.dx * f.dy, -0.5 * f.dy * f.dy}
 			dp_ddx := -(a * f.dx + b * f.dy)
 			dp_ddy := -(c * f.dy + b * f.dx)
 			// dx = px - μx, dy = μy - py
-			dc := dL_dpower * [2]f64{-dp_ddx, dp_ddy}
-			gr.centre += dc
-			if refine != nil do refine[slot] += brush_refine_weight(dc, w, h, a_final)
+			dc := [2]f64{-dp_ddx, dp_ddy}
+			gr.centre += dL_dpower * dc
+			if refine != nil do refine[slot] += brush_refine_weight(dL_dalpha * f.alpha * dc, w, h, a_final)
 		}
 	}
 }
