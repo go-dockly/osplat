@@ -86,6 +86,7 @@ Scene :: struct {
 	haze:       Haze,
 	cut:        Cut,
 	erase:      Erase,
+	spot:       Spot,
 	savable:    bool, // something is hidden, so there is something to save
 }
 
@@ -113,6 +114,13 @@ Erase :: struct {
 	far:      f32, // metres from the click it may reach
 	far_max:  f32,
 	note:     string, // on the last click; "": nothing to say
+}
+
+// Which photos show a spot that is clicked on.
+Spot :: struct {
+	on:       bool,
+	possible: bool, // the photos are known
+	note:     string, // on the last click
 }
 
 Cut :: struct {
@@ -152,6 +160,7 @@ Command :: enum {
 	Erase_Delete,
 	Erase_Undo,
 	Erase_Clear,
+	Spot, // on or off
 	Save, // what is not hidden, to a file of its own
 }
 

@@ -76,6 +76,6 @@ what_a_window_is_told_of_the_input :: proc(t: ^testing.T) {
 @(test)
 the_result_is_shown_as_make_shows_it :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
-	testing.expect_value(t, strings.join(view_flags({alignment = Alignment{true, 30}}, "ellipse,0,0,36,36,0"), " "), "--tour --cut ellipse,0,0,36,36,0 --tour-radius 30")
-	testing.expect_value(t, strings.join(view_flags({}, ""), " "), "--tour")
+	testing.expect_value(t, strings.join(view_flags({alignment = Alignment{true, 30}}, "ellipse,0,0,36,36,0", "home"), " "), "--tour --photos home --cut ellipse,0,0,36,36,0 --tour-radius 30")
+	testing.expect_value(t, strings.join(view_flags({}, "", "home"), " "), "--tour --photos home")
 }

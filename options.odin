@@ -101,6 +101,9 @@ usage :: proc() {
                  the window to be deleted (Backspace) & saved (X); with --export, left out. Then also:
                  osplat sky DIR   only find the sky in the photos (recon/undistorted/sky, a grey picture each,
                                   that can be painted over) and make a sheet to look at; --again: anew
+  --photos DIR   W in the window, then a click: which photos show that spot, how straight & from how many
+                 places, & a sheet of it cut out of them (recon/undistorted/spot.jpg): was a wall with holes
+                 filmed too little? DIR as for --sky, which brings it along
   --keep F       then keep the share F (0..1] that shows most: opacity times footprint
   --train N      repair what --keep left: N steps against renders of the capture before --keep
                  from 96 views (every 8th held out to judge it), then open the viewer on the
@@ -119,9 +122,8 @@ usage :: proc() {
                  the splats carry the photos' mean brightness, not each photo's own
   --photo-poses  training on photos: each photo's camera is corrected a little while the splats train;
                  COLMAP's are good to about a pixel, & that pixel blurs tiles & bricks
-  --photo-solid  training on photos: walls & roofs become solid. Without it a wall may let part of the light
-                 through & what stands behind it make up the colour, which is right only from where the photos
-                 were taken
+  --photo-solid  training on photos, an experiment: light stopped off a wall's surface has a price, to make
+                 walls & roofs solid. On a real house it made the holes in seldom-photographed walls worse
   --photo-solid-price F  how much light stopped off the surface costs (default 0.05): more is more solid,
                  & finer things suffer
   --photo-sky    no splats where the photos show open sky (found as by osplat sky): haze over a roof is
@@ -356,6 +358,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.clean.capped = true
 		case "--sky":
 			o.sky = next(args, &i) or_return
+		case "--photos":
+			o.photos = next(args, &i) or_return
 		case "--colmap":
 			o.colmap = next(args, &i) or_return
 			if strings.has_prefix(o.colmap, "--") {

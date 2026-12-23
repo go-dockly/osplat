@@ -144,6 +144,7 @@ main :: proc() {
 		if opts.floating, sky_ok = train.sky_floating(opts.sky, shown); !sky_ok do os.exit(1)
 	}
 
+	if opts.photos == "" do opts.photos = opts.sky // the same folder
 	if !viewer.app_init(&g, window, src, opts) do os.exit(1)
 	defer viewer.app_destroy()
 	viewer.run(&g, &vw, window, shown, src, opts)

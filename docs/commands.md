@@ -38,6 +38,7 @@ It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandta
 | Drop the floaters | `./osplat --min-opacity 0.05 --max-size 2 --cut "…" --export OUT_clean.ply OUT.ply` |
 | Go on with a run that broke off (flat battery, crash) | the same command plus `--resume` |
 | Train, then cut it to the scene count by Brush's score & repair | `./osplat --colmap DIR --from-points --sh-degree 3 --train 30000 --lod-splats 3000000 --bake-repair 3000 --export OUT.ply` |
+| Ask which photos show a spot, to know what to film again (`W`, then click) | `./osplat --photos VIDEO_FOLDER FILE` |
 | Check GPU against CPU | `./osplat --check FILE` |
 
 `DIR` is `WORK/recon/undistorted`: text COLMAP model, aligned & undistorted to pinhole cam with its photos.
@@ -53,6 +54,7 @@ It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandta
 | `C`, `G`, `R` | crisp, grid, reset |
 | `F1` | hides the interface, in a build with [one](gui.md) |
 | `E` | click to remove, below on/off (orbit cam) |
+| `W` | which photos show a spot: click it (orbit cam; needs `--photos`) |
 | `X` | saves what is left to `NAME_cut` |
 | `Esc`, `Q` | quit |
 

@@ -196,6 +196,7 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed:
 		case .Cut_Clear:  ed.sel, ed.applied, ed.selecting, ed.changed = {}, {}, false, true
 		case .Erase:        input.erase = true
 		case .Erase_Sky:    input.sky = true
+		case .Spot:         input.spot = true
 		case .Erase_Delete: eraser_delete(er, ed.applied, ed.clean)
 		case .Erase_Undo:   eraser_undo(er)
 		case .Erase_Clear:  eraser_clear(er)
@@ -415,7 +416,7 @@ app_opening :: proc(window: glfw.WindowHandle) {
 // ---- the frame
 
 // The interface for this frame, into app.mesh.
-app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options, camera: Camera_Kind, touring: bool, ed: Cut_Editor, er: Eraser, dt: f32) {
+app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options, camera: Camera_Kind, touring: bool, ed: Cut_Editor, er: Eraser, spotter: Spotter, dt: f32) {
 	if !app.on do return
 	draw.mesh_clear(&app.mesh)
 	if app.hidden do return
@@ -430,6 +431,7 @@ app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene:
 				on = er.on, possible = er.cloud != nil, sky = len(er.floating) > 0, selected = er.selected, deleted = er.deleted, undo = len(er.undo) > 0,
 				alike = eraser_alike(er), alike_min = 100 * (1 - ERASE_UNLIKE_MAX), far = er.far, far_max = er.far_max, note = er.note,
 			},
+			spot = {on = spotter.on, possible = er.cloud != nil && spotter.dir != "", note = spotter.note},
 			cut = {
 				drawing = ed.selecting, ellipse = ed.shape == .Ellipse, drawn = ed.sel.kind != .None && (ed.selecting || ed.sel != opts.cut), // a --cut is in the file shown already
 				applied = ed.applied.kind != .None, current = ed.sel == ed.applied, whole = ed.sel.contain,

@@ -167,6 +167,8 @@ scene :: proc(v: ^ui.View, out: ^Actions) {
 	if !s.above do if check("Grid, 1 m", &grid) do append(out, ui.Command.Grid)
 	if wide("Reset the view", 1) do append(out, ui.Command.Reset_View)
 
+	spot(s.spot, out)
+
 	line()
 	text("Clean up")
 	haze(s.haze, out)
@@ -207,6 +209,19 @@ haze :: proc(h: ui.Haze, out: ^Actions) {
 		tip("To the right hides more.")
 	}
 	if changed do append(out, ui.Set_Haze{h.hidden, h.faintest, h.largest, h.highest})
+}
+
+@(private = "file")
+spot :: proc(s: ui.Spot, out: ^Actions) {
+	if !s.possible do return
+	if !s.on {
+		if wide("Who shows this spot?", 1) do append(out, ui.Command.Spot)
+		tip("Click on a hole: how many of the photos show it, and what to film.")
+		if s.note != "" do coloured_wrapped(WARN, s.note)
+		return
+	}
+	wrapped(s.note if s.note != "" else "Click on the spot.")
+	if wide("Done", 1) do append(out, ui.Command.Spot)
 }
 
 @(private = "file")

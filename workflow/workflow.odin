@@ -178,10 +178,11 @@ clean_flags :: proc(r: Recon, radius: f64) -> (flags: []string, cut: string) {
 }
 
 // How the result is shown: the tour round what was cropped to, from where
-// the drone flew: what the photos saw is what the splat holds.
-view_flags :: proc(r: Recon, cut: string) -> []string {
+// the drone flew: what the photos saw is what the splat holds. With the
+// photos at hand, to ask which show a spot (W).
+view_flags :: proc(r: Recon, cut, work: string) -> []string {
 	out := make([dynamic]string)
-	append(&out, "--tour")
+	append(&out, "--tour", "--photos", work)
 	if cut != "" do append(&out, "--cut", cut)
 	if a, aligned := r.alignment.?; aligned && a.radius > 0 do append(&out, "--tour-radius", fmt.aprintf("%.4g", a.radius))
 	return out[:]
@@ -316,7 +317,7 @@ make_scene :: proc(args: []string) -> int {
 	fmt.printfln("\nmake: done: %s   (%s; %s for sandtable)", o.out, report, beside(o.out, "_baked.ply"))
 
 	// ---- 5 view
-	view := view_flags(rec, cut)
+	view := view_flags(rec, cut, o.work)
 	progress.say({stage = "done", path = o.out, view = view})
 	if !o.no_view {
 		step(5, "view (Esc quits)")

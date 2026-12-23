@@ -45,6 +45,8 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 	er := eraser_init(cloud, extent, opts.floating)
 	if len(opts.floating) > 0 do input.sky = true
 	defer eraser_destroy(&er)
+	spotter := Spotter{dir = opts.photos}
+	defer spotter_destroy(&spotter)
 	sw := sweep_init(opts)
 	defer sweep_destroy(&sw)
 	fs := frame_stats_init()
@@ -97,27 +99,40 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			if camera != .Orbit do input.switch_camera = true
 			eraser_switch(&er, !er.on)
 			tour.on &&= !er.on
+			if er.on do spotter_switch(&spotter, false, true)
+		}
+		if input.spot {
+			input.spot = false
+			spotter_switch(&spotter, !spotter.on, len(cloud) > 0)
+			if spotter.on {
+				if camera != .Orbit do input.switch_camera = true
+				eraser_switch(&er, false)
+				tour.on = false
+			}
 		}
 		if input.sky {
 			input.sky = false
 			if eraser_sky(&er, ed.applied, ed.clean) {
 				if camera != .Orbit do input.switch_camera = true
 				tour.on = false
+				spotter_switch(&spotter, false, true)
 			}
 		}
 		if er.on && (input.tour || input.switch_camera && camera == .Orbit) do eraser_switch(&er, false)
+		if spotter.on && (input.tour || input.switch_camera && camera == .Orbit) do spotter_switch(&spotter, false, true)
 		if input.escape {
 			input.escape = false
 			if er.on && er.selected > 0 do eraser_clear(&er)
 			else if er.on do eraser_switch(&er, false)
+			else if spotter.on do spotter_switch(&spotter, false, true)
 			else if !app.making.running do glfw.SetWindowShouldClose(window, true) // a slip of the finger does not stop hours of work: that has a button
 		}
 		if er.on && camera == .Orbit do eraser_keys(&er, ed.applied, ed.clean)
 		input.undo = false
 		switch camera {
 		case .Orbit:
-			// while removing, what may still be a click does not turn the camera
-			turning := left && (!er.on || input.dragged)
+			// where a click means something, what may still be one does not turn the camera
+			turning := left && (!er.on && !spotter.on || input.dragged)
 			user_moved := (turning && (dx != 0 || dy != 0)) || input.scroll_y != 0
 			if turning do cpu.orbit_drag(&cam, dx, dy)
 			if input.scroll_y != 0 do cpu.orbit_zoom(&cam, input.scroll_y)
@@ -201,7 +216,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		// ---- readout ------------------------------------------------------
 		if time.tick_diff(last_readout, now) >= READOUT_EVERY {
 			last_readout = now
-			if !app.on do glfw.SetWindowTitle(window, window_title(g, vw, &fs, mode, camera, game, art_px, ed, er))
+			if !app.on do glfw.SetWindowTitle(window, window_title(g, vw, &fs, mode, camera, game, art_px, ed, er, spotter))
 		}
 
 		// ---- frame --------------------------------------------------------
@@ -241,6 +256,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		if click, clicked := input.click.?; clicked {
 			input.click = nil
 			if er.on && camera == .Orbit do eraser_click(&er, pcam, click.at * pcam.screen / points, click.shift, click.alt)
+			if spotter.on && camera == .Orbit do spotter_click(&spotter, cloud, er.marks, pcam, click.at * pcam.screen / points)
 		}
 		if vw.project.pipeline != nil && eraser_sync(g, &vw.project, &er) && camera == .Game {
 			sorted_view, resort = {}, true // what is deleted leaves the sorted splats
@@ -270,7 +286,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		}
 		render.timer_begin_frame(&vw.timer)
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
-		app_frame(g, vw, window, scene, opts, camera, tour.on, ed, er, dt)
+		app_frame(g, vw, window, scene, opts, camera, tour.on, ed, er, spotter, dt)
 		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, scaled = scaled, points = points, resort = resort}
 		result := render_frame(g, vw, frame, window, sharp)
 		frame_stats_record(&fs, result, start, &sw)
