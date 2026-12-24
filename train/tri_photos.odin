@@ -51,6 +51,8 @@ TRI_ROOM :: 1.5                 // times what is needed, when buffers are made
 TRI_LOG_LINES :: 30
 TRI_OPEN_MOST :: 0.1            // of the background, where the exposure is fitted
 TRI_COPY_OPEN :: 0.5            // --tri-copy: where the splats let this much light through there is nothing
+TRI_BETWEEN_OF :: 8             // --tri-between: one of its so many nearest neighbours
+TRI_BETWEEN_BACK :: 0.25        // of the flight's radius, the furthest back
 TRI_COPY_UNSURE :: 0.1          // & where this much, it is not said
 
 Tri_Train_Options :: struct {
@@ -64,6 +66,7 @@ Tri_Train_Options :: struct {
 	exposure:   bool,
 	sky:        bool,   // --photo-sky
 	copy:       bool,   // --tri-copy: trained on pictures of `splats`, not on the photos
+	between:    int,    // --tri-between: & on this many a photo from where none was taken
 	hold_out:   cpu.Hold_Out,
 	all_photos: bool,
 	renders:    string, // a folder for the held-out photos beside the opaque picture; "": none
@@ -87,6 +90,7 @@ Tri_Run :: struct {
 	held:    [dynamic]int,
 	rgb:     [][]u8,
 	sky:     []cpu.Sky_View, // --photo-sky: where each photo shows open sky; nil: not asked for
+	extra:   []cpu.Project_Camera, // --tri-between: their cameras; in used, rgb & open they come after the photos
 	open:    []cpu.Sky_View, // --tri-copy: where the splats show nothing solid, in the photos trained on
 	radius:  f64,
 	mesh:    cpu.Tri_Mesh,
@@ -112,6 +116,7 @@ tri_run_destroy :: proc(run: ^Tri_Run) {
 	delete(run.rgb)
 	delete(run.used)
 	delete(run.held)
+	delete(run.extra)
 	photo_set_destroy(&run.ps)
 }
 
@@ -193,12 +198,51 @@ tri_run_photos :: proc(run: ^Tri_Run) -> bool {
 	return len(run.mesh.index) > 0
 }
 
+// Photo i's camera, or past the photos that of a picture nobody took.
+@(private = "file")
+tri_run_camera :: proc(run: ^Tri_Run, i: int) -> cpu.Project_Camera {
+	n := len(run.ps.model.images)
+	return photo_camera(&run.ps, i, run.extent) if i < n else run.extra[i - n]
+}
+
+// --tri-between: for each photo to train on, so many cameras somewhere between it
+// & one of its neighbours, & up to TRI_BETWEEN_BACK of the flight's radius further
+// back, where more is in the picture. Their pictures are the splats', as all are.
+@(private = "file")
+tri_run_between :: proc(run: ^Tri_Run) {
+	n, photos := len(run.ps.model.images), len(run.used)
+	views := make([]cpu.Mat4, photos)
+	defer delete(views)
+	for i, k in run.used do views[k] = photo_camera(&run.ps, i, run.extent).view
+	run.extra = make([]cpu.Project_Camera, photos * run.o.between)
+	rng := rand.create(23)
+	gen := rand.default_random_generator(&rng)
+	for &e, j in run.extra {
+		k := j % photos
+		e = photo_camera(&run.ps, run.used[k], run.extent)
+		o := cpu.view_neighbour(views, k, TRI_BETWEEN_OF, rand.int_max(TRI_BETWEEN_OF, gen))
+		back := rand.float32(gen) * TRI_BETWEEN_BACK * f32(run.radius)
+		e.view = cpu.view_between(views[k], views[o], rand.float32_range(0.2, 0.8, gen), back)
+		// what is nearer than it went back is behind where photos were taken from:
+		// no photo shows it, & the splats have their fog there
+		cam := cpu.colmap_camera(run.ps.model, run.ps.model.images[run.used[k]].camera_id)^
+		e.near = max(e.near, back)
+		e.proj = cpu.colmap_proj(cam, run.ps.w, run.ps.h, e.near, e.far)
+	}
+	rgb := make([][]u8, n + len(run.extra))
+	copy(rgb, run.rgb)
+	for &x in rgb[n:] do x = make([]u8, 3 * run.ps.w * run.ps.h)
+	delete(run.rgb)
+	run.rgb = rgb
+	for j in 0 ..< len(run.extra) do append(&run.used, n + j)
+}
+
 // Photo i as the loss's target, with where it shows sky.
 @(private = "file")
 tri_run_target :: proc(run: ^Tri_Run, i: int, tgt: [][4]f32) {
 	photo_to_target(run.rgb[i], tgt)
 	if run.open != nil && run.open[i].mask != nil do photo_sky_to_target(run.open[i], run.ps.w, run.ps.h, tgt)
-	else if run.sky != nil do photo_sky_to_target(run.sky[i], run.ps.w, run.ps.h, tgt)
+	else if run.sky != nil && i < len(run.sky) do photo_sky_to_target(run.sky[i], run.ps.w, run.ps.h, tgt)
 }
 
 // --tri-copy: in place of every photo trained on, the splats from its camera. A
@@ -214,6 +258,8 @@ tri_run_target :: proc(run: ^Tri_Run, i: int, tgt: [][4]f32) {
 tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
 	g, w, h := run.g, run.ps.w, run.ps.h
 	px := w * h
+	photos := len(run.used)
+	if run.o.between > 0 do tri_run_between(run)
 	if len(splats) * 64 > int(photo_binding_limit(g)) {
 		fmt.eprintfln("triangles: --tri-copy: %d splats need %d MiB in one binding; the adapter binds %d MiB", len(splats), len(splats) * 64 >> 20, photo_binding_limit(g) >> 20)
 		return false
@@ -233,7 +279,7 @@ tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
 	for i, n in run.used {
 		args: [4]u32
 		for {
-			project_set_camera(g, &st.tp, photo_camera(&run.ps, i, run.extent))
+			project_set_camera(g, &st.tp, tri_run_camera(run, i))
 			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
 			step_encode(&st, enc, nil, true)
 			gpu.submit_wait(g, enc)
@@ -254,7 +300,7 @@ tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
 			}
 			for c in 0 ..< 3 do run.rgb[i][3 * k + c] = u8(clamp((p[c] - T * bg[c]) / max(1 - T, 1e-3), 0, 1) * 255 + 0.5)
 		}
-		if sky := run.sky[i] if run.sky != nil else {}; sky.mask != nil {
+		if sky := run.sky[i] if run.sky != nil && i < len(run.sky) else {}; sky.mask != nil {
 			for y in 0 ..< h do for x in 0 ..< w {
 				if sky.mask[y * sky.h / h * sky.w + x * sky.w / w] == cpu.SKY_YES && mask[y * w + x] != cpu.SKY_NONE do mask[y * w + x] = cpu.SKY_YES
 			}
@@ -264,8 +310,8 @@ tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
 	}
 	all := f64(len(run.used) * px)
 	fmt.printfln(
-		"triangles: --tri-copy: trained on the splats as the %d photos' cameras see them, drawn in %.1f s  |  %.1f%% of that open, %.1f%% neither open nor solid & left out",
-		len(run.used), time.duration_seconds(time.tick_since(t0)), 100 * f64(open) / all, 100 * f64(unsure) / all,
+		"triangles: --tri-copy: trained on the splats as the %d photos' cameras see them%s, drawn in %.1f s  |  %.1f%% of that open, %.1f%% neither open nor solid & left out",
+		photos, fmt.tprintf(" & %d between those", len(run.extra)) if len(run.extra) > 0 else "", time.duration_seconds(time.tick_since(t0)), 100 * f64(open) / all, 100 * f64(unsure) / all,
 	)
 	return true
 }
@@ -359,7 +405,7 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 			fit_set_sky(g, &run.st.fit, true, bg, sky)
 		}
 		wgpu.QueueWriteBuffer(g.queue, run.st.fit.target, 0, raw_data(tgt), uint(px * 16))
-		tri_set(g, &run.st, photo_camera(&run.ps, i, run.extent), run.look, i, cpu.TRI_SEEN, sky)
+		tri_set(g, &run.st, tri_run_camera(run, i), run.look, i, cpu.TRI_SEEN, sky)
 		tri_set_adam(g, &run.st, cpu.tri_lr_position(s, steps), cpu.TRI_LR_LOGIT, cpu.tri_lr_colour(s, steps))
 		if run.o.exposure do fit_set_exposure(g, &run.st.fit, i + 1)
 		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
@@ -462,7 +508,7 @@ tri_run_finish :: proc(run: ^Tri_Run) -> bool {
 	tri_clear_record(run.g, &run.st)
 	run.look.background = TRI_BACKGROUND
 	for i in run.used {
-		tri_set(run.g, &run.st, photo_camera(&run.ps, i, run.extent), run.look, i, cpu.TRI_SEEN)
+		tri_set(run.g, &run.st, tri_run_camera(run, i), run.look, i, cpu.TRI_SEEN)
 		enc := wgpu.DeviceCreateCommandEncoder(run.g.device, nil)
 		tri_encode(&run.st, enc, .Record)
 		gpu.submit_wait(run.g, enc, true)
@@ -505,7 +551,7 @@ tri_score :: proc(run: ^Tri_Run, what: Tri_Encode, renders: string) -> (sc: Tri_
 	look.background = TRI_BACKGROUND
 	if renders != "" do os.make_directory_all(renders)
 	for i in run.held {
-		tri_set(run.g, &run.st, photo_camera(&run.ps, i, run.extent), look)
+		tri_set(run.g, &run.st, tri_run_camera(run, i), look)
 		enc := wgpu.DeviceCreateCommandEncoder(run.g.device, nil)
 		tri_encode(&run.st, enc, what)
 		gpu.submit_wait(run.g, enc)

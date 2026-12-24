@@ -15,6 +15,7 @@ They start from a trained scene of splats, here `make`'s. `--from-points` in its
 | `SCENE.ply` | the splats to start from, base colour only: with SH, take the baked file. The cameras must be those it was trained with: after `--photo-poses` the corrected ones, which `tools/corrected_cameras.py` puts into a copy of the model |
 | `--max-splats N` | the most triangles, default 3000000; of a scene with more splats, those that cover most |
 | `--tri-copy` | trained on the splats as the photos' cameras see them, not on the photos. For what shone in the sun (below) |
+| `--tri-between N` | with it: N more pictures a photo, from where none was taken (below) |
 | `--tri-samples N` | N x N samples a pixel by the end: 1, 2 (default), 4. Draw the mesh with as much anti-aliasing as it was trained with |
 | `--photo-renders DIR` | the held-out photos, each beside what an engine draws |
 | `--photo-sky` | no triangles where the photos show open sky, & the sky left out of the scores. Worth more here than for splats: a triangle in the sky ends opaque |
@@ -27,6 +28,20 @@ Not yet: `make`, `--resume`, SH, LOD. `./osplat OUT.glb` shows it, as do Blender
 A triangle has one colour. A roof that shone in some photos is white in those & brown in the rest: no triangle does for both, & it ends as shards. Splats take the shine up as view-dependent colour, & what `--bake` leaves is one colour a place. `--tri-copy` trains on that: the splats drawn from each photo's camera, in its place. Exposure needs no fitting then, & where the splats are solid they go before a sky mask, which now & then takes a white wall for sky. The scores are still against real photos.
 
 The price is that the mesh gets no sharper than the splats. South Building with a glare painted on one wall in 11 of 112 photos, 320 px, held out without it, SSIM: that wall 0.502 from the photos, 0.561 from the splats, its windows back & no shards; the rest 0.598 & 0.552, from splats that were small & soft (100 K). Tried: the photo wherever it agrees with the splats. The shards came back (0.518).
+
+On the flight below the roof came back with its tiles & skylights: 16.1 dB, 0.478 after 15,000 steps, better than from the photos in 30,000.
+
+## From where nobody flew
+
+The splats can be drawn from anywhere, so `--tri-between N` adds N cameras a photo: between it & one of its 8 nearest neighbours, up to a quarter of the flight's radius further back. What is nearer to such a camera than it went back is cut away: no photo shows it, & the splats have their fog there. The same building from 8 places further out & higher, which neither run saw, against the splats:
+
+| | Far views | Held-out photos |
+|---|---|---|
+| 1,344 steps | 16.4 dB, 0.522 | 17.9 dB, 0.550 |
+| 2,688 steps | 16.8 dB, 0.532 | 18.1 dB, 0.568 |
+| 2,688 steps, `--tri-between 1` | 17.4 dB, 0.554 | 17.9 dB, 0.564 |
+
+Twice the pictures want twice the steps. It mends what the splats have right; where they have fog, only more footage helps.
 
 ## Two scores
 
@@ -90,6 +105,7 @@ That flight again, 1920 x 1080, 15,000 steps on an M4 Pro, 85 photos held out:
 | From 3 M of its 10 M splats | 15.9 dB, 0.458 | 18.2 dB | 1.7 M | 26 min |
 | From 6 M | 15.8 dB, 0.457 | 18.1 dB | 2.9 M | 31 min |
 | From 3 M, 30,000 steps | 16.0 dB, 0.466 | 18.3 dB | 1.8 M | 53 min |
+| From 3 M, `--tri-copy` | 16.1 dB, 0.478 | 18.3 dB | 1.7 M | 25 min |
 
 Twice the triangles are better while soft (0.526 for 0.499 at step 5,000) & no better solid, twice the steps hardly: what costs most is turning solid.
 
