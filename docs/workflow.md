@@ -6,6 +6,7 @@ The short version:
 2. `./osplat make FOLDER --out NAME.ply`, or [train in Brush & repair its model](#route-b-brush-trains-osplat-repairs)
 3. Look at the tour. Trim what is hazy at the edges; film again what is hazy in the middle.
 4. Add the new video to the folder, run `make` again with `--matcher loops` (route B: Brush too).
+5. Good enough? A game level from it: take `NAME_baked.ply` to [sandtable's guide](https://github.com/go-dockly/sandtable/blob/main/docs/workflow.md).
 
 **What the photos did not see well, training cannot invent.** Most haze is missing coverage, & a better flight beats any setting.
 
