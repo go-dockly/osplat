@@ -272,8 +272,13 @@ tri_refine_is_gentle :: proc(t: ^testing.T) {
 	// sharpened, some are made more opaque
 	for t_, i in mesh.index do for c in t_ do mesh.verts[c].logit = -1 - f32(i) / 50
 	n := len(mesh.index)
-	st = tri_refine(&mesh, weight[:n], size[:n], seen[:n], {prune = true, faint = 0.5, faint_share = 0.5, sharpen = 2, size_most = 1e4}, {})
-	testing.expectf(t, abs(st.tris - n / 2) <= 1, "%v of %d", st, n)
+	// but what a photo sees much of, the last here, never goes for that
+	weight[0], weight[n - 1] = 0.4, 0.4
+	first, last := mesh.verts[mesh.index[0][0]].pos, mesh.verts[mesh.index[n - 1][0]].pos
+	mesh.verts[mesh.index[n - 1][0]].logit = -5
+	st = tri_refine(&mesh, weight[:n], size[:n], seen[:n], {prune = true, faint = 0.5, faint_share = 0.5, faint_keep = 0.3, sharpen = 2, size_most = 1e4}, {})
+	testing.expect(t, mesh.verts[mesh.index[0][0]].pos == first && mesh.verts[mesh.index[len(mesh.index) - 1][0]].pos == last)
+	testing.expectf(t, st.faint == n / 2 - 1, "%v of %d", st, n)
 	up := 0
 	for v, i in mesh.verts do up += int(v.logit > -1 - f32(i / 3) / 50 + 1e-4)
 	testing.expectf(t, up > len(mesh.verts) / 4, "%d of %d more opaque", up, len(mesh.verts))

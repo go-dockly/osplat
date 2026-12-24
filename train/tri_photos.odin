@@ -519,12 +519,14 @@ tri_run_refine :: proc(run: ^Tri_Run, s: int, gen: rand.Generator) -> (rs: cpu.T
 	defer delete(seen)
 	defer delete(size)
 	next := cpu.tri_floor(s, steps)
+	solid := run.look.floor == 0 && next > 0 // from here on
 	rs = cpu.tri_refine(&run.mesh, weight, size, seen, {
 		prune     = x > cpu.TRI_PRUNE_FROM,
 		under     = cpu.tri_prune_under(s, steps),
 		share     = cpu.tri_prune_share(steps, len(run.used)),
-		faint     = 0.5 if run.look.floor == 0 && next > 0 else cpu.TRI_FAINT,
+		faint     = 0.5 if solid else cpu.TRI_FAINT,
 		faint_share = 0.5,
+		faint_keep = cpu.TRI_SOLID_KEEP if solid else 0,
 		sharpen   = cpu.tri_sharpen(s, steps, len(run.used)),
 		size_most = cpu.TRI_SIZE_MOST * f64(max(run.ps.w, run.ps.h)),
 		grow      = cpu.tri_grow(s, steps, len(run.used)),

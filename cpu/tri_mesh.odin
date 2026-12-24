@@ -32,6 +32,7 @@ TRI_SHARPEN_EVERY :: 4000
 TRI_SHARPEN_DOWN :: 0.65      // of the vertices, the most it makes fainter
 TRI_SOLID_FROM :: 18000       // what is under half opaque goes, but no more than half the triangles; the least opacity rises from a half
 TRI_SOLID_UNTIL :: 22500      // to this
+TRI_SOLID_KEEP :: 0.3         // weight: with this much in a photo it stays though under half opaque. Of a wall in thin layers all could go at once, & nothing would close the hole
 TRI_FLOOR_END :: 0.9999
 TRI_SIGMA_SPLATS :: 0.5       // sigma's start from trained splats: their surfaces are found
 TRI_SIGMA_END :: 1e-4         // linearly over the run
@@ -385,6 +386,7 @@ Tri_Refine_Options :: struct {
 	share:       f64, // of the triangles, the most that go for their weight
 	faint:       f64, // opacity
 	faint_share: f64, // of the triangles, the most that go for that
+	faint_keep:  f64, // weight from which none goes for that; 0: whatever its weight
 	sharpen:     f64, // times the logits; 0: as they are
 	size_most:   f64, // pixels
 	grow:        f64, // triangles to add, of the triangles; 0: none
@@ -434,7 +436,7 @@ tri_refine :: proc(mesh: ^Tri_Mesh, weight, size: []f32, seen: []u32, o: Tri_Ref
 		for t, i in mesh.index {
 			op := f64(opacity[i])
 			switch {
-			case op < faint:                    st.faint += 1; continue
+			case op < faint && (o.faint_keep == 0 || f64(weight[i]) < o.faint_keep):  st.faint += 1; continue
 			case f64(weight[i]) <= under:     st.unseen += 1; continue
 			case f64(size[i]) > o.size_most:    st.large += 1; continue
 			case seen[i] & (seen[i] - 1) == 0 && weight[i] >= TRI_LONE:  st.lone += 1; continue

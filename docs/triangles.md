@@ -42,6 +42,7 @@ The splats can be drawn from anywhere, so `--tri-between N` adds N cameras a pho
 | 2,688 steps | 16.8 dB, 0.532 | 18.1 dB, 0.568 |
 | 2,688 steps, `--tri-between 1` | 17.4 dB, 0.554 | 17.9 dB, 0.564 |
 | 2,688 steps, `--tri-around 1` | 18.7 dB, 0.617 | 17.8 dB, 0.560 |
+| & what a photo sees well stays at the switch to solid (*Opacity* below), mean of two runs | 18.8 dB, 0.630 | 18.2 dB, 0.582 |
 
 `--tri-around N` turns round something each photo shows, up to 46° to either side, higher & up to twice as far off. That is where one who looks at the model stands, & where the flight's roof had holes that no photo, & no camera between two, could see.
 
@@ -63,7 +64,7 @@ After Triangle Splatting+ ([Held et al. 2025](https://arxiv.org/abs/2509.25122))
 | Training on photos | `train/tri_photos.odin` |
 
 - **Window.** Opacity falls from the inscribed circle's centre to the sides as `u^σ`. σ goes from 1 (0.5 from splats) to 0.0001 over the run: from a pyramid, whose slope tells the vertices where to go, to a hard triangle.
-- **Opacity.** From 2/15 to 3/5 of the run each refine makes what is over half opaque more so, what is under it less, & drops what is faint. Then what is still under a half goes, & the rest turns solid by 3/4 of the run.
+- **Opacity.** From 2/15 to 3/5 of the run each refine makes what is over half opaque more so, what is under it less, & drops what is faint. Then what is still under a half goes, unless some photo sees 0.3 of a pixel of it, & the rest turns solid by 3/4 of the run. A wall can be made of several thin layers: without that exception all of them went at once, & left a hole that nothing closed. Holes inside the walls went from 0.94 % to 0.68 % of the building in held-out photos. Tried as well: raising the faint limit to a half little by little (0.81 %), vertices that move faster again after the switch (0.83 %), both & subdividing on to nine tenths of the run (0.73 %).
 - **Prune.** What takes little of every photo goes, the least first, no more than 19 % of the triangles each 4000th of 30000 steps.
 - **Any colour behind.** Each step has another background. In front of black a dark drive costs nothing when it is missing.
 - **Two photos.** A triangle that one photo sees well & no other goes: it can hang anywhere on that photo's rays.
@@ -111,6 +112,7 @@ That flight again, 1920 x 1080, 15,000 steps on an M4 Pro, 85 photos held out:
 | From 3 M, 30,000 steps | 16.0 dB, 0.466 | 18.3 dB | 1.8 M | 53 min |
 | From 3 M, `--tri-copy` | 16.1 dB, 0.478 | 18.3 dB | 1.7 M | 25 min |
 | & `--tri-between 1`, 30,000 steps | 16.3 dB, 0.489 | 18.4 dB | 1.7 M | 53 min |
+| & `--tri-around 1` | 16.2 dB, 0.487 | 18.4 dB | 1.7 M | 52 min |
 
 Twice the triangles are better while soft (0.526 for 0.499 at step 5,000) & no better solid, twice the steps hardly: what costs most is turning solid.
 
