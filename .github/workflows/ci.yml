@@ -28,21 +28,20 @@ jobs:
         run: odin build . -out:osplat -o:speed
       - name: Vet
         # ospz and ozstd fail -vet themselves: vet ours only
-        run: odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui
+        run: odin check . -vet -vet-packages:main,check,collector,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui
       - name: Vet with the interface
         # checked against the bindings; Dear ImGui itself is not built here
-        run: odin check . -define:GUI=true -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui
+        run: odin check . -define:GUI=true -vet -vet-packages:main,check,collector,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui
       - name: Vet tools/synth
         run: odin check tools/synth -vet
       - name: CPU tests
         run: |
           odin test cpu
           odin test spz
+          odin test collector
           odin test workflow
           odin test progress
           odin test ui
-      - name: The collector
-        run: cd collector && test -z "$(gofmt -l .)" && go vet . && go test .
 
   check:
     runs-on: ubuntu-24.04

@@ -19,7 +19,7 @@ Hold_Out :: struct {
 }
 
 // The name's part before the frame's number: which video a photo is of. The
-// collector (collector/extract.go, sourceID) names DJI_0004.MP4's photos
+// collector (collector/extract.odin, source_id) names DJI_0004.MP4's photos
 // dji_0004_1a2b3c4d_000001.jpg, the eight hex digits telling apart videos of
 // one name in two folders. "" if the name has no number at its end.
 photo_video :: proc(name: string) -> string {

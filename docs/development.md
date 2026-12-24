@@ -4,9 +4,8 @@
 
 ```
 odin build . -out:osplat -o:speed                                   # -define:WGPU_DEBUG=true reports validation errors
-odin check . -vet -vet-packages:main,check,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui  # vet; -define:GUI=true too
-for p in cpu spz workflow progress ui; do odin test $p; done                # no GPU
-(cd collector && go test .)                                         # the preparation's
+odin check . -vet -vet-packages:main,check,collector,cpu,gpu,render,spz,train,viewer,workflow,progress,ui,imgui_ui  # vet; -define:GUI=true too
+for p in cpu spz collector workflow progress ui; do odin test $p; done                # no GPU
 tools/run.sh ./osplat                                               # the photo paths on generated fixtures (needs numpy, Pillow)
 ```
 
@@ -21,6 +20,7 @@ Each folder is one Odin package; a package imports only the ones below it in thi
 | `ui/imgui/` | [the interface](gui.md) in Dear ImGui, & its bindings; only compiled with `-define:GUI=true` |
 | `ui/` | what the interface shows & may be asked, without a toolkit |
 | `workflow/` | `osplat make`: the steps from a video, each its own process; a process run beside a window |
+| `collector/` | `osplat collector`, `make`'s step 1: videos to frames, COLMAP's cameras, up & metres ([collector](collector.md)) |
 | `train/` | training on the GPU: blend, projection, step, loss & Adam, SH, Brush's refine, repair, photos, the sensitivity score, export |
 | `render/` | the viewer's passes: splats, mesh, grid, draw, project, sort, scan, tiles, the game camera's target, the GPU timer |
 | `../owgpu/` | `gpu/`: the device & surface, and the buffer helpers every pass uses; `draw/mesh.odin`: the interface's triangles over the frame |
@@ -29,11 +29,11 @@ Each folder is one Odin package; a package imports only the ones below it in thi
 | `spz/` | `.spz` load and export through ospz; `--export` & `X`: a cut's records copied to `.ply` or `.spz` |
 | `cpu/` | the f64 references every GPU stage is checked against, and everything that needs no GPU (loading, cameras, cuts, recipes); its tests |
 
-Beside the packages: `collector/` (Go) prepares videos for `make`; `tools/` makes what CI tests the photo paths on (`photo_scene.py`: a ground & box scene, its photos & COLMAP model; `synth/`: a ground, house & tree `.ply` of any size; `run.sh`: runs and judges them) & holds `corrected_cameras.py` ([triangles](triangles.md)), and `.github/` holds CI.
+Beside the packages: `tools/` makes what CI tests the photo paths on (`photo_scene.py`: a ground & box scene, its photos & COLMAP model; `synth/`: a ground, house & tree `.ply` of any size; `run.sh`: runs and judges them) & holds `corrected_cameras.py` ([triangles](triangles.md)), and `.github/` holds CI.
 
 ## CI
 
-Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows/ci.yml`; the toolchain as in Setup, in `.github/actions/setup`): build, vet, the CPU tests & the collector's; `--check all` on `assets/lizard.spz` (about 7 minutes); and `tools/run.sh`: `--check colmap` on a clean model & one with a photo posed 3° off, judging on held-out photos (with SH, & the bake), training a capture with a cut & exposure, both recipes from COLMAP's points (SH, refine, 3D filter, LOD cut, bake repair), a run killed at a save & resumed against an unbroken one, a capture's SH through training & back, a capture with floaters trained on by MCMC & cleaned, the default cap on a small device, `osplat make` from a prepared flight, killed & run again, and `--check all` on a 200 K synthetic scene.
+Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows/ci.yml`; the toolchain as in Setup, in `.github/actions/setup`): build, vet & the CPU tests; `--check all` on `assets/lizard.spz` (about 7 minutes); and `tools/run.sh`: `--check colmap` on a clean model & one with a photo posed 3° off, judging on held-out photos (with SH, & the bake), training a capture with a cut & exposure, both recipes from COLMAP's points (SH, refine, 3D filter, LOD cut, bake repair), a run killed at a save & resumed against an unbroken one, a capture's SH through training & back, a capture with floaters trained on by MCMC & cleaned, the default cap on a small device, `osplat make` from a prepared flight, killed & run again, and `--check all` on a 200 K synthetic scene.
 
 ## Checks
 

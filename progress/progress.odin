@@ -1,9 +1,8 @@
 package progress
 
 // How far a long run is, for whatever shows it. With OSPLAT_PROGRESS=1 in the
-// environment `osplat make`, the training and the collector (which has the
-// same in collector/progress.go) print a line for each bit of progress beside
-// what they say to people:
+// environment `osplat make`, the training and the collector print a line for
+// each bit of progress beside what they say to people:
 //
 //   @@osplat {"stage":"train","done":1200,"total":30000}
 //

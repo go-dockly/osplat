@@ -1,7 +1,7 @@
 package cpu
 
 // A COLMAP model in text form, the photos' cameras for training (next step 2,
-// stage 6). The collector (go-dockly/missions, cmd/collector) leaves one in
+// stage 6). The collector (collector/) leaves one in
 // recon/undistorted/sparse/0: aligned (up is -y, metres, take-off at y = 0)
 // and undistorted, so every camera is a pinhole and the photos beside it in
 // images/ have no lens distortion left to undo.

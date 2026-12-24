@@ -26,7 +26,7 @@ runs:
       run: |
         sudo apt-get update -qq
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-          clang-18 llvm-18-dev libglfw3-dev mesa-vulkan-drivers libvulkan1 vulkan-tools xvfb \
+          clang-18 llvm-18-dev ffmpeg libglfw3-dev mesa-vulkan-drivers libvulkan1 vulkan-tools xvfb \
           python3-numpy python3-pil > /dev/null
 
     - name: Cache Odin

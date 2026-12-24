@@ -82,17 +82,6 @@ run_logged :: proc(cmd: []string, log: string, append_to: bool) -> bool {
 	return werr == nil && st.exited && st.exit_code == 0
 }
 
-// What cmd prints, trimmed; "" if it failed.
-@(private)
-said :: proc(cmd: ..string) -> string {
-	st, out, errs, err := os.process_exec({command = cmd}, context.allocator)
-	if err != nil || st.exit_code != 0 {
-		fmt.eprintf("%s", string(errs))
-		return ""
-	}
-	return strings.trim_space(string(out))
-}
-
 // Whether a program is there to run; says what to install if not.
 @(private)
 can_run :: proc(cmd: ..string) -> bool {
@@ -100,35 +89,4 @@ can_run :: proc(cmd: ..string) -> bool {
 	if err == nil do return true
 	fmt.eprintfln("make: cannot run %s: brew install ffmpeg colmap", cmd[0])
 	return false
-}
-
-// The collector beside osplat, built from collector/ when it is missing or
-// older than its sources.
-@(private)
-find_collector :: proc(home: string) -> (path: string, ok: bool) {
-	dir := fmt.aprintf("%s/collector", home)
-	path = fmt.aprintf("%s/collector", dir)
-	built, err := os.stat(path, context.allocator)
-	stale := err != nil
-	if entries, derr := os.read_all_directory_by_path(dir, context.allocator); derr == nil {
-		for e in entries do if strings.has_suffix(e.name, ".go") && !strings.has_suffix(e.name, "_test.go") {
-			if err == nil && e.modification_time._nsec > built.modification_time._nsec do stale = true
-		}
-	} else if stale {
-		fmt.eprintfln("make: no collector in %s: run osplat from its own folder (the repository), where collector/ is", dir)
-		return
-	}
-	if !stale do return path, true
-	fmt.println("building the collector (once)")
-	st, _, errs, berr := os.process_exec({command = {"go", "build", "-o", "collector", "."}, working_dir = dir}, context.allocator)
-	if berr != nil {
-		if err == nil do return path, true // an older one works
-		fmt.eprintln("make: Go is needed once, to build the collector: brew install go")
-		return
-	}
-	if st.exit_code != 0 {
-		fmt.eprintfln("make: go build in %s failed:\n%s", dir, string(errs))
-		return
-	}
-	return path, true
 }

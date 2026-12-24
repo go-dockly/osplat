@@ -1,10 +1,9 @@
 # The collector: from video to cameras
 
-`collector/` (Go, standard library only) is step 1 of `osplat make`: it turns drone videos into a small, sharp, non-redundant set of photos and, through COLMAP, into camera poses to train on. `make` builds & runs it; its stages can also be run by hand to tune them. It came from go-dockly/missions, where the mission notes still are. What to film: [workflow.md](workflow.md); choosing among old footage: [footage.md](footage.md).
+`osplat collector` (`collector/`) is step 1 of `osplat make`: it turns drone videos into a small, sharp, non-redundant set of photos and, through COLMAP, into camera poses to train on. Its stages can also be run by hand to tune them. It came from go-dockly/missions, where the mission notes still are, & was in Go at first: datasets that one made go on here, with nothing made again. What to film: [workflow.md](workflow.md); choosing among old footage: [footage.md](footage.md).
 
 ```bash
-cd collector && go build -o collector . && cd ..
-C=collector/collector; D=missions/home                     # D: the dataset, make's --work
+C="./osplat collector"; D=missions/home                    # D: the dataset, make's --work
 $C extract --input $D --output $D --interval 250ms         # frames & shot cuts
 $C analyze --dataset $D                                    # a score per frame, cached
 $C select  --dataset $D && open $D/sheet.html              # which are kept, & why not: tune by eye
@@ -12,7 +11,7 @@ $C reconstruct --dataset $D --cameras collector/cameras.json  # COLMAP, aligned 
 $C report --dataset $D                                     # what it gave, what to fly again
 ```
 
-`run` does them all; every stage is skipped when its input has not changed. After tuning by hand, `osplat make` finds the finished model & keeps it. `collector/cameras.json` remembers cameras COLMAP has calibrated, so the next flight with that drone starts from them.
+`run` does them all (`$C run -h`: its flags); every stage is skipped when its input has not changed. After tuning by hand, `osplat make` finds the finished model & keeps it. `collector/cameras.json` remembers cameras COLMAP has calibrated, so the next flight with that drone starts from them.
 
 ## Layout
 
@@ -125,6 +124,7 @@ Each stage records its inputs in `state.json`; a new selection or a new camera p
 
 ## Limits
 
+- `state.json` holds the alignment by all its digits, but one that differs only in the last of them (another processor, another compiler) counts as the same.
 - Manifest timestamps are nominal (index × interval), not source timestamps.
 - `reconstruct` assumes the frames of one video are in order (sequential matching); loops back to the start are only found within `--overlap` frames.
 - Alignment models one global shift. Forward flight and zoom are measured as residual, not as shift.

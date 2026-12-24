@@ -25,7 +25,7 @@ odin build . -out:osplat -o:speed -define:GUI=true
 
 The result is written into the folder of videos (`home/home.ply`), or beside the one video. Several videos: `--matcher loops` is on by itself. `F1` hides the panel, `--no-gui` leaves it out. `Esc` does not quit while something is made.
 
-It still needs what `make` needs: ffmpeg, COLMAP, Go once, & osplat in its own folder.
+It still needs what `make` needs: ffmpeg & COLMAP.
 
 ## How it is put together
 

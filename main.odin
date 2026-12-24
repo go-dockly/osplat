@@ -21,6 +21,7 @@ import "core:os"
 import "vendor:glfw"
 
 import "check"
+import "collector"
 import "cpu"
 import "../owgpu/gpu"
 import "render"
@@ -36,6 +37,7 @@ SPLAT_BUFFER_BYTES :: u64(8_540_000 * 32)
 main :: proc() {
 	// the whole way from a video, each step this program again
 	if len(os.args) > 1 && os.args[1] == "make" do os.exit(workflow.make_scene(os.args[2:]))
+	if len(os.args) > 1 && os.args[1] == "collector" do os.exit(collector.command(os.args[2:]))
 	if len(os.args) > 1 && os.args[1] == "sky" {
 		again := len(os.args) == 4 && os.args[3] == "--again"
 		if len(os.args) != 3 && !again {

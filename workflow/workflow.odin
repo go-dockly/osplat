@@ -2,7 +2,7 @@ package workflow
 
 // osplat make VIDEO: a drone video in, a splat of the place out.
 //
-//   1 prepare  the collector (collector/, Go): sharp frames from the video,
+//   1 prepare  the collector (collector/): sharp frames from the video,
 //              COLMAP's cameras, the model turned upright and into metres
 //              from the drone's telemetry, photos undistorted
 //   2 train    osplat on those photos, from COLMAP's points or a capture
@@ -10,7 +10,7 @@ package workflow
 //   4 report   what the capture gave, and what to fly again
 //   5 view     the tour round it
 //
-// Every step runs as its own process (this program again, or the collector),
+// Every step runs as its own process (this program again),
 // with the same flags anyone can give by hand; the command is printed. What
 // is finished is skipped when nothing it was made from has changed, and
 // training goes on from its last save, so the same command again is always
@@ -28,6 +28,7 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 
+import "../collector"
 import "../progress"
 
 STEPS :: 30000       // from COLMAP's points
@@ -73,7 +74,7 @@ usage :: proc() {
   --colmap BIN      the colmap to run
   --redo            go through the preparation again (only what changed is made again)
   --no-view         do not open the viewer at the end
-needs ffmpeg and colmap 4 (brew install ffmpeg colmap), and Go once, to build the collector`)
+needs ffmpeg and colmap 4 (brew install ffmpeg colmap)`)
 }
 
 parse :: proc(args: []string) -> (o: Options, ok: bool) {
@@ -230,9 +231,10 @@ make_scene :: proc(args: []string) -> int {
 		fmt.eprintfln("make: where is osplat? %v", xerr)
 		return 1
 	}
-	home := filepath.dir(self)
-	collector := find_collector(home) or_else ""
-	if collector == "" do return 1
+	// what COLMAP learned of the cameras: in the repository, for the next
+	// place; without it (osplat installed on its own), in WORK
+	cameras := fmt.aprintf("%s/collector/cameras.json", filepath.dir(self))
+	if !os.is_dir(filepath.dir(cameras)) do cameras = fmt.aprintf("%s/cameras.json", o.work)
 
 	recon := fmt.aprintf("%s/recon", o.work)
 	model := fmt.aprintf("%s/undistorted", recon)
@@ -240,14 +242,14 @@ make_scene :: proc(args: []string) -> int {
 
 	// ---- 1 prepare
 	step(1, "photos and cameras")
-	status := said(collector, "status", "--input", o.input, "--dataset", o.work)
+	status := collector.dataset_status(o.input, o.work)
 	if status == "ready" && !o.redo {
 		fmt.printfln("done before, kept: %s (--redo goes through it again)", model)
 	} else {
-		if status != "ready" do fmt.printfln("%s", status)
+		if status != "ready" do fmt.println(status)
 		if !can_run("ffmpeg", "-version") || !can_run("ffprobe", "-version") || !can_run(o.colmap, "-h") do return 1
 		cmd := make([dynamic]string)
-		append(&cmd, collector, "run", "--input", o.input, "--dataset", o.work, "--colmap", o.colmap, "--cameras", fmt.aprintf("%s/collector/cameras.json", home))
+		append(&cmd, self, "collector", "run", "--input", o.input, "--dataset", o.work, "--colmap", o.colmap, "--cameras", cameras)
 		if o.matcher != "" do append(&cmd, "--matcher", o.matcher)
 		if o.interval != "" do append(&cmd, "--interval", o.interval)
 		if !run(cmd[:]) do return failed("the preparation")
@@ -313,7 +315,7 @@ make_scene :: proc(args: []string) -> int {
 	step(4, "report")
 	progress.say({stage = "report"})
 	report := beside(o.out, "_report.md")
-	run({collector, "report", "--dataset", o.work, "--log", log, "--out", report}) // a report missing is no reason to fail
+	run({self, "collector", "report", "--dataset", o.work, "--log", log, "--out", report}) // a report missing is no reason to fail
 	fmt.printfln("\nmake: done: %s   (%s; %s for sandtable)", o.out, report, beside(o.out, "_baked.ply"))
 
 	// ---- 5 view

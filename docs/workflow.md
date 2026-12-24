@@ -90,8 +90,7 @@ Training takes hours at full length. For a first look whether the footage is any
 
 1. **Prepare** with the collector alone (skip this if `make` has run on the folder: it is done):
    ```
-   (cd collector && go build -o collector .)
-   collector/collector run --input flights/home --dataset flights/home --cameras collector/cameras.json
+   ./osplat collector run --input flights/home --dataset flights/home --cameras collector/cameras.json
    ```
    Several clips: add `--matcher loops`.
 2. **Train in Brush** on what that made:

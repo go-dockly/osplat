@@ -11,10 +11,10 @@ package workflow
 
 import "core:fmt"
 import "core:os"
-import "core:slice"
 import "core:strings"
 import "core:time"
 
+import "../collector"
 import "../progress"
 
 JOB_LINES :: 200               // of its output kept
@@ -130,22 +130,12 @@ job_destroy :: proc(j: ^Job) {
 
 // ---- what a window asks before it starts a make
 
-VIDEO_EXTENSIONS := []string{".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".mpg", ".mpeg", ".mts", ".m2ts", ".3gp"} // collector/extract.go's
-
-is_video :: proc(path: string) -> bool {
-	return slice.contains(VIDEO_EXTENSIONS, strings.to_lower(os.ext(path), context.temp_allocator))
-}
-
 // The videos under a folder as the collector finds them, or 1 for a video;
 // 0 for anything else.
-count_videos :: proc(path: string) -> (n: int) {
-	info, err := os.stat(path, context.temp_allocator)
-	if err != nil do return 0
-	if info.type != .Directory do return 1 if is_video(path) else 0
-	w := os.walker_create(path)
-	defer os.walker_destroy(&w)
-	for f in os.walker_walk(&w) do if f.type == .Regular && is_video(f.name) do n += 1
-	return
+count_videos :: proc(path: string) -> int {
+	context.allocator = context.temp_allocator
+	videos, _ := collector.find_videos(path)
+	return len(videos)
 }
 
 // Where a window has make write the result of `input`: in the folder itself,
