@@ -50,6 +50,8 @@ TRI_SAMPLES_FULL_FROM :: 25000  // all of --tri-samples
 TRI_ROOM :: 1.5                 // times what is needed, when buffers are made
 TRI_LOG_LINES :: 30
 TRI_OPEN_MOST :: 0.1            // of the background, where the exposure is fitted
+TRI_COPY_OPEN :: 0.5            // --tri-copy: where the splats let this much light through there is nothing
+TRI_COPY_UNSURE :: 0.1          // & where this much, it is not said
 
 Tri_Train_Options :: struct {
 	colmap_dir: string,
@@ -61,6 +63,7 @@ Tri_Train_Options :: struct {
 	samples:    int,    // a pixel each way, at the end: 1, 2 or 4
 	exposure:   bool,
 	sky:        bool,   // --photo-sky
+	copy:       bool,   // --tri-copy: trained on pictures of `splats`, not on the photos
 	hold_out:   cpu.Hold_Out,
 	all_photos: bool,
 	renders:    string, // a folder for the held-out photos beside the opaque picture; "": none
@@ -84,6 +87,7 @@ Tri_Run :: struct {
 	held:    [dynamic]int,
 	rgb:     [][]u8,
 	sky:     []cpu.Sky_View, // --photo-sky: where each photo shows open sky; nil: not asked for
+	open:    []cpu.Sky_View, // --tri-copy: where the splats show nothing solid, in the photos trained on
 	radius:  f64,
 	mesh:    cpu.Tri_Mesh,
 	most:    int,
@@ -103,6 +107,7 @@ tri_run_destroy :: proc(run: ^Tri_Run) {
 	gpu.release_buffer(run.log)
 	cpu.tri_mesh_destroy(&run.mesh)
 	sky_free(run.sky)
+	sky_free(run.open)
 	for r in run.rgb do delete(r)
 	delete(run.rgb)
 	delete(run.used)
@@ -174,8 +179,11 @@ tri_run_photos :: proc(run: ^Tri_Run) -> bool {
 		defer cpu.train_capture_destroy(&c)
 		run.mesh = cpu.tri_from_splats(c.splats, run.most)
 		fmt.printfln("triangles: %d of the %d splats of %s as triangles, those of opacity %.1f and more; at most %d triangles", len(run.mesh.index), len(c.splats), run.o.splats, cpu.TRI_SPLAT_LEAST, run.most)
-		if len(run.mesh.index) == 0 do fmt.eprintln("triangles: no splat to start from")
-		return len(run.mesh.index) > 0
+		if len(run.mesh.index) == 0 {
+			fmt.eprintln("triangles: no splat to start from")
+			return false
+		}
+		return !run.o.copy || tri_run_copy(run, c.splats)
 	}
 	run.mesh = cpu.tri_from_points(ps.model.points, max(run.most / 2, 1))
 	fmt.printfln(
@@ -189,7 +197,77 @@ tri_run_photos :: proc(run: ^Tri_Run) -> bool {
 @(private = "file")
 tri_run_target :: proc(run: ^Tri_Run, i: int, tgt: [][4]f32) {
 	photo_to_target(run.rgb[i], tgt)
-	if run.sky != nil do photo_sky_to_target(run.sky[i], run.ps.w, run.ps.h, tgt)
+	if run.open != nil && run.open[i].mask != nil do photo_sky_to_target(run.open[i], run.ps.w, run.ps.h, tgt)
+	else if run.sky != nil do photo_sky_to_target(run.sky[i], run.ps.w, run.ps.h, tgt)
+}
+
+// --tri-copy: in place of every photo trained on, the splats from its camera. A
+// triangle has one colour, a photo what the sun did that moment: where a roof
+// shone it is brown in one & white in the next, no triangle does for both, & they
+// came out as shards. The splats' base colour is one a place, in all pictures,
+// & so is their brightness. Where they let most of the light through is open, as
+// the sky is; where some, nobody knows. Where they are solid that goes before a
+// sky mask, which now & then takes a white wall for sky. The held-out photos
+// stay photos. Tried: photos where they agree with the splats, for their detail;
+// the shards came back.
+@(private = "file")
+tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
+	g, w, h := run.g, run.ps.w, run.ps.h
+	px := w * h
+	if len(splats) * 64 > int(photo_binding_limit(g)) {
+		fmt.eprintfln("triangles: --tri-copy: %d splats need %d MiB in one binding; the adapter binds %d MiB", len(splats), len(splats) * 64 >> 20, photo_binding_limit(g) >> 20)
+		return false
+	}
+	params := make([]Splat_32, len(splats))
+	defer delete(params)
+	for s, i in splats do params[i] = splat_32(s)
+	st := photo_step_init(g, &run.ps, params, 0) or_return
+	defer step_destroy(&st)
+	bg8 := render.BACKGROUND
+	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
+	got := make([][4]f32, px)
+	defer delete(got)
+	run.open = make([]cpu.Sky_View, len(run.rgb))
+	t0 := time.tick_now()
+	open, unsure := 0, 0
+	for i, n in run.used {
+		args: [4]u32
+		for {
+			project_set_camera(g, &st.tp, photo_camera(&run.ps, i, run.extent))
+			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+			step_encode(&st, enc, nil, true)
+			gpu.submit_wait(g, enc)
+			gpu.read_rows(g, st.pair_args, args[:]) or_return
+			if args[2] <= st.capacity || st.capacity >= u32(photo_binding_limit(g) / 4) do break
+			want := u32(min(u64(args[2]) * 5 / 4, u64(max(u32)))) // & some for the photos still to come
+			step_destroy(&st)
+			st = photo_step_init(g, &run.ps, params, want) or_return
+		}
+		gpu.read_rows(g, st.tb.image, got) or_return
+		mask := make([]u8, px)
+		for p, k in got {
+			T := clamp(p.a, 0, 1)
+			if T > TRI_COPY_UNSURE {
+				mask[k] = cpu.SKY_YES if T > TRI_COPY_OPEN else cpu.SKY_EDGE_VALUE
+				open += int(T > TRI_COPY_OPEN)
+				unsure += int(T <= TRI_COPY_OPEN)
+			}
+			for c in 0 ..< 3 do run.rgb[i][3 * k + c] = u8(clamp((p[c] - T * bg[c]) / max(1 - T, 1e-3), 0, 1) * 255 + 0.5)
+		}
+		if sky := run.sky[i] if run.sky != nil else {}; sky.mask != nil {
+			for y in 0 ..< h do for x in 0 ..< w {
+				if sky.mask[y * sky.h / h * sky.w + x * sky.w / w] == cpu.SKY_YES && mask[y * w + x] != cpu.SKY_NONE do mask[y * w + x] = cpu.SKY_YES
+			}
+		}
+		run.open[i] = {w = w, h = h, mask = mask}
+		progress.count("copy", n + 1, len(run.used))
+	}
+	all := f64(len(run.used) * px)
+	fmt.printfln(
+		"triangles: --tri-copy: trained on the splats as the %d photos' cameras see them, drawn in %.1f s  |  %.1f%% of that open, %.1f%% neither open nor solid & left out",
+		len(run.used), time.duration_seconds(time.tick_since(t0)), 100 * f64(open) / all, 100 * f64(unsure) / all,
+	)
+	return true
 }
 
 @(private = "file")
@@ -276,7 +354,7 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 		bg, sky: [3]f32
 		for &c in bg do c = rand.float32(gen)
 		run.look.background = {f64(bg.r), f64(bg.g), f64(bg.b)}
-		if run.sky != nil {
+		if run.sky != nil || run.open != nil {
 			for &c in sky do c = rand.float32(gen)
 			fit_set_sky(g, &run.st.fit, true, bg, sky)
 		}

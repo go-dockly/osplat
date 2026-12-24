@@ -14,12 +14,19 @@ They start from a trained scene of splats, here `make`'s. `--from-points` in its
 | `--export OUT.glb` | glTF, y up, a colour a vertex, unlit, both sides drawn. `OUT.ply`: the same as a mesh in COLMAP's frame, as osplat's other `.ply` |
 | `SCENE.ply` | the splats to start from, base colour only: with SH, take the baked file. The cameras must be those it was trained with: after `--photo-poses` the corrected ones, which `tools/corrected_cameras.py` puts into a copy of the model |
 | `--max-splats N` | the most triangles, default 3000000; of a scene with more splats, those that cover most |
+| `--tri-copy` | trained on the splats as the photos' cameras see them, not on the photos. For what shone in the sun (below) |
 | `--tri-samples N` | N x N samples a pixel by the end: 1, 2 (default), 4. Draw the mesh with as much anti-aliasing as it was trained with |
 | `--photo-renders DIR` | the held-out photos, each beside what an engine draws |
 | `--photo-sky` | no triangles where the photos show open sky, & the sky left out of the scores. Worth more here than for splats: a triangle in the sky ends opaque |
 | `--photo-size`, `--photo-exposure`, `--hold-out`, `--hold-out-video`, `--all-photos` | as for splats |
 
-Not yet: `make`, `--resume`, SH, LOD, the viewer (open the `.glb` in Blender or an engine).
+Not yet: `make`, `--resume`, SH, LOD. `./osplat OUT.glb` shows it, as do Blender & the engines.
+
+## Sun on a roof
+
+A triangle has one colour. A roof that shone in some photos is white in those & brown in the rest: no triangle does for both, & it ends as shards. Splats take the shine up as view-dependent colour, & what `--bake` leaves is one colour a place. `--tri-copy` trains on that: the splats drawn from each photo's camera, in its place. Exposure needs no fitting then, & where the splats are solid they go before a sky mask, which now & then takes a white wall for sky. The scores are still against real photos.
+
+The price is that the mesh gets no sharper than the splats. South Building with a glare painted on one wall in 11 of 112 photos, 320 px, held out without it, SSIM: that wall 0.502 from the photos, 0.561 from the splats, its windows back & no shards; the rest 0.598 & 0.552, from splats that were small & soft (100 K). Tried: the photo wherever it agrees with the splats. The shards came back (0.518).
 
 ## Two scores
 
@@ -82,7 +89,8 @@ That flight again, 1920 x 1080, 15,000 steps on an M4 Pro, 85 photos held out:
 |---|---|---|---|---|
 | From 3 M of its 10 M splats | 15.9 dB, 0.458 | 18.2 dB | 1.7 M | 26 min |
 | From 6 M | 15.8 dB, 0.457 | 18.1 dB | 2.9 M | 31 min |
+| From 3 M, 30,000 steps | 16.0 dB, 0.466 | 18.3 dB | 1.8 M | 53 min |
 
-Twice the triangles are better while soft (0.526 for 0.499 at step 5,000) & no better solid: what costs most is turning solid.
+Twice the triangles are better while soft (0.526 for 0.499 at step 5,000) & no better solid, twice the steps hardly: what costs most is turning solid.
 
-A step takes about as long as a splat step. What a mesh saves is the drawing afterwards: `./osplat --mesh OUT.glb SCENE.ply` shows both ([commands](commands.md)).
+A step takes about as long as a splat step. What a mesh saves is the drawing afterwards. That flight at 1280 x 720 from one camera, M4 Pro: 10 M splats 49 ms a frame (20 fps), 1.78 M triangles with 4 samples a pixel 3.6 ms (277 fps). `./osplat --mesh OUT.glb SCENE.ply` shows both ([commands](commands.md)).

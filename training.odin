@@ -33,6 +33,7 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 			export     = opts.export,
 			most       = opts.max_splats,
 			samples    = opts.tri_samples,
+			copy       = opts.tri_copy,
 			exposure   = opts.photo_exposure,
 			sky        = opts.photo_sky,
 			hold_out   = opts.hold_out,

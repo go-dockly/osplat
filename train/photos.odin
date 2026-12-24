@@ -694,7 +694,6 @@ photo_judge_dc_upload :: proc(g: ^gpu.Device, st: ^Step, params: []Splat_32) {
 // The step's tile pairs grow to the most a photo wants: a low drone
 // photo of a dense capture wants more than step_capacity's share
 // per splat, and a clipped render would be judged.
-@(private = "file")
 photo_step_init :: proc(g: ^gpu.Device, ps: ^Photo_Set, params: []Splat_32, pairs: u32) -> (st: Step, ok: bool) {
 	st = step_init(g, u32(len(params)), u32(ps.w), u32(ps.h), pairs) or_return
 	wgpu.QueueWriteBuffer(g.queue, st.tp.params, 0, raw_data(params), uint(len(params) * 64))
