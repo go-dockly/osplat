@@ -51,6 +51,8 @@ TRI_ROOM :: 1.5                 // times what is needed, when buffers are made
 TRI_LOG_LINES :: 30
 TRI_OPEN_MOST :: 0.1            // of the background, where the exposure is fitted
 TRI_COPY_OPEN :: 0.5            // --tri-copy: where the splats let this much light through there is nothing
+TRI_AROUND_TURN :: 0.8          // --tri-around: radians round what a photo shows, either way
+TRI_AROUND_LIFT :: 0.7          // & up; down, a third of it
 TRI_BETWEEN_OF :: 8             // --tri-between: one of its so many nearest neighbours
 TRI_BETWEEN_BACK :: 0.25        // of the flight's radius, the furthest back
 TRI_COPY_UNSURE :: 0.1          // & where this much, it is not said
@@ -66,6 +68,7 @@ Tri_Train_Options :: struct {
 	exposure:   bool,
 	sky:        bool,   // --photo-sky
 	copy:       bool,   // --tri-copy: trained on pictures of `splats`, not on the photos
+	around:     int,    // --tri-around: & on this many a photo from round what it shows
 	between:    int,    // --tri-between: & on this many a photo from where none was taken
 	hold_out:   cpu.Hold_Out,
 	all_photos: bool,
@@ -205,16 +208,28 @@ tri_run_camera :: proc(run: ^Tri_Run, i: int) -> cpu.Project_Camera {
 	return photo_camera(&run.ps, i, run.extent) if i < n else run.extra[i - n]
 }
 
-// --tri-between: for each photo to train on, so many cameras somewhere between it
-// & one of its neighbours, & up to TRI_BETWEEN_BACK of the flight's radius further
-// back, where more is in the picture. Their pictures are the splats', as all are.
+// Cameras from which nothing was photographed, for each photo to train on so many.
+// --tri-between: somewhere between it & one of its neighbours, & up to
+// TRI_BETWEEN_BACK of the flight's radius further back. --tri-around: looking at
+// something the photo shows from up to TRI_AROUND_TURN beside it, higher or a
+// little lower, 0.7 to 2 times as far away: where one who looks at the model
+// stands. A gap that opens only from there no photo shows. Their pictures are the
+// splats', as all are, without what is nearer than any photo was taken from (or
+// half the way to what they look at): there the splats have their fog.
 @(private = "file")
-tri_run_between :: proc(run: ^Tri_Run) {
+tri_run_between :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) {
 	n, photos := len(run.ps.model.images), len(run.used)
 	views := make([]cpu.Mat4, photos)
 	defer delete(views)
 	for i, k in run.used do views[k] = photo_camera(&run.ps, i, run.extent).view
-	run.extra = make([]cpu.Project_Camera, photos * run.o.between)
+	eyes := make([]cpu.Vec3, photos)
+	defer delete(eyes)
+	up: cpu.Vec3 // the photos' own, together: a model need not stand upright
+	for v, k in views {
+		eyes[k] = cpu.view_eye(v)
+		up += {v[1, 0], v[1, 1], v[1, 2]}
+	}
+	run.extra = make([]cpu.Project_Camera, photos * (run.o.between + run.o.around))
 	rng := rand.create(23)
 	gen := rand.default_random_generator(&rng)
 	for &e, j in run.extra {
@@ -225,8 +240,15 @@ tri_run_between :: proc(run: ^Tri_Run) {
 		e.view = cpu.view_between(views[k], views[o], rand.float32_range(0.2, 0.8, gen), back)
 		// what is nearer than it went back is behind where photos were taken from:
 		// no photo shows it, & the splats have their fog there
-		cam := cpu.colmap_camera(run.ps.model, run.ps.model.images[run.used[k]].camera_id)^
 		e.near = max(e.near, back)
+		if j >= photos * run.o.between do if target, found := tri_run_target_of(splats, e, views[k], 2 * f32(run.radius), gen); found {
+			e.view = cpu.view_around(eyes[k], target, up, rand.float32_range(-1, 1, gen) * TRI_AROUND_TURN, rand.float32_range(-0.3, 1, gen) * TRI_AROUND_LIFT, rand.float32_range(0.7, 2, gen))
+			eye := cpu.view_eye(e.view)
+			clear := 0.5 * linalg.length(target - eye)
+			for o in eyes do clear = min(clear, linalg.length(o - eye))
+			e.near = max(photo_camera(&run.ps, run.used[k], run.extent).near, clear)
+		}
+		cam := cpu.colmap_camera(run.ps.model, run.ps.model.images[run.used[k]].camera_id)^
 		e.proj = cpu.colmap_proj(cam, run.ps.w, run.ps.h, e.near, e.far)
 	}
 	rgb := make([][]u8, n + len(run.extra))
@@ -235,6 +257,21 @@ tri_run_between :: proc(run: ^Tri_Run) {
 	delete(run.rgb)
 	run.rgb = rgb
 	for j in 0 ..< len(run.extra) do append(&run.used, n + j)
+}
+
+// Something solid in the middle of what a camera sees, no further than `far`.
+@(private = "file")
+tri_run_target_of :: proc(splats: []cpu.Train_Splat, cam: cpu.Project_Camera, view: cpu.Mat4, far: f32, gen: rand.Generator) -> (at: cpu.Vec3, ok: bool) {
+	for _ in 0 ..< 2000 {
+		s := splats[rand.int_max(len(splats), gen)]
+		if s.opacity_logit < 0 do continue
+		p := cpu.Vec3{f32(s.pos.x), f32(s.pos.y), f32(s.pos.z)}
+		t := view * [4]f32{p.x, p.y, p.z, 1}
+		if t.z > -cam.near || t.z < -far do continue
+		c := cam.proj * t
+		if abs(c.x) < 0.6 * c.w && abs(c.y) < 0.6 * c.w do return p, true
+	}
+	return
 }
 
 // Photo i as the loss's target, with where it shows sky.
@@ -259,7 +296,7 @@ tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
 	g, w, h := run.g, run.ps.w, run.ps.h
 	px := w * h
 	photos := len(run.used)
-	if run.o.between > 0 do tri_run_between(run)
+	if run.o.between + run.o.around > 0 do tri_run_between(run, splats)
 	if len(splats) * 64 > int(photo_binding_limit(g)) {
 		fmt.eprintfln("triangles: --tri-copy: %d splats need %d MiB in one binding; the adapter binds %d MiB", len(splats), len(splats) * 64 >> 20, photo_binding_limit(g) >> 20)
 		return false
@@ -311,7 +348,7 @@ tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
 	all := f64(len(run.used) * px)
 	fmt.printfln(
 		"triangles: --tri-copy: trained on the splats as the %d photos' cameras see them%s, drawn in %.1f s  |  %.1f%% of that open, %.1f%% neither open nor solid & left out",
-		photos, fmt.tprintf(" & %d between those", len(run.extra)) if len(run.extra) > 0 else "", time.duration_seconds(time.tick_since(t0)), 100 * f64(open) / all, 100 * f64(unsure) / all,
+		photos, fmt.tprintf(" & %d from where no photo was taken", len(run.extra)) if len(run.extra) > 0 else "", time.duration_seconds(time.tick_since(t0)), 100 * f64(open) / all, 100 * f64(unsure) / all,
 	)
 	return true
 }

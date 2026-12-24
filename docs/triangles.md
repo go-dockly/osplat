@@ -15,7 +15,8 @@ They start from a trained scene of splats, here `make`'s. `--from-points` in its
 | `SCENE.ply` | the splats to start from, base colour only: with SH, take the baked file. The cameras must be those it was trained with: after `--photo-poses` the corrected ones, which `tools/corrected_cameras.py` puts into a copy of the model |
 | `--max-splats N` | the most triangles, default 3000000; of a scene with more splats, those that cover most |
 | `--tri-copy` | trained on the splats as the photos' cameras see them, not on the photos. For what shone in the sun (below) |
-| `--tri-between N` | with it: N more pictures a photo, from where none was taken (below) |
+| `--tri-around N` | with it: N more pictures a photo, from round what it shows (below) |
+| `--tri-between N` | the same from between it & a neighbour; `--tri-around` does more |
 | `--tri-samples N` | N x N samples a pixel by the end: 1, 2 (default), 4. Draw the mesh with as much anti-aliasing as it was trained with |
 | `--photo-renders DIR` | the held-out photos, each beside what an engine draws |
 | `--photo-sky` | no triangles where the photos show open sky, & the sky left out of the scores. Worth more here than for splats: a triangle in the sky ends opaque |
@@ -40,6 +41,9 @@ The splats can be drawn from anywhere, so `--tri-between N` adds N cameras a pho
 | 1,344 steps | 16.4 dB, 0.522 | 17.9 dB, 0.550 |
 | 2,688 steps | 16.8 dB, 0.532 | 18.1 dB, 0.568 |
 | 2,688 steps, `--tri-between 1` | 17.4 dB, 0.554 | 17.9 dB, 0.564 |
+| 2,688 steps, `--tri-around 1` | 18.7 dB, 0.617 | 17.8 dB, 0.560 |
+
+`--tri-around N` turns round something each photo shows, up to 46° to either side, higher & up to twice as far off. That is where one who looks at the model stands, & where the flight's roof had holes that no photo, & no camera between two, could see.
 
 Twice the pictures want twice the steps. It mends what the splats have right; where they have fog, only more footage helps.
 
@@ -106,6 +110,7 @@ That flight again, 1920 x 1080, 15,000 steps on an M4 Pro, 85 photos held out:
 | From 6 M | 15.8 dB, 0.457 | 18.1 dB | 2.9 M | 31 min |
 | From 3 M, 30,000 steps | 16.0 dB, 0.466 | 18.3 dB | 1.8 M | 53 min |
 | From 3 M, `--tri-copy` | 16.1 dB, 0.478 | 18.3 dB | 1.7 M | 25 min |
+| & `--tri-between 1`, 30,000 steps | 16.3 dB, 0.489 | 18.4 dB | 1.7 M | 53 min |
 
 Twice the triangles are better while soft (0.526 for 0.499 at step 5,000) & no better solid, twice the steps hardly: what costs most is turning solid.
 

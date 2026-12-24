@@ -39,6 +39,7 @@ Options :: struct {
 	sh_degree:     int,      // --sh-degree: SH trained beside the colour and written with it (0059)
 	recipe:        cpu.Recipe, // --recipe: how splats densify; --from-points: brush (default since 0066) or mcmc; a capture: mcmc
 	recipe_set:    bool,
+	tri_around:    int,      // --tri-around: with it, so many a photo from round what the photo shows
 	tri_between:   int,      // --tri-between: with it, so many pictures a photo from cameras between the photos'
 	tri_copy:      bool,     // --tri-copy: triangles trained on pictures of the splats they start from
 	tri_samples:   int,      // --tri-samples: a pixel each way at the end of --recipe triangles; 0: 2
@@ -165,6 +166,8 @@ usage :: proc() {
                  it. Base colour only is read: of a scene with SH take the baked file. No --photo-exposure
   --tri-between N  with --tri-copy: & on N more pictures a photo, of the splats from between it & a neighbour &
                  a little further back. For views the photos do not have. Twice the pictures want twice the steps
+  --tri-around N  the same from round what each photo shows: beside it, higher, further away, where one who looks at
+                 the model stands. The better of the two
   --tri-samples N  --recipe triangles: N x N samples a pixel by the end of the run, 1, 2 (default) or 4: as the
                  engine's anti-aliasing. 4 costs memory & time (16 samples a pixel)
   --min-scale-factor X  --recipe brush: the Mip-Splatting 3D filter, each splat's axes floored at
@@ -439,6 +442,10 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.recipe_set = true
 		case "--tri-copy":
 			o.tri_copy = true
+		case "--tri-around":
+			v := next(args, &i) or_return
+			o.tri_around = strconv.parse_int(v) or_return
+			if o.tri_around < 0 || o.tri_around > 8 do return o, false
 		case "--tri-between":
 			v := next(args, &i) or_return
 			o.tri_between = strconv.parse_int(v) or_return
@@ -554,8 +561,8 @@ resolve_triangles :: proc(o: ^Options) -> bool {
 		fmt.eprintln("triangles: not with --recipe triangles (yet): --sh-degree, --bake, --lod-*, --resume, --save-every, --min-scale-factor, --photo-lr, --photo-exposure-from, --photo-poses, --photo-solid, --cut")
 		return false
 	}
-	if o.tri_between > 0 && !o.tri_copy {
-		fmt.eprintln("triangles: --tri-between N draws the splats from where no photo was taken: it goes with --tri-copy")
+	if (o.tri_between > 0 || o.tri_around > 0) && !o.tri_copy {
+		fmt.eprintln("triangles: --tri-between N & --tri-around N draw the splats from where no photo was taken: they go with --tri-copy")
 		return false
 	}
 	if o.tri_copy && (o.path == "" || o.photo_exposure) {
@@ -638,8 +645,8 @@ resolve_options :: proc(o: ^Options) -> bool {
 		return false
 	}
 	triangles := o.recipe_set && o.recipe == .Triangles
-	if !triangles && (o.tri_samples > 0 || o.tri_copy || o.tri_between > 0 || strings.has_suffix(strings.to_lower(o.export, context.temp_allocator), ".glb")) {
-		fmt.eprintln("photos: --tri-samples, --tri-copy, --tri-between and --export OUT.glb go with --recipe triangles")
+	if !triangles && (o.tri_samples > 0 || o.tri_copy || o.tri_between > 0 || o.tri_around > 0 || strings.has_suffix(strings.to_lower(o.export, context.temp_allocator), ".glb")) {
+		fmt.eprintln("photos: --tri-samples, --tri-copy, --tri-between, --tri-around and --export OUT.glb go with --recipe triangles")
 		return false
 	}
 	if triangles do return resolve_triangles(o)
