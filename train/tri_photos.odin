@@ -95,6 +95,7 @@ Tri_Run :: struct {
 	sky:     []cpu.Sky_View, // --photo-sky: where each photo shows open sky; nil: not asked for
 	extra:   []cpu.Project_Camera, // --tri-between: their cameras; in used, rgb & open they come after the photos
 	open:    []cpu.Sky_View, // --tri-copy: where the splats show nothing solid, in the photos trained on
+	splats:  []Splat_32, // --tri-copy: what it is copied from
 	radius:  f64,
 	mesh:    cpu.Tri_Mesh,
 	most:    int,
@@ -120,6 +121,7 @@ tri_run_destroy :: proc(run: ^Tri_Run) {
 	delete(run.used)
 	delete(run.held)
 	delete(run.extra)
+	delete(run.splats)
 	photo_set_destroy(&run.ps)
 }
 
@@ -217,11 +219,11 @@ tri_run_camera :: proc(run: ^Tri_Run, i: int) -> cpu.Project_Camera {
 // splats', as all are, without what is nearer than any photo was taken from (or
 // half the way to what they look at): there the splats have their fog.
 @(private = "file")
-tri_run_between :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) {
-	n, photos := len(run.ps.model.images), len(run.used)
+tri_run_between :: proc(run: ^Tri_Run, seed: u64) {
+	photos := len(run.used) - len(run.extra)
 	views := make([]cpu.Mat4, photos)
 	defer delete(views)
-	for i, k in run.used do views[k] = photo_camera(&run.ps, i, run.extent).view
+	for i, k in run.used[:photos] do views[k] = photo_camera(&run.ps, i, run.extent).view
 	eyes := make([]cpu.Vec3, photos)
 	defer delete(eyes)
 	up: cpu.Vec3 // the photos' own, together: a model need not stand upright
@@ -229,8 +231,7 @@ tri_run_between :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) {
 		eyes[k] = cpu.view_eye(v)
 		up += {v[1, 0], v[1, 1], v[1, 2]}
 	}
-	run.extra = make([]cpu.Project_Camera, photos * (run.o.between + run.o.around))
-	rng := rand.create(23)
+	rng := rand.create(seed)
 	gen := rand.default_random_generator(&rng)
 	for &e, j in run.extra {
 		k := j % photos
@@ -241,7 +242,7 @@ tri_run_between :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) {
 		// what is nearer than it went back is behind where photos were taken from:
 		// no photo shows it, & the splats have their fog there
 		e.near = max(e.near, back)
-		if j >= photos * run.o.between do if target, found := tri_run_target_of(splats, e, views[k], 2 * f32(run.radius), gen); found {
+		if j >= photos * run.o.between do if target, found := tri_run_target_of(run.splats, e, views[k], 2 * f32(run.radius), gen); found {
 			e.view = cpu.view_around(eyes[k], target, up, rand.float32_range(-1, 1, gen) * TRI_AROUND_TURN, rand.float32_range(-0.3, 1, gen) * TRI_AROUND_LIFT, rand.float32_range(0.7, 2, gen))
 			eye := cpu.view_eye(e.view)
 			clear := 0.5 * linalg.length(target - eye)
@@ -251,21 +252,15 @@ tri_run_between :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) {
 		cam := cpu.colmap_camera(run.ps.model, run.ps.model.images[run.used[k]].camera_id)^
 		e.proj = cpu.colmap_proj(cam, run.ps.w, run.ps.h, e.near, e.far)
 	}
-	rgb := make([][]u8, n + len(run.extra))
-	copy(rgb, run.rgb)
-	for &x in rgb[n:] do x = make([]u8, 3 * run.ps.w * run.ps.h)
-	delete(run.rgb)
-	run.rgb = rgb
-	for j in 0 ..< len(run.extra) do append(&run.used, n + j)
 }
 
 // Something solid in the middle of what a camera sees, no further than `far`.
 @(private = "file")
-tri_run_target_of :: proc(splats: []cpu.Train_Splat, cam: cpu.Project_Camera, view: cpu.Mat4, far: f32, gen: rand.Generator) -> (at: cpu.Vec3, ok: bool) {
+tri_run_target_of :: proc(splats: []Splat_32, cam: cpu.Project_Camera, view: cpu.Mat4, far: f32, gen: rand.Generator) -> (at: cpu.Vec3, ok: bool) {
 	for _ in 0 ..< 2000 {
 		s := splats[rand.int_max(len(splats), gen)]
 		if s.opacity_logit < 0 do continue
-		p := cpu.Vec3{f32(s.pos.x), f32(s.pos.y), f32(s.pos.z)}
+		p := cpu.Vec3(s.pos)
 		t := view * [4]f32{p.x, p.y, p.z, 1}
 		if t.z > -cam.near || t.z < -far do continue
 		c := cam.proj * t
@@ -293,43 +288,76 @@ tri_run_target :: proc(run: ^Tri_Run, i: int, tgt: [][4]f32) {
 // the shards came back.
 @(private = "file")
 tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
-	g, w, h := run.g, run.ps.w, run.ps.h
-	px := w * h
-	photos := len(run.used)
-	if run.o.between + run.o.around > 0 do tri_run_between(run, splats)
+	g := run.g
+	px := run.ps.w * run.ps.h
+	photos, n := len(run.used), len(run.ps.model.images)
 	if len(splats) * 64 > int(photo_binding_limit(g)) {
 		fmt.eprintfln("triangles: --tri-copy: %d splats need %d MiB in one binding; the adapter binds %d MiB", len(splats), len(splats) * 64 >> 20, photo_binding_limit(g) >> 20)
 		return false
 	}
-	params := make([]Splat_32, len(splats))
-	defer delete(params)
-	for s, i in splats do params[i] = splat_32(s)
-	st := photo_step_init(g, &run.ps, params, 0) or_return
+	run.splats = make([]Splat_32, len(splats))
+	for s, i in splats do run.splats[i] = splat_32(s)
+	if k := photos * (run.o.between + run.o.around); k > 0 {
+		run.extra = make([]cpu.Project_Camera, k)
+		rgb := make([][]u8, n + k)
+		copy(rgb, run.rgb)
+		for &x in rgb[n:] do x = make([]u8, 3 * px)
+		delete(run.rgb)
+		run.rgb = rgb
+		for j in 0 ..< k do append(&run.used, n + j)
+		tri_run_between(run, 23)
+	}
+	run.open = make([]cpu.Sky_View, len(run.rgb))
+	for i in run.used do run.open[i] = {w = run.ps.w, h = run.ps.h, mask = make([]u8, px)}
+	st := photo_step_init(g, &run.ps, run.splats, 0) or_return
 	defer step_destroy(&st)
+	t0 := time.tick_now()
+	open, unsure := tri_run_draw(run, &st, run.used[:]) or_return
+	all := f64(len(run.used) * px)
+	fmt.printfln(
+		"triangles: --tri-copy: trained on the splats as the %d photos' cameras see them%s, drawn in %.1f s  |  %.1f%% of that open, %.1f%% neither open nor solid & left out",
+		photos, fmt.tprintf(" & %d from where no photo was taken", len(run.extra)) if len(run.extra) > 0 else "", time.duration_seconds(time.tick_since(t0)), 100 * f64(open) / all, 100 * f64(unsure) / all,
+	)
+	return true
+}
+
+// The splats from picture i's camera, into got: colours, or depths (blend_set).
+// st is made anew if they want more tile pairs than it has.
+@(private = "file")
+tri_run_look :: proc(run: ^Tri_Run, st: ^Step, i: int, depths: bool, got: [][4]f32) -> bool {
+	g := run.g
+	bg8 := render.BACKGROUND
+	args: [4]u32
+	for {
+		blend_set(g, &st.tb, [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255, cpu.ALPHA_MAX_TRAIN, depths = depths)
+		project_set_camera(g, &st.tp, tri_run_camera(run, i))
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		step_encode(st, enc, nil, true)
+		gpu.submit_wait(g, enc)
+		gpu.read_rows(g, st.pair_args, args[:]) or_return
+		if args[2] <= st.capacity || st.capacity >= u32(photo_binding_limit(g) / 4) do break
+		want := u32(min(u64(args[2]) * 5 / 4, u64(max(u32)))) // & some for the photos still to come
+		step_destroy(st)
+		st^ = photo_step_init(g, &run.ps, run.splats, want) or_return
+	}
+	return gpu.read_rows(g, st.tb.image, got)
+}
+
+// The splats as the pictures `which` see them, into run.rgb & run.open; how many
+// pixels are open, & how many neither that nor solid.
+@(private = "file")
+tri_run_draw :: proc(run: ^Tri_Run, st: ^Step, which: []int) -> (open, unsure: int, ok: bool) {
+	w, h := run.ps.w, run.ps.h
 	bg8 := render.BACKGROUND
 	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
-	got := make([][4]f32, px)
+	got := make([][4]f32, w * h)
 	defer delete(got)
-	run.open = make([]cpu.Sky_View, len(run.rgb))
-	t0 := time.tick_now()
-	open, unsure := 0, 0
-	for i, n in run.used {
-		args: [4]u32
-		for {
-			project_set_camera(g, &st.tp, tri_run_camera(run, i))
-			enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-			step_encode(&st, enc, nil, true)
-			gpu.submit_wait(g, enc)
-			gpu.read_rows(g, st.pair_args, args[:]) or_return
-			if args[2] <= st.capacity || st.capacity >= u32(photo_binding_limit(g) / 4) do break
-			want := u32(min(u64(args[2]) * 5 / 4, u64(max(u32)))) // & some for the photos still to come
-			step_destroy(&st)
-			st = photo_step_init(g, &run.ps, params, want) or_return
-		}
-		gpu.read_rows(g, st.tb.image, got) or_return
-		mask := make([]u8, px)
+	for i, n in which {
+		tri_run_look(run, st, i, false, got) or_return
+		mask := run.open[i].mask
 		for p, k in got {
 			T := clamp(p.a, 0, 1)
+			mask[k] = cpu.SKY_NONE
 			if T > TRI_COPY_UNSURE {
 				mask[k] = cpu.SKY_YES if T > TRI_COPY_OPEN else cpu.SKY_EDGE_VALUE
 				open += int(T > TRI_COPY_OPEN)
@@ -342,15 +370,64 @@ tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
 				if sky.mask[y * sky.h / h * sky.w + x * sky.w / w] == cpu.SKY_YES && mask[y * w + x] != cpu.SKY_NONE do mask[y * w + x] = cpu.SKY_YES
 			}
 		}
-		run.open[i] = {w = w, h = h, mask = mask}
-		progress.count("copy", n + 1, len(run.used))
+		progress.count("copy", n + 1, len(which))
 	}
-	all := f64(len(run.used) * px)
+	return open, unsure, true
+}
+
+// Holes closed (cpu/tri_fill.odin), in every picture trained on. Those nobody
+// took are taken anew first, from other places: a hole they showed so far had
+// its chance, & one that they did not show is found only from elsewhere.
+@(private = "file")
+tri_run_fill :: proc(run: ^Tri_Run, s: int) -> bool {
+	g := run.g
+	t0 := time.tick_now()
+	st := photo_step_init(g, &run.ps, run.splats, 0) or_return
+	defer step_destroy(&st)
+	photos := len(run.used) - len(run.extra)
+	if len(run.extra) > 0 {
+		tri_run_between(run, u64(s))
+		tri_run_draw(run, &st, run.used[photos:]) or_return
+	}
+	px := run.ps.w * run.ps.h
+	splats, drawn := make([][4]f32, px), make([][4]f32, px)
+	defer delete(splats)
+	defer delete(drawn)
+	all: cpu.Tri_Fill_Stats
+	look := run.look
+	look.background = {}
+	first := len(run.mesh.index)
+	filled: cpu.Tri_Filled
+	defer delete(filled)
+	near := make([]cpu.Tri_Near, len(run.used))
+	defer {
+		for n in near do delete(n.px)
+		delete(near)
+	}
+	for i, k in run.used {
+		tri_run_look(run, &st, i, true, splats) or_return
+		tri_set(g, &run.st, tri_run_camera(run, i), look, depths = true)
+		enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+		tri_encode(&run.st, enc, .Opaque)
+		gpu.submit_wait(g, enc)
+		gpu.read_rows(g, run.st.image, drawn) or_return
+		fs := cpu.tri_fill(&run.mesh, &filled, k, cpu.tri_camera(tri_run_camera(run, i)), run.ps.w, run.ps.h, splats, drawn, run.rgb[i])
+		near[k] = cpu.tri_near(cpu.tri_camera(tri_run_camera(run, i)), run.ps.w, run.ps.h, splats, drawn, run.rgb[i])
+		all = {all.solid + fs.solid, all.open + fs.open, all.tris + fs.tris}
+		progress.count("holes", k + 1, len(run.used))
+	}
+	wrong := cpu.tri_fill_judge(&run.mesh, first, near, photos)
+	if n := len(run.mesh.index); n > max(run.most, first) {
+		wrong += n - max(run.most, first)
+		resize(&run.mesh.index, max(run.most, first))
+	}
+	cpu.tri_drop_unused(&run.mesh)
+	cpu.tri_reach(&run.mesh)
 	fmt.printfln(
-		"triangles: --tri-copy: trained on the splats as the %d photos' cameras see them%s, drawn in %.1f s  |  %.1f%% of that open, %.1f%% neither open nor solid & left out",
-		photos, fmt.tprintf(" & %d from where no photo was taken", len(run.extra)) if len(run.extra) > 0 else "", time.duration_seconds(time.tick_since(t0)), 100 * f64(open) / all, 100 * f64(unsure) / all,
+		"train: step %5d: holes in %.2f%% of what the splats have solid, over %d pictures%s; %d triangles put there, %d more did no good & went again; in %.0f s",
+		s, 100 * f64(all.open) / f64(max(all.solid, 1)), len(run.used), " (those nobody took taken anew)" if len(run.extra) > 0 else "", all.tris - wrong, wrong, time.duration_seconds(time.tick_since(t0)),
 	)
-	return true
+	return tri_run_buffers(run, tri_samples_at(run, s + 1))
 }
 
 @(private = "file")
@@ -463,6 +540,10 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 			if rs.tris == 0 {
 				fmt.eprintfln("triangles: none is left at step %d", s)
 				return false
+			}
+			if x := s * cpu.TRI_STEPS / steps; run.splats != nil && x >= cpu.TRI_SOLID_UNTIL && x < cpu.TRI_FILL_UNTIL {
+				tri_run_fill(run, s) or_return
+				tri_run_target(run, order[s % len(order)], tgt) // it can be another picture now
 			}
 		}
 		if s % log_every == 0 || s == steps {

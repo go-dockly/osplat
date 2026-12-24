@@ -67,7 +67,7 @@ struct Train_Params {
 	refine_on: u32,         // 0062: add Brush's refine weight per fragment into refine_step
 	solid: f32,             // --photo-solid: a pixel's price for light stopped off its surface; 0: none
 	solid_soft: f32,        // what counts as off it, in shares of the depth
-	_r2: u32,
+	depths: u32,            // 1: the forward gives no colours but how deep a tenth, a half & nine tenths of the light are stopped (0: nowhere)
 	sky: vec4<f32>,         // the background of the pixels whose dl_dc.w is 1 (--photo-sky)
 }
 
@@ -161,6 +161,7 @@ fn forward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocati
 	var T = 1.0;
 	var last = end; // none
 	var surface = 0.0;
+	var depths = vec3<f32>(0.0);
 	var done = !inside;
 	if (done) { atomicAdd(&done_count, 1u); }
 	// the list is far to near; walk it from the end
@@ -185,6 +186,7 @@ fn forward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocati
 				let before = T;
 				T *= 1.0 - f.alpha;
 				if (before >= 0.5 && T < 0.5) { surface = s.colour.w; }
+				depths = select(depths, vec3<f32>(s.colour.w), vec3<bool>((before >= 0.9) && (T < 0.9), (before >= 0.5) && (T < 0.5), (before >= 0.1) && (T < 0.1)));
 				last = hi - 1u - k;
 				drawn[b_slot[k]] = 1u; // Brush's visible (rasterize.rs): it drew
 				if (T < 1e-4) {
@@ -201,7 +203,7 @@ fn forward(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocati
 	}
 	if (inside) {
 		let i = py * u32(TP.screen.x) + px;
-		image[i] = vec4<f32>(c + T * TP.background.rgb, T);
+		image[i] = vec4<f32>(select(c + T * TP.background.rgb, depths, TP.depths != 0u), T);
 		pixels[i] = vec2<u32>(last, bitcast<u32>(surface));
 	}
 }
@@ -302,7 +304,7 @@ Blend_Params :: struct {
 	refine_on:  u32,
 	solid:      f32,    // --photo-solid, a pixel's
 	solid_soft: f32,
-	_r:         u32,
+	depths:     u32,    // the forward's image is depths
 	sky:        [4]f32, // the background where dl_dc's w is 1 (--photo-sky)
 }
 #assert(size_of(Blend_Params) == 64)
@@ -413,8 +415,9 @@ blend_init_on :: proc(g: ^gpu.Device, on: Blend_On) -> (tb: Blend, ok: bool) {
 	return tb, true
 }
 
-blend_set :: proc(g: ^gpu.Device, tb: ^Blend, background: [3]f32, alpha_max: f32, sky := [3]f32{}) {
+blend_set :: proc(g: ^gpu.Device, tb: ^Blend, background: [3]f32, alpha_max: f32, sky := [3]f32{}, depths := false) {
 	params := Blend_Params{
+		depths = u32(depths),
 		screen = {f32(tb.w), f32(tb.h)}, tiles_x = tb.tiles_x, n = tb.n,
 		background = {background.r, background.g, background.b, alpha_max},
 		refine_on = 1 if tb.refine_on else 0,

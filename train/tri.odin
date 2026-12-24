@@ -57,7 +57,7 @@ struct U {
 	photo: u32,            // which, for the record
 	seen_over: f32,        // a triangle is seen in a photo that takes this of it
 	_a: u32,
-	_b: u32,
+	depths: u32,           // 1: opaque gives 1 / depth (0 where there is nothing), & the colour after it
 	sky: vec4<f32>,        // the background of the pixels whose dl_dc.w is 1 (--photo-sky)
 }
 
@@ -335,7 +335,9 @@ fn opaque(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocatio
 		}
 		at += cnt;
 	}
-	if (x < P.w && y < P.h) { samples[y * P.w + x] = vec4<f32>(c, select(1.0, 0.0, nearest > 0.0)); }
+	var out = vec4<f32>(c, select(1.0, 0.0, nearest > 0.0));
+	if (P.depths != 0u) { out = vec4<f32>(nearest, c); }
+	if (x < P.w && y < P.h) { samples[y * P.w + x] = out; }
 }
 
 @compute @workgroup_size(16, 16)
@@ -570,7 +572,7 @@ Tri_Uniform :: struct {
 	ss, cap:      u32,
 	photo:        u32,
 	seen_over:    f32,
-	_a, _b:       u32,
+	_a, depths:   u32,
 	sky:          [4]f32,
 }
 #assert(size_of(Tri_Uniform) == 176)
@@ -800,7 +802,8 @@ tri_download :: proc(g: ^gpu.Device, st: ^Tri_Step, mesh: ^cpu.Tri_Mesh) -> (wei
 // photo, seen_over: for the record, which photo it is and how much of a pixel a
 // triangle must be there to be seen in it. sky: what is behind the sky's pixels
 // (fit_set_sky; the image itself has the background there).
-tri_set :: proc(g: ^gpu.Device, st: ^Tri_Step, cam: cpu.Project_Camera, look: cpu.Tri_Look, photo := 0, seen_over: f64 = 0, sky := [3]f32{}) {
+tri_set :: proc(g: ^gpu.Device, st: ^Tri_Step, cam: cpu.Project_Camera, look: cpu.Tri_Look, photo := 0, seen_over: f64 = 0, sky := [3]f32{}, depths := false) {
+	st.u.depths = u32(depths)
 	st.u.sky = {sky.r, sky.g, sky.b, 0}
 	st.u.photo, st.u.seen_over = u32(photo), f32(seen_over)
 	c := cpu.tri_camera_scaled(cpu.tri_camera(cam), int(st.ss))

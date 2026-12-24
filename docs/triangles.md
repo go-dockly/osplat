@@ -48,6 +48,14 @@ The splats can be drawn from anywhere, so `--tri-between N` adds N cameras a pho
 
 Twice the pictures want twice the steps. It mends what the splats have right; where they have fog, only more footage helps.
 
+## Holes
+
+Once the mesh is solid nothing grows & hardly anything moves: what is open then stays open. With `--tri-copy` the splats know where the surface is. So at the refines from 3/4 to 5/6 of the run (`cpu/tri_fill.odin`) both are drawn in every picture trained on, with their depths, those from where nobody flew from new places. Where the splats are solid & the mesh shows the ground, or something behind in another colour, two triangles go on each cell of pixels, a little behind the splats' surface. Then each is judged by all the pictures. It stays if two photos show the surface there, it hides nothing the splats show, & the pictures that would show it come out nearer to what they should be, all together.
+
+That last rule is what makes it safe. Without it holes closed as well, but the mesh was worse than before: haze before a wall got triangles, & a blob before one camera.
+
+South Building had few holes, so 40 were cut into its mesh (7,683 of 73,000 triangles). The repair took back 68 % of the damage in held-out photos & 69 % in the far views. On the mesh as it was it changes nothing (18.2 dB, 0.581 both ways). The log says how much was open at each round.
+
 ## Two scores
 
 `opaque` is what a z-buffer makes of the mesh, the number that counts. `soft` is the picture that was trained. Early in a run they are far apart; at its end they must agree, or the mesh is not what was trained.
@@ -113,6 +121,7 @@ That flight again, 1920 x 1080, 15,000 steps on an M4 Pro, 85 photos held out:
 | From 3 M, `--tri-copy` | 16.1 dB, 0.478 | 18.3 dB | 1.7 M | 25 min |
 | & `--tri-between 1`, 30,000 steps | 16.3 dB, 0.489 | 18.4 dB | 1.7 M | 53 min |
 | & `--tri-around 1` | 16.2 dB, 0.487 | 18.4 dB | 1.7 M | 52 min |
+| & thin layers a photo sees well stay | 16.3 dB, 0.494 | 18.5 dB | 2.2 M | 51 min |
 
 Twice the triangles are better while soft (0.526 for 0.499 at step 5,000) & no better solid, twice the steps hardly: what costs most is turning solid.
 
