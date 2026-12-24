@@ -38,6 +38,27 @@ LichtFeld Studio already fills the "open Postshot" slot, with about 3,900 stars.
 5. **Finish the job in the app.** Add lasso selection, camera paths to video, and web export.
 6. **Support Windows**, with speed that competes on NVIDIA cards.
 
-Steps 1–3 get you a strong niche tool, and 4–6 make it a real Postshot competitor. I won't put a date on it: the repo is ten days old with 94 commits, but packaging, Windows and editing tools are a different kind of work from what's been done so far.
-
+Steps 1–3 get a strong niche tool, and 4–6 make it a real Postshot competitor.
 The benchmark comes first because it decides whether step 2 is tuning or research. Want me to write the script for it?
+
+Let me recheck Postshot's current docs and changelog for this, and reread your triangle notes so the comparison is fair.
+
+The repo has new commits since this morning, so I'll check whether they touch triangles.
+
+Ha, not my favourite, and no, it can't. This is your clearest win.
+
+Postshot trains only Gaussian splats, and its export page offers three formats: HTML, PLY and SPZ. That PLY holds splat data, not a mesh. Triangles, meshes and glTF don't come up anywhere in the changelog, up to the 4 December release. Jawset could be working on it privately, but nothing public says so.
+
+**Why it matters:** your `.glb` opens in Blender or a game engine with no splat plugin and no sorting. On your own flight, your docs measure 1.78M triangles at 277 fps, against 20 fps for the 10M splats. I undersold that this morning by giving it one line.
+
+**It isn't a finished win yet:**
+- **Quality:** the flight's mesh scores 16.1 dB on held-out photos, while your splats got about 19 in earlier runs. Some loss is normal: on Mip-NeRF360, the paper's own triangles land 2 dB under 3DGS. You seem to lose about 1 dB more, though the scenes and settings differ.
+- **The bottleneck:** your docs show that doubling the triangles or the steps barely helps. Most of the loss comes from turning the triangles solid, so that's the part to work on.
+- **Looks:** each vertex has one fixed colour, so there are no moving reflections and an engine can't relight it. Trees and rarely photographed spots are the weakest.
+- **Workflow:** it isn't in `make` yet, so users have to train splats first and then run a second command.
+
+You also aren't the only one with triangles, since the original authors publish code with a game-engine training script. But your docs say their rasterizers are under a non-commercial licence, and that yours was written from the papers without their code. That could be a real advantage once your repo has a licence of its own.
+
+**This changes my advice on positioning.** "Postshot killer" means fighting on their turf, whereas "drone video in, game-ready scene out" is something Postshot doesn't offer. I'd move two things up the list, right after the benchmark:
+1. Add triangles to `make`, so one command produces both the splat and the `.glb`.
+2. Publish a side-by-side of the same flight in Unreal or Unity: your mesh against a Postshot splat, showing frame rate and image quality.
