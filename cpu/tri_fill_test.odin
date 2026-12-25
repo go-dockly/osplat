@@ -68,8 +68,13 @@ tri_fill_closes_holes :: proc(t: ^testing.T) {
 		n := tri_near(cam, W, H, splats, drawn, rgb)
 		defer delete(n.px)
 		if how == "hides" do for &s in splats do s.xyz /= 1.5
-		gone := tri_fill_judge(&mesh, 0, {n, n, n}, 1 if how == "alone" else 3)
-		testing.expectf(t, gone == (0 if how == "stays" else put.tris) && len(mesh.index) == put.tris - gone, "%s: %d of %d gone", how, gone, put.tris)
+		why := tri_fill_judge(&mesh, 0, {n, n, n}, 1 if how == "alone" else 3)
+		want := Tri_Judged{}
+		switch how {
+		case "alone", "hides": want.unsure = put.tris // the one that hides lies so far before the rest that no photo has it there either
+		case "spoils":         want.no_good = put.tris
+		}
+		testing.expectf(t, why == want && len(mesh.index) == (put.tris if how == "stays" else 0), "%s: %v of %d", how, why, put.tris)
 	}
 	for &c in rgb do c = 51
 	// what is behind & looks right may be right: haze before a wall is not the wall
@@ -87,5 +92,8 @@ tri_fill_closes_holes :: proc(t: ^testing.T) {
 	filled: Tri_Filled
 	defer tri_mesh_destroy(&mesh)
 	st := tri_fill(&mesh, &filled, 1, cam, W, H, splats, drawn, rgb)
-	testing.expectf(t, st.solid == 0 && st.tris == 0, "%v", st)
+	testing.expectf(t, st.solid == 0 && st.tris == 0 && st.thick == 0, "%v", st)
+	for &d in drawn do d = 0 // the ground: now the fog is counted, not what light goes through
+	st = tri_fill(&mesh, &filled, 1, cam, W, H, splats, drawn, rgb)
+	testing.expectf(t, st.thick == W * H / 2 && st.tris == 0, "%v", st)
 }

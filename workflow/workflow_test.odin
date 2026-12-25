@@ -83,7 +83,7 @@ the_mesh_after_the_splat :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	testing.expect_value(t, o.mesh_steps, MESH_STEPS)
 	f := mesh_flags(o, "M")
-	testing.expect(t, has(f, "--colmap", "M") && has(f, "--recipe", "triangles") && has(f, "--train", "15000") && slice.contains(f, "--tri-copy"))
+	testing.expect(t, has(f, "--colmap", "M") && has(f, "--recipe", "triangles") && has(f, "--train", "15000") && slice.contains(f, "--tri-copy") && has(f, "--tri-around", "1"))
 	testing.expect(t, has(f, "--hold-out-video", "DJI_0004") && has(f, "--photo-size", "960") && slice.contains(f, "--photo-sky"))
 	testing.expect(t, !slice.contains(f, "--max-splats") && !slice.contains(f, "--photo-exposure") && !slice.contains(f, "--photo-poses"))
 	// how long: a quick look is quick, a longer run or a capture's 5,000 steps ask for the usual
@@ -94,6 +94,8 @@ the_mesh_after_the_splat :: proc(t: ^testing.T) {
 		o, ok = parse(c.args)
 		testing.expectf(t, ok && o.mesh_steps == c.want, "%v: %d", c.args, o.mesh_steps)
 	}
+	o, _ = parse({"v", "--steps", "7000"})
+	testing.expect(t, !slice.contains(mesh_flags(o, "M"), "--tri-around"))
 	_, ok = parse({"v", "--mesh-steps", "many"})
 	testing.expect(t, !ok)
 	testing.expect(t, has(view_flags({}, "", "W", "a.glb"), "--mesh", "a.glb") && !slice.contains(view_flags({}, "", "W", ""), "--mesh"))

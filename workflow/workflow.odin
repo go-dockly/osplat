@@ -230,6 +230,9 @@ train_flags :: proc(o: Options, model, scene: string) -> []string {
 mesh_flags :: proc(o: Options, model: string) -> []string {
 	out := make([dynamic]string)
 	append(&out, "--colmap", model, "--recipe", "triangles", "--tri-copy", "--train", fmt.aprint(o.mesh_steps))
+	// a game's player stands where no photo was taken; but twice the pictures need
+	// more rounds than a quick look has
+	if o.mesh_steps >= MESH_STEPS do append(&out, "--tri-around", "1")
 	for f, i in o.train {
 		switch f {
 		case "--all-photos", "--photo-sky": append(&out, f)

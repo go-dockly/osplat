@@ -424,19 +424,17 @@ tri_run_fill :: proc(run: ^Tri_Run, s: int) -> bool {
 		gpu.read_rows(g, run.st.image, drawn) or_return
 		fs := cpu.tri_fill(&run.mesh, &filled, k, cpu.tri_camera(tri_run_camera(run, i)), run.ps.w, run.ps.h, splats, drawn, run.rgb[i])
 		near[k] = cpu.tri_near(cpu.tri_camera(tri_run_camera(run, i)), run.ps.w, run.ps.h, splats, drawn, run.rgb[i])
-		all = {all.solid + fs.solid, all.open + fs.open, all.tris + fs.tris}
+		all = {all.solid + fs.solid, all.open + fs.open, all.thick + fs.thick, all.tris + fs.tris}
 		progress.count("holes", k + 1, len(run.used))
 	}
-	wrong := cpu.tri_fill_judge(&run.mesh, first, near, photos)
-	if n := len(run.mesh.index); n > max(run.most, first) {
-		wrong += n - max(run.most, first)
-		resize(&run.mesh.index, max(run.most, first))
-	}
+	why := cpu.tri_fill_judge(&run.mesh, first, near, photos)
+	if len(run.mesh.index) > max(run.most, first) do resize(&run.mesh.index, max(run.most, first))
+	put := len(run.mesh.index) - first
 	cpu.tri_drop_unused(&run.mesh)
 	cpu.tri_reach(&run.mesh)
 	fmt.printfln(
-		"train: step %5d: holes in %.2f%% of what the splats have solid, over %d pictures%s; %d triangles put there, %d more did no good & went again; in %.0f s",
-		s, 100 * f64(all.open) / f64(max(all.solid, 1)), len(run.used), " (those nobody took taken anew)" if len(run.extra) > 0 else "", all.tris - wrong, wrong, time.duration_seconds(time.tick_since(t0)),
+		"train: step %5d: holes in %.2f%% of what the splats have solid, & in %.2f%% where they are too thick to put one, over %d pictures%s; %d triangles put there of %d, %d went for want of two photos, %d for what they hid, %d for doing no good; in %.0f s",
+		s, 100 * f64(all.open) / f64(max(all.solid, 1)), 100 * f64(all.thick) / f64(max(all.solid, 1)), len(run.used), " (those nobody took taken anew)" if len(run.extra) > 0 else "", put, all.tris, why.unsure, why.hides, why.no_good, time.duration_seconds(time.tick_since(t0)),
 	)
 	return tri_run_buffers(run, tri_samples_at(run, s + 1))
 }

@@ -2,7 +2,7 @@
 
 `--recipe triangles` trains a mesh of coloured triangles instead of splats. They start soft, so that they can learn, & end opaque, so that any engine draws them as they are: no sorting, no blending, no splat renderer.
 
-`osplat make` does it by itself after the splats & writes `NAME.glb` ([the guide](workflow.md#the-mesh)): from the cleaned & cropped ones, with `--tri-copy`, since the photos show the background that the crop took away. By hand:
+`osplat make` does it by itself after the splats & writes `NAME.glb` ([the guide](workflow.md#the-mesh)): from the cleaned & cropped ones, with `--tri-copy --tri-around 1`, since the photos show the background that the crop took away. By hand:
 
 ```
 ./osplat flights/home/train/scene_baked.ply --colmap flights/home/recon/undistorted \
@@ -56,7 +56,11 @@ Once the mesh is solid nothing grows & hardly anything moves: what is open then 
 
 That last rule is what makes it safe. Without it holes closed as well, but the mesh was worse than before: haze before a wall got triangles, & a blob before one camera.
 
-South Building had few holes, so 40 were cut into its mesh (7,683 of 73,000 triangles). The repair took back 68 % of the damage in held-out photos & 69 % in the far views. On the mesh as it was it changes nothing (18.2 dB, 0.581 both ways). The log says how much was open at each round.
+South Building had few holes, so 40 were cut into its mesh (7,683 of 73,000 triangles). The repair took back 68 % of the damage in held-out photos & 69 % in the far views. On the mesh as it was it changes nothing (18.2 dB, 0.581 both ways). The log says how much was open at each round, why triangles did not stay, & how much was not tried because the splats there are too thick for a surface.
+
+Tried: a hole's triangles stay though later only one photo sees them (6 % of them go for that), & up to four views may each try a place, the best stays (a quarter more were put there). Neither left fewer holes: 2.3 % & 2.3 % for 2.2 % of South Building with `--tri-around 1`, seen anew from elsewhere at the end.
+
+Where the rest is: there the mesh shows the ground in another 4.2 % where the splats let no light through but are too thick for a surface (`TRI_FILL_THICK`), so nothing is tried; & of 17,300 triangles that did not stay 12,600 went for want of two photos that show a surface there. Some of that is fog round the scene, & should stay open.
 
 ## Two scores
 
@@ -151,6 +155,8 @@ That flight again, 1920 x 1080, 15,000 steps on an M4 Pro, 85 photos held out:
 | & `--tri-between 1`, 30,000 steps | 16.3 dB, 0.489 | 18.4 dB | 1.7 M | 53 min |
 | & `--tri-around 1` | 16.2 dB, 0.487 | 18.4 dB | 1.7 M | 52 min |
 | & thin layers a photo sees well stay | 16.3 dB, 0.494 | 18.5 dB | 2.2 M | 51 min |
+| & holes closed, colour rate x 3 | 16.4 dB, 0.496 | 18.6 dB | 2.2 M | 59 min |
+| *The splats themselves*, base colour, sky counted too | 16.4 dB, 0.554 | 18.9 dB | 10 M | |
 
 Twice the triangles are better while soft (0.526 for 0.499 at step 5,000) & no better solid, twice the steps hardly: what costs most is turning solid.
 

@@ -32,7 +32,15 @@ Tri_Filled :: map[[4]i32]int
 
 Tri_Fill_Stats :: struct {
 	solid, open: int, // pixels
+	thick:       int, // that let no light through either, but too thick for a surface (TRI_FILL_THICK), & the mesh shows the ground: not tried
 	tris:        int,
+}
+
+// Triangles that went, by the first that applies.
+Tri_Judged :: struct {
+	unsure:  int, // fewer than two photos show a surface there
+	hides:   int, // what the splats show, from elsewhere
+	no_good: int, // the pictures would be further off
 }
 
 @(private = "file")
@@ -66,6 +74,7 @@ tri_fill :: proc(mesh: ^Tri_Mesh, filled: ^Tri_Filled, view: int, cam: Tri_Camer
 	defer delete(corners)
 	for s, k in splats {
 		st.solid += int(solid(s))
+		st.thick += int(s.a < TRI_FILL_SOLID && !solid(s) && drawn[k].x == 0)
 		st.open += int(open(s, drawn[k], rgb, k))
 	}
 	if st.open == 0 do return
@@ -176,8 +185,8 @@ tri_near :: proc(cam: Tri_Camera, w, h: int, splats, drawn: [][4]f32, rgb: []u8)
 // Of the triangles from `first` on, two to a cell as tri_fill puts them, those
 // go that hide in other views what the splats show there, those on nothing that
 // the photos, the first of the views, show, & those that leave the pictures in
-// which they would be seen further off, all together, than they are; how many.
-tri_fill_judge :: proc(mesh: ^Tri_Mesh, first: int, views: []Tri_Near, photos: int) -> (gone: int) {
+// which they would be seen further off, all together, than they are.
+tri_fill_judge :: proc(mesh: ^Tri_Mesh, first: int, views: []Tri_Near, photos: int) -> (st: Tri_Judged) {
 	k := first
 	for i := first; i + 1 < len(mesh.index); i += 2 {
 		a, b := mesh.index[i], mesh.index[i + 1]
@@ -204,9 +213,10 @@ tri_fill_judge :: proc(mesh: ^Tri_Mesh, first: int, views: []Tri_Near, photos: i
 				gain += f64(s.err) - f64(s.rest) - f64(off.x * off.x + off.y * off.y + off.z * off.z) / 3
 			}
 		}
-		if sure < TRI_FILL_SURE || gain <= 0 || f64(hides) > TRI_FILL_WRONG * f64(shown) {
-			gone += 2
-			continue
+		switch {
+		case sure < TRI_FILL_SURE:                      st.unsure += 2; continue
+		case f64(hides) > TRI_FILL_WRONG * f64(shown): st.hides += 2; continue
+		case gain <= 0:                                 st.no_good += 2; continue
 		}
 		mesh.index[k], mesh.index[k + 1] = a, b
 		k += 2
