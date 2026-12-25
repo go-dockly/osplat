@@ -19,7 +19,7 @@ counts :: proc(t: ^testing.T) {
 
 @(test)
 phases :: proc(t: ^testing.T) {
-	for c in ([]struct{stage: string, want: Phase}{{"measure", .Frames}, {"matching", .Cameras}, {"mapping", .Cameras}, {"repair", .Training}, {"clean", .Finishing}}) {
+	for c in ([]struct{stage: string, want: Phase}{{"measure", .Frames}, {"matching", .Cameras}, {"mapping", .Cameras}, {"repair", .Training}, {"clean", .Finishing}, {"copy", .Mesh}, {"mesh", .Mesh}, {"holes", .Mesh}, {"report", .Mesh}}) {
 		p, ok := phase_of(c.stage)
 		testing.expectf(t, ok && p == c.want, "%s: %v", c.stage, p)
 	}

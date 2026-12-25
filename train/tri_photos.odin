@@ -81,6 +81,9 @@ Tri_Score :: struct {
 	photos:             int,
 	sky:                f64, // of the open sky, the share the triangles cover; mean over the photos that show any
 	sky_photos:         int,
+	in_psnr, in_ssim:   f64, // where the splats are solid, if asked for
+	in_photos:          int,
+	in_share:           f64, // of the pixels
 }
 
 @(private = "file")
@@ -94,7 +97,7 @@ Tri_Run :: struct {
 	rgb:     [][]u8,
 	sky:     []cpu.Sky_View, // --photo-sky: where each photo shows open sky; nil: not asked for
 	extra:   []cpu.Project_Camera, // --tri-between: their cameras; in used, rgb & open they come after the photos
-	open:    []cpu.Sky_View, // --tri-copy: where the splats show nothing solid, in the photos trained on
+	open:    []cpu.Sky_View, // --tri-copy: where the splats show nothing solid, in the photos trained on & those held out
 	splats:  []Splat_32, // --tri-copy: what it is copied from
 	radius:  f64,
 	mesh:    cpu.Tri_Mesh,
@@ -309,9 +312,16 @@ tri_run_copy :: proc(run: ^Tri_Run, splats: []cpu.Train_Splat) -> bool {
 	}
 	run.open = make([]cpu.Sky_View, len(run.rgb))
 	for i in run.used do run.open[i] = {w = run.ps.w, h = run.ps.h, mask = make([]u8, px)}
+	held := make([dynamic]int, 0, len(run.held)) // but for those that --all-photos trains on too
+	defer delete(held)
+	for i in run.held do if run.open[i].mask == nil {
+		run.open[i] = {w = run.ps.w, h = run.ps.h, mask = make([]u8, px)}
+		append(&held, i)
+	}
 	st := photo_step_init(g, &run.ps, run.splats, 0) or_return
 	defer step_destroy(&st)
 	t0 := time.tick_now()
+	tri_run_draw(run, &st, held[:], photos_stay = true) or_return
 	open, unsure := tri_run_draw(run, &st, run.used[:]) or_return
 	all := f64(len(run.used) * px)
 	fmt.printfln(
@@ -344,9 +354,10 @@ tri_run_look :: proc(run: ^Tri_Run, st: ^Step, i: int, depths: bool, got: [][4]f
 }
 
 // The splats as the pictures `which` see them, into run.rgb & run.open; how many
-// pixels are open, & how many neither that nor solid.
+// pixels are open, & how many neither that nor solid. photos_stay: only into
+// run.open, for the score of what is held out.
 @(private = "file")
-tri_run_draw :: proc(run: ^Tri_Run, st: ^Step, which: []int) -> (open, unsure: int, ok: bool) {
+tri_run_draw :: proc(run: ^Tri_Run, st: ^Step, which: []int, photos_stay := false) -> (open, unsure: int, ok: bool) {
 	w, h := run.ps.w, run.ps.h
 	bg8 := render.BACKGROUND
 	bg := [3]f32{f32(bg8.r), f32(bg8.g), f32(bg8.b)} / 255
@@ -363,7 +374,7 @@ tri_run_draw :: proc(run: ^Tri_Run, st: ^Step, which: []int) -> (open, unsure: i
 				open += int(T > TRI_COPY_OPEN)
 				unsure += int(T <= TRI_COPY_OPEN)
 			}
-			for c in 0 ..< 3 do run.rgb[i][3 * k + c] = u8(clamp((p[c] - T * bg[c]) / max(1 - T, 1e-3), 0, 1) * 255 + 0.5)
+			if !photos_stay do for c in 0 ..< 3 do run.rgb[i][3 * k + c] = u8(clamp((p[c] - T * bg[c]) / max(1 - T, 1e-3), 0, 1) * 255 + 0.5)
 		}
 		if sky := run.sky[i] if run.sky != nil && i < len(run.sky) else {}; sky.mask != nil {
 			for y in 0 ..< h do for x in 0 ..< w {
@@ -531,7 +542,7 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 		// the next photo while the GPU runs this step
 		if s < steps do tri_run_target(run, order[s % len(order)], tgt)
 		wgpu.DevicePoll(g.device, true)
-		progress.count("train", s, steps)
+		progress.count("mesh", s, steps)
 
 		if s % every == 0 || s == steps do tri_run_read_log(run, (s - 1) % every + 1) or_return
 		if cpu.tri_refine_due(s, steps, len(run.used)) {
@@ -564,7 +575,7 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 	}
 	secs := time.duration_seconds(time.tick_since(t0)) - scoring
 	tri_run_finish(run) or_return
-	tri_report(run, "after ", run.o.renders) or_return
+	tri_report(run, "after ", run.o.renders, true) or_return
 	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, the refines in it, the scores not)", steps, secs, 1000 * secs / f64(steps))
 	if run.clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than there was room for: their pictures were clipped", run.clipped)
 	if err := cpu.tri_export(run.mesh, run.o.export); err != "" {
@@ -645,21 +656,23 @@ tri_run_finish :: proc(run: ^Tri_Run) -> bool {
 
 // The held-out photos, soft and opaque.
 @(private = "file")
-tri_report :: proc(run: ^Tri_Run, when_: string, renders := "") -> bool {
+tri_report :: proc(run: ^Tri_Run, when_: string, renders := "", last := false) -> bool {
 	// neither goes into the record: what a held-out photo shows of a triangle must
 	// not decide whether it is kept
 	soft := tri_score(run, .Look, "") or_return
-	hard := tri_score(run, .Opaque, renders) or_return
+	hard := tri_score(run, .Opaque, renders, last && run.open != nil) or_return
 	fmt.printfln(
 		"train: %s held out (%d photos) opaque, as an engine draws it: PSNR %.2f dB, SSIM %.4f  |  brightness fitted %.2f dB  |  soft, as trained: %.2f dB, %.4f%s",
 		when_, hard.photos, hard.psnr, hard.ssim, hard.fitted, soft.psnr, soft.ssim,
 		fmt.tprintf("  |  triangles cover %.1f%% of the open sky", 100 * hard.sky) if hard.sky_photos > 0 else "",
 	)
+	// of a scene that was cropped the photos show more than there is to draw
+	if hard.in_photos > 0 do fmt.printfln("train: inside the scene (%.0f%% of the held-out photos, where the splats are solid) opaque: PSNR %.2f dB, SSIM %.4f", 100 * hard.in_share, hard.in_psnr, hard.in_ssim)
 	return true
 }
 
 @(private = "file")
-tri_score :: proc(run: ^Tri_Run, what: Tri_Encode, renders: string) -> (sc: Tri_Score, ok: bool) {
+tri_score :: proc(run: ^Tri_Run, what: Tri_Encode, renders: string, inside := false) -> (sc: Tri_Score, ok: bool) {
 	w, h := run.ps.w, run.ps.h
 	px := w * h
 	got := make([][4]f32, px)
@@ -707,6 +720,7 @@ tri_score :: proc(run: ^Tri_Run, what: Tri_Encode, renders: string) -> (sc: Tri_
 		sc.ssim += cpu.loss_l1_ssim(img, tgt, w, h).ssim
 		if len(own_x) > 0 do sc.fitted += cpu.psnr_fitted(own_x[:], own_y[:])
 		sc.photos += 1
+		if inside do tri_score_inside(run, i, img, tgt, &sc)
 		if n_sky > 0 {
 			sc.sky += covered / f64(n_sky)
 			sc.sky_photos += 1
@@ -725,5 +739,32 @@ tri_score :: proc(run: ^Tri_Run, what: Tri_Encode, renders: string) -> (sc: Tri_
 	n := f64(sc.photos)
 	sc.psnr, sc.ssim, sc.fitted = sc.psnr / n, sc.ssim / n, sc.fitted / n
 	if sc.sky_photos > 0 do sc.sky /= f64(sc.sky_photos)
+	if m := f64(sc.in_photos); m > 0 do sc.in_psnr, sc.in_ssim, sc.in_share = sc.in_psnr / m, sc.in_ssim / m, sc.in_share / m
 	return sc, true
+}
+
+// The same picture where the splats the mesh is of are solid (run.open), into
+// sc.in_*; img and tgt are not kept. The rest is made black in both, where SSIM
+// is 1, and that is taken out of its mean again.
+@(private = "file")
+tri_score_inside :: proc(run: ^Tri_Run, i: int, img, tgt: [][3]f64, sc: ^Tri_Score) {
+	mask := run.open[i].mask
+	if mask == nil do return
+	se: f64
+	n := 0
+	for k in 0 ..< len(img) {
+		if mask[k] != cpu.SKY_NONE {
+			img[k], tgt[k] = {}, {}
+			continue
+		}
+		d := img[k] - tgt[k]
+		se += d.r * d.r + d.g * d.g + d.b * d.b
+		n += 1
+	}
+	if n < len(img) / 100 do return // hardly in this photo
+	share := f64(n) / f64(len(img))
+	sc.in_psnr += 10 * math.log10(1 / max(se / f64(3 * n), 1e-12))
+	sc.in_ssim += 1 - (1 - cpu.loss_l1_ssim(img, tgt, run.ps.w, run.ps.h).ssim) / share
+	sc.in_share += share
+	sc.in_photos += 1
 }

@@ -52,7 +52,7 @@ TRI_SPLAT_LEAST :: 0.1        // opacity: fainter splats get no triangle
 TRI_LR_POSITION :: 0.05       // of the size of a vertex's triangles, to a hundredth of it
 TRI_LR_POSITION_FROM :: 1000  // held still before
 TRI_LR_LOGIT :: 0.03
-TRI_LR_COLOUR :: 0.0016 * 0.28209479177387814 * 4 // theirs is a rate of SH's DC, on photos that take 30,000 steps to go round; four times it at the start, to it at the end
+TRI_LR_COLOUR :: 0.0016 * 0.28209479177387814 * 12 // to a quarter of it. Theirs is a rate of SH's DC, a twelfth of this at the start (tri_lr_colour)
 
 Tri_Vertex_32 :: struct {
 	pos:    [3]f32,
@@ -150,6 +150,11 @@ tri_lr_position :: proc(s, steps: int) -> f64 {
 	return TRI_LR_POSITION * math.pow(0.01, f64(s) / f64(steps))
 }
 
+// Where a few half opaque triangles made a pixel's colour together the nearest
+// has to bring all of it once it is solid, & those that lay behind it are gone.
+// At a third of this rate a short run had no time to: a building held out,
+// opaque, 6 rounds of the photos: SSIM 0.631, at this one 0.652; after 27
+// rounds the same (docs/triangles.md).
 tri_lr_colour :: proc(s, steps: int) -> f64 {
 	return TRI_LR_COLOUR * math.pow(0.25, f64(s) / f64(steps))
 }

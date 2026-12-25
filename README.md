@@ -1,10 +1,10 @@
-# osplat: a drone video in, a splat out
+# osplat: a drone video in, a splat & a game-ready mesh out
 
 ```
 ./osplat make flight.mp4
 ```
 
-Sharp frames from the video, COLMAP's cameras, upright & in metres, trained, floaters dropped, cropped to what the flight circled, shown. Viewer & trainer in Odin on `vendor:wgpu`.
+Sharp frames from the video, COLMAP's cameras, upright & in metres, trained, floaters dropped, cropped to what the flight circled, shown; & the same place as a `.glb` of opaque triangles that any engine draws. Viewer & trainer in Odin on `vendor:wgpu`.
 
 **First time? Read [the workflow guide](docs/workflow.md)**: how to film, run it, judge the result & fix what is hazy.
 
@@ -20,7 +20,7 @@ Sharp frames from the video, COLMAP's cameras, upright & in metres, trained, flo
    ./osplat make flights/home --out home.ply
    ```
 
-It writes `home.ply` (full colour), `home_baked.ply` (base colour only, for sandtable) & `home_report.md` (what to fly again), then opens the tour. Broke off? The same command goes on from the last save.
+It writes `home.ply` (full colour), `home.glb` (triangles, for Blender & the engines; `--no-mesh` leaves it out), `home_baked.ply` (base colour only, for sandtable) & `home_report.md` (what to fly again), then opens the tour (`M`: the mesh). Broke off? The same command goes on from the last save.
 
 That is osplat doing it all. To train in Brush & have osplat repair its model, add `--start BRUSH.ply`: [the two routes](docs/workflow.md#2-make).
 

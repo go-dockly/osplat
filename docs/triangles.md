@@ -2,6 +2,8 @@
 
 `--recipe triangles` trains a mesh of coloured triangles instead of splats. They start soft, so that they can learn, & end opaque, so that any engine draws them as they are: no sorting, no blending, no splat renderer.
 
+`osplat make` does it by itself after the splats & writes `NAME.glb` ([the guide](workflow.md#the-mesh)): from the cleaned & cropped ones, with `--tri-copy`, since the photos show the background that the crop took away. By hand:
+
 ```
 ./osplat flights/home/train/scene_baked.ply --colmap flights/home/recon/undistorted \
          --recipe triangles --train 15000 --export home.glb --photo-renders look/
@@ -22,7 +24,7 @@ They start from a trained scene of splats, here `make`'s. `--from-points` in its
 | `--photo-sky` | no triangles where the photos show open sky, & the sky left out of the scores. Worth more here than for splats: a triangle in the sky ends opaque |
 | `--photo-size`, `--photo-exposure`, `--hold-out`, `--hold-out-video`, `--all-photos` | as for splats |
 
-Not yet: `make`, `--resume`, SH, LOD. `./osplat OUT.glb` shows it, as do Blender & the engines.
+Not yet: `--resume`, SH, LOD. `./osplat OUT.glb` shows it, as do Blender & the engines.
 
 ## Sun on a roof
 
@@ -60,6 +62,8 @@ South Building had few holes, so 40 were cut into its mesh (7,683 of 73,000 tria
 
 `opaque` is what a z-buffer makes of the mesh, the number that counts. `soft` is the picture that was trained. Early in a run they are far apart; at its end they must agree, or the mesh is not what was trained.
 
+With `--tri-copy` a third at the end, `inside the scene`: `opaque` where the splats are solid. Of a cropped scene the photos show much that is not to be drawn, & over all of the photo the mesh is marked down for leaving it out. This is the one in `make`'s report.
+
 ## How it works
 
 After Triangle Splatting+ ([Held et al. 2025](https://arxiv.org/abs/2509.25122)), with the window of [Triangle Splatting](https://arxiv.org/abs/2505.19175). Written from the papers; the authors' rasterizers are under 3DGS's non-commercial licence & none of their code is here.
@@ -96,6 +100,31 @@ After Triangle Splatting+ ([Held et al. 2025](https://arxiv.org/abs/2509.25122))
 | Base colour only | SH of degree 3 |
 | A vertex's rate is of its triangles' size | the same for all, in the scene's units |
 | No loss on normals (theirs come from another network) | Metric3D's |
+
+## Where turning solid loses, & what helped
+
+South Building at 320 px, from 100 K splats (21.1 dB, 0.803), at most 60 K triangles: about as many a pixel as a flight has. Held-out photos, sky left out.
+
+Along a run of 1,344 steps on the photos, before either change below, the mesh as trained & as an engine draws it:
+
+| Step | Soft | Opaque | Triangles |
+|---|---|---|---|
+| 672 | 0.708 | 0.516 | 60 K |
+| 784, before what is under a half goes | 0.707 | 0.544 | 52 K |
+| 896, after | 0.653 | 0.615 | 38 K |
+| 1,344 | 0.668 | 0.654 | 37 K |
+
+Two things happen there. Thin layers of one wall all go at once: what a photo sees well now stays (*Opacity* above). And where a few see-through triangles made a pixel's colour together, the nearest has to bring all of it alone, while its colour could move by some 0.0006 a step: the colour rate is now x 3. With `--tri-copy`, as `make` has it, two runs each:
+
+| | 672 steps, 6 rounds of the photos | 3,000 steps, 27 rounds |
+|---|---|---|
+| Neither | | 18.80 & 18.78 dB, 0.670 & 0.672 |
+| Thin layers stay | 18.21 & 18.03 dB, 0.632 & 0.629 | 19.13 & 19.20 dB, 0.695 & 0.696 |
+| **& colour rate x 3** | 18.55 & 18.50 dB, 0.653 & 0.651 | 19.28 & 19.17 dB, 0.700 & 0.696 |
+
+So the rate is for a quick look: `make --steps 7000` gives a flight of 490 photos some 8 rounds. In a full run, 35, it makes no difference that can be told from chance.
+
+**What did not help**, one run of 1,344 steps each, before the thin layers stayed: subdividing again once solid (0.679 for 0.674, with half as many triangles more), & with that a colour rate x 8 (0.675), solid from 2/5 of the run & not 3/5 (0.657), hard sides by 4/5 of it (0.643), corners that stay quick to the end (0.665). The splats are still 0.10 better than the mesh.
 
 ## How good is it
 

@@ -73,3 +73,38 @@ a_changed_hold_out_list_trains_again :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(list, "a.jpg\nb.jpg\n")
 	testing.expect(t, stamp(train, "", "", hold_out_file(train)) != was)
 }
+
+// The mesh is trained on the splats: of the training's flags only what says which
+// photos judge it & at what size is its too.
+@(test)
+the_mesh_after_the_splat :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	o, ok := parse({"v", "--", "--max-splats", "5", "--photo-exposure", "--photo-poses", "--hold-out-video", "DJI_0004", "--photo-size", "960", "--photo-sky"})
+	testing.expect(t, ok)
+	testing.expect_value(t, o.mesh_steps, MESH_STEPS)
+	f := mesh_flags(o, "M")
+	testing.expect(t, has(f, "--colmap", "M") && has(f, "--recipe", "triangles") && has(f, "--train", "15000") && slice.contains(f, "--tri-copy"))
+	testing.expect(t, has(f, "--hold-out-video", "DJI_0004") && has(f, "--photo-size", "960") && slice.contains(f, "--photo-sky"))
+	testing.expect(t, !slice.contains(f, "--max-splats") && !slice.contains(f, "--photo-exposure") && !slice.contains(f, "--photo-poses"))
+	// how long: a quick look is quick, a longer run or a capture's 5,000 steps ask for the usual
+	for c in ([]struct{args: []string, want: int}{
+		{{"v", "--steps", "7000"}, 3500}, {{"v", "--steps", "60000"}, 15000}, {{"v", "--start", "x.ply"}, 15000}, {{"v", "--no-mesh"}, 0},
+		{{"v", "--mesh-steps", "0"}, 0}, {{"v", "--mesh-steps", "30000", "--steps", "7000"}, 30000},
+	}) {
+		o, ok = parse(c.args)
+		testing.expectf(t, ok && o.mesh_steps == c.want, "%v: %d", c.args, o.mesh_steps)
+	}
+	_, ok = parse({"v", "--mesh-steps", "many"})
+	testing.expect(t, !ok)
+	testing.expect(t, has(view_flags({}, "", "W", "a.glb"), "--mesh", "a.glb") && !slice.contains(view_flags({}, "", "W", ""), "--mesh"))
+}
+
+// made_with.txt is what decides whether hours of training are done again: the
+// mesh's flags must not be in it.
+@(test)
+the_mesh_does_not_train_the_splat_again :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	a, _ := parse({"v"})
+	b, _ := parse({"v", "--no-mesh"})
+	testing.expect(t, slice.equal(train_flags(a, "M", "S.ply"), train_flags(b, "M", "S.ply")))
+}

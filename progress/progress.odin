@@ -14,7 +14,7 @@ package progress
 // Stages, in the order they come: frames, measure, select, features,
 // matching, mapping (and COLMAP's other steps by the collector's names),
 // undistort, train, checkpoint (path: a splat to look at meanwhile), repair,
-// clean, report, done (path: the result; view: the flags that show it).
+// clean, copy, mesh & holes (the triangles), report, done (path: the result; view: the flags that show it).
 // A viewer says viewing once its first frame is on screen.
 
 import "core:encoding/json"

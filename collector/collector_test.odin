@@ -524,3 +524,13 @@ from_a_video_to_its_keyframes :: proc(t: ^testing.T) {
 	names, nerr := read_selected(join(ds, "selected.txt"))
 	testing.expect(t, nerr == nil && len(names) > 0 && os.exists(join(ds, "sheet.html")))
 }
+
+@(test)
+the_mesh_in_the_report :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	log := `train: after  held out (2 photos) opaque, as an engine draws it: PSNR 9.10 dB, SSIM 0.2000  |  brightness fitted 9.9 dB  |  soft, as trained: 9.2 dB, 0.21
+train: inside the scene (62% of the held-out photos, where the splats are solid) opaque: PSNR 17.85 dB, SSIM 0.6120
+export: 5123 triangles, 9000 vertices -> /x/scene.glb`
+	testing.expect_value(t, mesh_line(log), "mesh: 5123 triangles: 17.85 dB, SSIM 0.6120 on the held-out photos where the scene is")
+	testing.expect_value(t, mesh_line("triangles: none is left at step 3"), "")
+}

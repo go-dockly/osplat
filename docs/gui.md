@@ -23,7 +23,7 @@ odin build . -out:osplat -o:speed -define:GUI=true
 | Working | the step, how far, how long still. *See it so far* opens the last checkpoint (every 5,000 steps) in a window of its own. *Stop* & closing the window stop everything; the same folder goes on from its last save |
 | Splat | camera, tour, colour. *Hide haze and sky* drops what is too faint or too big to be a surface, live, with `make`'s limits to start from (5%, 2 m; less in a small scene) & a slider for each; a third sets how high the scene goes, for sky that is neither. *Remove by clicking* selects a floater & deletes it. *Trim the edges* draws what to keep. *Who shows this spot?* asks how well a place was photographed (`W`). *Save what is left* writes `NAME_cut.ply` & `.spz` beside the original |
 
-The result is written into the folder of videos (`home/home.ply`), or beside the one video. Several videos: `--matcher loops` is on by itself. `F1` hides the panel, `--no-gui` leaves it out. `Esc` does not quit while something is made.
+The result is written into the folder of videos (`home/home.ply`, & `home/home.glb` for a game engine; `M` shows it), or beside the one video. Several videos: `--matcher loops` is on by itself. `F1` hides the panel, `--no-gui` leaves it out. `Esc` does not quit while something is made.
 
 It still needs what `make` needs: ffmpeg & COLMAP.
 

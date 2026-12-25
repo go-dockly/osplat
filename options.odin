@@ -61,7 +61,7 @@ MCMC_MAX_SPLATS :: 3_000_000 // --recipe mcmc's cap (Brush's is cpu.BRUSH_MAX_SP
 
 usage :: proc() {
 	fmt.eprintln(`usage: osplat [flags] [cloud.ply | cloud.spz]
-       osplat make VIDEO_OR_FOLDER   a drone video to a finished splat, in one go (osplat make --help)
+       osplat make VIDEO_OR_FOLDER   a drone video to a finished splat & a mesh for games, in one go (osplat make --help)
        osplat collector COMMAND      its first step alone: frames & cameras (osplat collector help)
   --size WxH     window size in points, default 1280x720
   --vsync        cap at the display's refresh (default: uncapped, to measure)

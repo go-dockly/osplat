@@ -33,7 +33,7 @@ Beside the packages: `tools/` makes what CI tests the photo paths on (`photo_sce
 
 ## CI
 
-Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows/ci.yml`; the toolchain as in Setup, in `.github/actions/setup`): build, vet & the CPU tests; `--check all` on `assets/lizard.spz` (about 7 minutes); and `tools/run.sh`: `--check colmap` on a clean model & one with a photo posed 3° off, judging on held-out photos (with SH, & the bake), training a capture with a cut & exposure, both recipes from COLMAP's points (SH, refine, 3D filter, LOD cut, bake repair), a run killed at a save & resumed against an unbroken one, a capture's SH through training & back, a capture with floaters trained on by MCMC & cleaned, the default cap on a small device, `osplat make` from a prepared flight, killed & run again, and `--check all` on a 200 K synthetic scene.
+Every push runs three jobs on Linux with lavapipe under Xvfb (`.github/workflows/ci.yml`; the toolchain as in Setup, in `.github/actions/setup`): build, vet & the CPU tests; `--check all` on `assets/lizard.spz` (about 7 minutes); and `tools/run.sh`: `--check colmap` on a clean model & one with a photo posed 3° off, judging on held-out photos (with SH, & the bake), training a capture with a cut & exposure, both recipes from COLMAP's points (SH, refine, 3D filter, LOD cut, bake repair), a run killed at a save & resumed against an unbroken one, a capture's SH through training & back, a capture with floaters trained on by MCMC & cleaned, the default cap on a small device, `osplat make` from a prepared flight to splat & mesh, killed in either & run again, and `--check all` on a 200 K synthetic scene.
 
 ## Checks
 

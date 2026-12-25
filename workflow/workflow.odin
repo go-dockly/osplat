@@ -1,14 +1,16 @@
 package workflow
 
-// osplat make VIDEO: a drone video in, a splat of the place out.
+// osplat make VIDEO: a drone video in, a splat of the place out, and the same
+// place as a mesh of triangles for a game engine.
 //
 //   1 prepare  the collector (collector/): sharp frames from the video,
 //              COLMAP's cameras, the model turned upright and into metres
 //              from the drone's telemetry, photos undistorted
 //   2 train    osplat on those photos, from COLMAP's points or a capture
 //   3 clean    floaters dropped, cropped to what the flight circled
-//   4 report   what the capture gave, and what to fly again
-//   5 view     the tour round it
+//   4 mesh     triangles trained on what is left, opaque at the end: OUT.glb
+//   5 report   what the capture gave, and what to fly again
+//   6 view     the tour round it
 //
 // Every step runs as its own process (this program again),
 // with the same flags anyone can give by hand; the command is printed. What
@@ -17,7 +19,7 @@ package workflow
 // the way to go on.
 //
 // WORK holds everything between the video and the result: the collector's
-// dataset (images/, recon/) and train/ (scene.ply, its log and saved state).
+// dataset (images/, recon/) and train/ (scene.ply, its log and saved state, scene.glb).
 // For a folder of videos it is that folder, for one video VIDEO_osplat
 // beside it, unless --work says.
 
@@ -25,6 +27,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 
@@ -34,6 +37,7 @@ import "../progress"
 STEPS :: 30000       // from COLMAP's points
 STEPS_START :: 5000  // from a capture (--start)
 BAKE_REPAIR :: 1000
+MESH_STEPS :: 15000  // of triangles; twice as many hardly help (docs/triangles.md)
 RADIUS :: 1.2        // the crop, times the flight's radius
 MIN_OPACITY :: 0.05
 MAX_SIZE :: 2.0      // metres; without a scale, MAX_SIZE_SHARE of the crop's radius
@@ -53,20 +57,23 @@ Options :: struct {
 	colmap:   string,
 	redo:     bool,   // --redo: prepare again even if a finished model is there
 	no_view:  bool,
+	mesh_steps: int,  // --mesh-steps, --no-mesh: of triangles; 0: no mesh
 	train:    []string, // after --: more flags for the training
 }
 
 usage :: proc() {
 	fmt.eprintln(`usage: osplat make VIDEO_OR_FOLDER [flags] [-- training flags]
   a drone video, or a folder of them, to a splat: sharp frames, COLMAP, upright and in metres, trained,
-  floaters dropped, cropped to what the flight circled, shown. Run the same command again to go on after
-  a break: finished steps are skipped, training continues from its last save.
-  --out OUT.ply     the result, default NAME.ply here; also OUT_baked.ply (base colour only, for
-                    sandtable) and OUT_report.md (what to fly again)
+  floaters dropped, cropped to what the flight circled, a mesh of it for a game engine, shown. Run the
+  same command again to go on after a break: finished steps are skipped, training continues from its last save.
+  --out OUT.ply     the result, default NAME.ply here; also OUT.glb (opaque triangles, for any engine),
+                    OUT_baked.ply (base colour only, for sandtable) and OUT_report.md (what to fly again)
   --work DIR        where frames, cameras and training go (default: the folder of videos itself, or VIDEO_osplat)
   --steps N         training steps, default 30000 (5000 with --start); 7000 for a quick look
   --start FILE.ply  train this capture on (a Brush export of the same recon/undistorted) instead of starting
                     from COLMAP's points: 3DGS-MCMC, its floaters moved to where they are needed
+  --mesh-steps N    training steps of the mesh, default 15000, fewer in proportion with a shorter --steps
+  --no-mesh         only the splat
   --radius M        crop to M metres round the centre; default 1.2 times the flight's radius, 0: no crop
   --matcher NAME    COLMAP's: sequential (default), loops (several clips, or places the flight returns to) or
                     exhaustive (every pair, slow)
@@ -78,7 +85,7 @@ needs ffmpeg and colmap 4 (brew install ffmpeg colmap)`)
 }
 
 parse :: proc(args: []string) -> (o: Options, ok: bool) {
-	o = {radius = -1, colmap = "colmap"}
+	o = {radius = -1, colmap = "colmap", mesh_steps = -1}
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
 		if a == "--" {
@@ -102,6 +109,15 @@ parse :: proc(args: []string) -> (o: Options, ok: bool) {
 		case "--colmap":   o.colmap = value(args, &i) or_return
 		case "--redo":     o.redo = true
 		case "--no-view":  o.no_view = true
+		case "--no-mesh":  o.mesh_steps = 0
+		case "--mesh-steps":
+			v := value(args, &i) or_return
+			n, nok := strconv.parse_int(v)
+			if !nok || n < 0 {
+				fmt.eprintfln("make: --mesh-steps %s: want a number of steps, or 0 for no mesh", v)
+				return
+			}
+			o.mesh_steps = n
 		case "--steps":
 			v := value(args, &i) or_return
 			n, nok := strconv.parse_int(v)
@@ -134,7 +150,9 @@ parse :: proc(args: []string) -> (o: Options, ok: bool) {
 		fmt.eprintln("make: which video, or folder of videos?")
 		return
 	}
-	if o.steps == 0 do o.steps = STEPS_START if o.start != "" else STEPS
+	usual := STEPS_START if o.start != "" else STEPS
+	if o.steps == 0 do o.steps = usual
+	if o.mesh_steps < 0 do o.mesh_steps = clamp(MESH_STEPS * o.steps / usual, 1, MESH_STEPS) // a quick look is quick
 	return o, true
 }
 
@@ -180,11 +198,12 @@ clean_flags :: proc(r: Recon, radius: f64) -> (flags: []string, cut: string) {
 
 // How the result is shown: the tour round what was cropped to, from where
 // the drone flew: what the photos saw is what the splat holds. With the
-// photos at hand, to ask which show a spot (W).
-view_flags :: proc(r: Recon, cut, work: string) -> []string {
+// photos at hand, to ask which show a spot (W), and the mesh, to compare (M).
+view_flags :: proc(r: Recon, cut, work: string, mesh := "") -> []string {
 	out := make([dynamic]string)
 	append(&out, "--tour", "--photos", work)
 	if cut != "" do append(&out, "--cut", cut)
+	if mesh != "" do append(&out, "--mesh", mesh)
 	if a, aligned := r.alignment.?; aligned && a.radius > 0 do append(&out, "--tour-radius", fmt.aprintf("%.4g", a.radius))
 	return out[:]
 }
@@ -200,6 +219,23 @@ train_flags :: proc(o: Options, model, scene: string) -> []string {
 	for f in o.train do if f == "--sh-degree" do own_sh = true
 	if !own_sh do append(&out, "--sh-degree", "3", "--bake-repair", fmt.aprint(BAKE_REPAIR))
 	append(&out, ..o.train)
+	return out[:]
+}
+
+// The mesh's flags, but for the files it goes from and to. It is trained on the
+// cleaned & cropped splats as the photos' cameras see them (--tri-copy), not on
+// the photos: those show the background that the crop took away, and triangles
+// would be bent into it. So exposure and corrected cameras are the splats'
+// business; the photos kept for judging must stay the same ones.
+mesh_flags :: proc(o: Options, model: string) -> []string {
+	out := make([dynamic]string)
+	append(&out, "--colmap", model, "--recipe", "triangles", "--tri-copy", "--train", fmt.aprint(o.mesh_steps))
+	for f, i in o.train {
+		switch f {
+		case "--all-photos", "--photo-sky": append(&out, f)
+		case "--hold-out", "--hold-out-video", "--photo-size": if i + 1 < len(o.train) do append(&out, f, o.train[i + 1])
+		}
+	}
 	return out[:]
 }
 
@@ -311,18 +347,36 @@ make_scene :: proc(args: []string) -> int {
 		if !run(cmd[:]) do return failed("the clean-up")
 	}
 
-	// ---- 4 report
-	step(4, "report")
+	// ---- 4 mesh: the splat is there already, so one that fails does not take
+	// the report and what else there is with it; make says so at the end
+	mesh, mesh_log := "", ""
+	mesh_failed := false
+	if o.mesh_steps > 0 {
+		step(4, "mesh of triangles")
+		mesh_log = fmt.aprintf("%s/mesh.log", dir)
+		mesh = beside(o.out, ".glb")
+		if !make_mesh(o, self, dir, model, scene, mesh, mesh_log, cflags) do mesh, mesh_log, mesh_failed = "", "", true
+	}
+
+	// ---- 5 report
+	step(5, "report")
 	progress.say({stage = "report"})
 	report := beside(o.out, "_report.md")
-	run({self, "collector", "report", "--dataset", o.work, "--log", log, "--out", report}) // a report missing is no reason to fail
-	fmt.printfln("\nmake: done: %s   (%s; %s for sandtable)", o.out, report, beside(o.out, "_baked.ply"))
+	rcmd := make([dynamic]string)
+	append(&rcmd, self, "collector", "report", "--dataset", o.work, "--log", log, "--out", report)
+	if mesh_log != "" do append(&rcmd, "--mesh-log", mesh_log)
+	run(rcmd[:]) // a report missing is no reason to fail
+	if mesh_failed {
+		fmt.eprintfln("\nmake: the splat is done: %s   (%s)", o.out, report)
+		return failed("the mesh")
+	}
+	fmt.printfln("\nmake: done: %s   (%s%s; %s for sandtable)", o.out, fmt.tprintf("%s for an engine; ", mesh) if mesh != "" else "", report, beside(o.out, "_baked.ply"))
 
-	// ---- 5 view
-	view := view_flags(rec, cut, o.work)
+	// ---- 6 view
+	view := view_flags(rec, cut, o.work, mesh)
 	progress.say({stage = "done", path = o.out, view = view})
 	if !o.no_view {
-		step(5, "view (Esc quits)")
+		step(6, "view (Esc quits)" if mesh == "" else "view (M: the mesh, Esc quits)")
 		cmd := make([dynamic]string)
 		append(&cmd, self)
 		append(&cmd, ..view)
@@ -330,6 +384,40 @@ make_scene :: proc(args: []string) -> int {
 		run(cmd[:])
 	}
 	return 0
+}
+
+// OUT.glb from the cleaned splats, by way of WORK/train/scene.glb, which is
+// kept if it is of these splats, cleaned the same way. Its stamp is written
+// when it is whole: there is no going on in the middle of a mesh.
+@(private)
+make_mesh :: proc(o: Options, self, dir, model, scene, out, log: string, cflags: []string) -> bool {
+	// one colour a triangle: the splats' without their view-dependent part
+	base, start := beside(scene, "_baked.ply"), beside(o.out, "_baked.ply")
+	if !os.exists(base) {
+		base, start = scene, o.out
+		if slice.contains(o.train, "--sh-degree") do fmt.println("no baked file (--bake was not among the training flags): the mesh takes the base colours as they are")
+	}
+	kept := fmt.aprintf("%s/scene.glb", dir)
+	flags := mesh_flags(o, model)
+	stamp_path := fmt.aprintf("%s/mesh_made_with.txt", dir)
+	want := stamp(slice.concatenate([][]string{flags, cflags}), base, hold_out_file(o.train))
+	had, _ := os.read_entire_file(stamp_path, context.allocator)
+	if string(had) == want && os.exists(kept) {
+		fmt.printfln("done before, kept: %s", kept)
+	} else {
+		if len(had) > 0 do os.remove(stamp_path)
+		cmd := make([dynamic]string)
+		append(&cmd, self, start)
+		append(&cmd, ..flags)
+		append(&cmd, "--export", kept)
+		run_logged(cmd[:], log, false) or_return
+		if err := os.write_entire_file(stamp_path, want); err != nil do fmt.eprintfln("make: %s: %v", stamp_path, err)
+	}
+	if err := os.copy_file(out, kept); err != nil {
+		fmt.eprintfln("make: %s: %v", out, err)
+		return false
+	}
+	return true
 }
 
 // What a training was made with: its flags and what they point at. Another
@@ -358,7 +446,7 @@ hold_out_file :: proc(train: []string) -> string {
 put_aside :: proc(dir: string) {
 	prev := fmt.aprintf("%s/previous", dir)
 	moved := false
-	for name in ([]string{"scene.ply", "scene_baked.ply", "scene.resume", "train.log", "made_with.txt", "done"}) {
+	for name in ([]string{"scene.ply", "scene_baked.ply", "scene.resume", "train.log", "made_with.txt", "done", "scene.glb", "mesh.log", "mesh_made_with.txt"}) {
 		from := fmt.aprintf("%s/%s", dir, name)
 		if !os.exists(from) do continue
 		os.make_directory_all(prev)

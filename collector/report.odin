@@ -13,12 +13,13 @@ import "core:strings"
 Report_Options :: struct {
 	dataset: string `usage:"dataset directory (after reconstruct)"`,
 	log:     string `usage:"osplat's training log"`,
+	mesh_log: string `usage:"the log of the mesh's training (--recipe triangles)"`,
 	out:     string `usage:"write it here too (Markdown)"`,
 }
 
 report :: proc(o: Report_Options) -> Error {
 	if o.dataset == "" do return fail("--dataset is required")
-	text := capture_report(o.dataset, o.log) or_return
+	text := capture_report(o.dataset, o.log, o.mesh_log) or_return
 	fmt.printf("\n%s", text)
 	return write_text(o.out, text) if o.out != "" else nil
 }
@@ -87,6 +88,26 @@ training_lines :: proc(log: string) -> []string {
 	return out[:]
 }
 
+// The mesh's training log (train/tri_photos.odin) in a line: its size, and the
+// score inside the crop, where there are splats: over the whole photos it would
+// be marked down for the background it was told to leave out. "": no mesh in it.
+@(private)
+mesh_line :: proc(log: string) -> string {
+	size, score: string
+	rest := log
+	for line in strings.split_lines_iterator(&rest) {
+		r := line
+		if take_literal(&r, "export: ") {
+			if n, ok := number_text(&r, "", " triangles"); ok do size = n
+		} else if take_literal(&r, "train: inside the scene ") {
+			psnr := number_text(&r, "PSNR ", " dB") or_continue
+			ssim := number_text(&r, "SSIM ", "") or_continue
+			score = fmt.aprintf(": %s dB, SSIM %s on the held-out photos where the scene is", psnr, ssim)
+		}
+	}
+	return fmt.aprintf("mesh: %s triangles%s", size, score) if size != "" else ""
+}
+
 // "30 in DIR at 1920 x 1080 (24 to train, 4 held out: HOW; 2 badly posed left out)"
 @(private)
 photos_line :: proc(line: string) -> (text: string, ok: bool) {
@@ -125,7 +146,7 @@ number_text :: proc(rest: ^string, before, after: string) -> (text: string, ok: 
 }
 
 @(private)
-capture_report :: proc(dataset, log_path: string) -> (text: string, err: Error) {
+capture_report :: proc(dataset, log_path: string, mesh_log_path := "") -> (text: string, err: Error) {
 	b := strings.builder_make()
 	fmt.sbprintf(&b, "# Capture report: %s\n\n", os.base(strings.trim_right(dataset, "/")))
 	recon := join(dataset, "recon")
@@ -144,6 +165,9 @@ capture_report :: proc(dataset, log_path: string) -> (text: string, err: Error) 
 	else do fmt.sbprintf(&b, "- frame: upright, not in metres (%s)\n", alignment.note)
 	if log_path != "" do if log, lerr := read_text(log_path); lerr == nil {
 		for l in training_lines(log) do fmt.sbprintf(&b, "- %s\n", l)
+	}
+	if mesh_log_path != "" do if log, lerr := read_text(mesh_log_path); lerr == nil {
+		if l := mesh_line(log); l != "" do fmt.sbprintf(&b, "- %s\n", l)
 	}
 
 	// what to fly again

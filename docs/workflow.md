@@ -6,7 +6,7 @@ The short version:
 2. `./osplat make FOLDER --out NAME.ply`, or [train in Brush & repair its model](#route-b-brush-trains-osplat-repairs)
 3. Look at the tour. Trim what is hazy at the edges; film again what is hazy in the middle.
 4. Add the new video to the folder, run `make` again with `--matcher loops` (route B: Brush too).
-5. Good enough? A game level from it: take `NAME_baked.ply` to [sandtable's guide](https://github.com/go-dockly/sandtable/blob/main/docs/workflow.md).
+5. Good enough? `NAME.glb` is the place for any engine. A level for sandtable: take `NAME_baked.ply` to [sandtable's guide](https://github.com/go-dockly/sandtable/blob/main/docs/workflow.md).
 
 **What the photos did not see well, training cannot invent.** Most haze is missing coverage, & a better flight beats any setting.
 
@@ -51,7 +51,7 @@ There are two routes. They share everything but who trains the model:
 | Frames, cameras, up & metres | collector | collector |
 | The model is trained by | osplat, from COLMAP's points, 30,000 steps | Brush, from the same points |
 | Then | nothing | osplat trains Brush's export on for 5,000 steps: splats the photos do not need fade & move to where they are needed |
-| Clean, crop, bake, report, tour | `make` | `make` |
+| Clean, crop, bake, [mesh](#the-mesh), report, tour | `make` | `make` |
 | Command | `make FOLDER` | `make FOLDER --start BRUSH.ply` |
 | You run | one command | three, in two programs |
 | Goes on after a break | yes, all of it | osplat's part; Brush's not by osplat |
@@ -115,6 +115,19 @@ Training takes hours at full length. For a first look whether the footage is any
 | Both routes in one folder | fine, one after the other, with different `--out` names. `train/` holds the last training, `train/previous` the one before |
 
 **Two other things are called repair, & are not this.** `--bake-repair` touches up the flat-colour file for sandtable (`make` does it in both routes). `--keep F --train N` makes a model smaller & trains it against its own renders, without photos. See [training.md](training.md).
+
+### The mesh
+
+After the clean-up `make` trains `NAME.glb`: opaque triangles with a colour each corner, made of the cleaned & cropped splats, so what is hazy or missing there is in the mesh too: mend the splat first. Any engine & Blender open it; there is nothing to set up, no light, no texture. In the tour `M` switches between the two.
+
+| Good to know | |
+|---|---|
+| How long | 15,000 steps, 25 minutes for a flight of 490 photos on an M4 Pro. A quick look with `--steps 7000` takes a quarter of them & its mesh is coarse |
+| Only the splat | `--no-mesh`. Without it later, the same command adds the mesh & trains no splat again |
+| It broke off in the mesh | the splat is finished & stays; the mesh starts from its beginning |
+| Another crop (`--radius`) | makes the mesh anew, for it is made of what the crop left |
+| Already made a flight before there were meshes | the same `make` command again: everything is kept, the mesh is added |
+| It scores under the splat | it does: [how much & why](triangles.md) |
 
 ### Which route was better?
 

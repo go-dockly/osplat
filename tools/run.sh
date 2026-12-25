@@ -151,7 +151,8 @@ echo "== from COLMAP's points, triangles: a mesh that ends opaque"
 "$bin" --colmap "$work/clean/undistorted" --from-points --recipe triangles --max-splats 20000 --train 600 --photo-exposure --export "$work/tri.glb" --photo-renders "$work/tri_look" > "$work/tri.log" 2>&1 || fail "triangles: the run failed (see $work/tri.log)"
 tri_opaque() { grep -m1 "train: $1 held out" "$work/tri.log" | sed -E 's/.*draws it: PSNR ([0-9.]+).*/\1/'; }
 tri_soft() { grep -m1 "train: $1 held out" "$work/tri.log" | sed -E 's/.*as trained: ([0-9.]+).*/\1/'; }
-expect "triangles: what an engine draws improves, and is what was trained" "after >= before + 6 and abs(after - soft) <= 0.3" before="$(tri_opaque before)" after="$(tri_opaque "after ")" soft="$(tri_soft "after ")" # 10.5, 17.8, 17.8
+# (what the engine draws may be the better one; far off either way it is another mesh)
+expect "triangles: what an engine draws improves, and is no worse than what was trained" "after >= before + 10 and -0.3 <= after - soft <= 1.5" before="$(tri_opaque before)" after="$(tri_opaque "after ")" soft="$(tri_soft "after ")" # 10.5, 24.3, 23.6; a third of the colour rate: 17.8, 17.8
 if python3 "$here/glb.py" "$work/tri.glb" > "$work/tri_glb.log" 2>&1; then pass "triangles: $(cat "$work/tri_glb.log")"; else fail "triangles: the .glb is not sound (see $work/tri_glb.log)"; fi
 [ "$(ls "$work/tri_look" | wc -l)" = 2 ] && pass "triangles: the held-out photos beside the mesh" || fail "triangles: no renders in $work/tri_look"
 for v in plain kept; do
@@ -162,7 +163,7 @@ done
 # from a trained scene: here the fixture's own splats
 "$bin" "$work/clean/scene.ply" --colmap "$work/clean/undistorted" --recipe triangles --max-splats 20000 --train 300 --photo-exposure --export "$work/tri_from.glb" > "$work/tri_from.log" 2>&1 || fail "triangles: the run from splats failed (see $work/tri_from.log)"
 tri_from() { grep -m1 "train: $1 held out" "$work/tri_from.log" | sed -E 's/.*draws it: PSNR ([0-9.]+).*/\1/'; }
-expect "triangles: from splats, better than from points in half the steps" "after >= before + 2 and after >= points + 1" before="$(tri_from before)" after="$(tri_from "after ")" points="$(tri_opaque "after ")" # 18.2, 21.5, 17.8
+expect "triangles: from splats, as good as from points in half the steps" "after >= before + 4 and after >= points - 0.5" before="$(tri_from before)" after="$(tri_from "after ")" points="$(tri_opaque "after ")" # 18.2, 24.4, 24.3
 "$bin" "$work/clean/scene.ply" --colmap "$work/clean/undistorted" --from-points --recipe triangles --train 1 --export "$work/tri_no.glb" > "$work/tri_no.log" 2>&1 && fail "triangles: two starts taken" || { grep -q "to start from, or --from-points" "$work/tri_no.log" && pass "triangles: a scene and --from-points together are refused" || fail "triangles: two starts refused for another reason"; }
 "$bin" "$work/clean/scene.ply" --colmap "$work/clean/undistorted" --recipe triangles --max-splats 20000 --train 400 --tri-copy --tri-around 1 --export "$work/tri_copy.glb" > "$work/tri_copy.log" 2>&1 || fail "triangles: --tri-copy failed (see $work/tri_copy.log)"
 tri_copy() { grep -m1 "train: $1 held out" "$work/tri_copy.log" | sed -E 's/.*draws it: PSNR ([0-9.]+).*/\1/'; }
@@ -196,26 +197,39 @@ expect "refit" "after >= 25.9 and air_after <= 2.7 and clean >= after - 0.3" \
 	before="$(psnr "before held out" "$work/refit.log")" after="$(psnr "after  held out" "$work/refit.log")" clean="$(psnr "held-out photos" "$work/refit_judge.log")" \
 	air_before="$(python3 "$here/ply.py" floaters "$work/dirty.ply")" air_after="$(python3 "$here/ply.py" floaters "$work/refit_clean.ply")"
 
-echo "== osplat make, from a flight already prepared: killed in training, run again"
+echo "== osplat make, from a flight already prepared: killed in training & in the mesh, run again"
 flight=$work/flight
 mkdir -p "$flight/recon" && : > "$flight/a.mp4" && rm -rf "$flight/train"
 cp -R "$D" "$flight/recon/"
 echo '{"interval": "250ms", "sources": [{"path": "a.mp4"}]}' > "$flight/manifest.json"
 echo '{"undistort": "x"}' > "$flight/recon/state.json"
 echo '{"images": 16, "registered_share": 1, "best": {"registered": 16}, "alignment": {"metric": true, "flight_radius_p90": 4}}' > "$flight/recon/report.json"
-make_it() { "$bin" make "$flight" --out "$work/made.ply" --steps 400 --no-view -- --max-splats 50000 --save-every 100; }
-make_it > "$work/make1.log" 2>&1 &
-p=$!
-while kill -0 $p 2> /dev/null && ! grep -q "train: step 200 saved" "$work/make1.log"; do sleep 0.2; done
-kids=$(pgrep -P "$(pgrep -P $p | head -1)" 2> /dev/null; pgrep -P $p)
-# shellcheck disable=SC2086
-kill -9 $p $kids 2> /dev/null
-wait $p 2> /dev/null
-make_it > "$work/make2.log" 2>&1 && grep -q "resumed from .* step 200 of 400" "$work/make2.log" && pass "make: goes on from step 200" || fail "make: did not go on (see $work/make2.log)"
+make_it() { "$bin" make "$flight" --out "$work/made.ply" --steps 400 --mesh-steps 300 --no-view "$@" -- --max-splats 50000 --save-every 100; }
+# runs make until it has said $2, then kills it & what it started
+make_until() {
+	make_it > "$1" 2>&1 &
+	local p=$! kids
+	while kill -0 $p 2> /dev/null && ! grep -q "$2" "$1"; do sleep 0.2; done
+	kids=$(pgrep -P "$(pgrep -P $p | head -1)" 2> /dev/null; pgrep -P $p)
+	# shellcheck disable=SC2086
+	kill -9 $p $kids 2> /dev/null
+	wait $p 2> /dev/null
+	sleep 2 # Xvfb starts over when its last window goes; what opens one meanwhile fails
+}
+make_until "$work/make1.log" "train: step 200 saved"
+make_until "$work/make_mesh.log" "a refine every"
+[ -s "$work/made.ply" ] && [ ! -e "$work/made.glb" ] && [ ! -e "$flight/train/mesh_made_with.txt" ] && pass "make: killed in the mesh, the splat is there & no mesh is taken for whole" || fail "make: killed in the mesh (see $work/make_mesh.log)"
+cat "$work/make_mesh.log" > "$work/make2.log"
+make_it >> "$work/make2.log" 2>&1 && grep -q "resumed from .* step 200 of 400" "$work/make2.log" && pass "make: goes on from step 200" || fail "make: did not go on (see $work/make2.log)"
 grep -q -- "--cut ellipse,0,0,4.8,4.8,0" "$work/make2.log" && [ -s "$work/made.ply" ] && [ -s "$work/made_baked.ply" ] && grep -q "score on the held-out photos" "$work/made_report.md" && pass "make: cropped, cleaned, reported" || fail "make: a result is missing (see $work/make2.log)"
-rm -f "$work"/made*.ply "$work/made_report.md"
+if python3 "$here/glb.py" "$work/made.glb" > "$work/made_glb.log" 2>&1 && grep -q "^- mesh: .* dB, SSIM" "$work/made_report.md"; then pass "make: the mesh too: $(cat "$work/made_glb.log")"; else fail "make: no sound mesh, or not in the report (see $work/made_glb.log)"; fi
+rm -f "$work"/made*.ply "$work/made.glb" "$work/made_report.md"
 make_it > "$work/make3.log" 2>&1
-[ "$(grep -c "done before, kept" "$work/make3.log")" = 2 ] && [ -s "$work/made_baked.ply" ] && pass "make: a third time trains nothing" || fail "make: did work again (see $work/make3.log)"
+[ "$(grep -c "done before, kept" "$work/make3.log")" = 3 ] && [ -s "$work/made_baked.ply" ] && [ -s "$work/made.glb" ] && pass "make: a third time trains nothing" || fail "make: did work again (see $work/make3.log)"
+make_it --no-mesh --out "$work/made_plain.ply" > "$work/make4.log" 2>&1
+[ "$(grep -c "done before, kept" "$work/make4.log")" = 2 ] && [ -s "$work/made_plain.ply" ] && [ ! -e "$work/made_plain.glb" ] && pass "make: --no-mesh leaves the mesh out & the training alone" || fail "make: --no-mesh (see $work/make4.log)"
+make_it --radius 3 > "$work/make5.log" 2>&1
+[ "$(grep -c "done before, kept" "$work/make5.log")" = 2 ] && grep -q "recipe triangles" "$work/make5.log" && pass "make: another crop makes the mesh anew, not the splat" || fail "make: another crop (see $work/make5.log)"
 
 echo "== the default cap fits the device"
 "$bin" --colmap "$D" --from-points --train 1 --export "$work/cap.ply" > "$work/cap.log" 2>&1 || fail "cap: the run failed (see $work/cap.log)"

@@ -2,7 +2,7 @@
 
 The whole way from footage to a good result: [workflow.md](workflow.md). Every flag: `./osplat --help`, `./osplat make --help`.
 
-## From a video to a splat
+## From a video to a splat & a mesh
 
 `./osplat make VIDEO_OR_FOLDER [--out OUT.ply] [flags] [-- training flags]` (`workflow/`)
 
@@ -11,10 +11,11 @@ The whole way from footage to a good result: [workflow.md](workflow.md). Every f
 | 1 prepare | `osplat collector run`: frames, the sharp & new ones kept, COLMAP, up & metres from the gimbal & telemetry, undistorted ([collector.md](collector.md)). A finished model of these videos is kept, however it was made |
 | 2 train | 30,000 steps from COLMAP's points with SH, or `--start FILE.ply`: 5,000 of 3DGS-MCMC on a capture, a Brush export say ([the two routes](workflow.md#2-make)) |
 | 3 clean | fainter than 0.05 & longer than 2 m dropped, what hangs free in the air too (`--attached 0.75`), cropped to 1.2 times the flight's radius (`--radius M`, 0: no crop) |
-| 4 report | `OUT_report.md`: scores, & which stretches of the video to fly again |
-| 5 view | the tour, from where the drone flew (`--no-view`: not) |
+| 4 mesh | [triangles](triangles.md) trained on what is left, 15,000 steps: `OUT.glb` (`--mesh-steps N`, `--no-mesh`) |
+| 5 report | `OUT_report.md`: scores, & which stretches of the video to fly again |
+| 6 view | the tour, from where the drone flew (`--no-view`: not) |
 
-It writes `OUT.ply` (full colour), `OUT_baked.ply` (base colour only, for sandtable) & `OUT_report.md`. Everything between goes into the folder of videos, or `VIDEO_osplat` (`--work`). **The same command again goes on after a break**: finished steps are skipped, training continues from its last save; with other settings the old training is moved to `train/previous`. Every step prints the command it runs.
+It writes `OUT.ply` (full colour), `OUT.glb` (opaque triangles, for any engine), `OUT_baked.ply` (base colour only, for sandtable) & `OUT_report.md`. Everything between goes into the folder of videos, or `VIDEO_osplat` (`--work`). **The same command again goes on after a break**: finished steps are skipped, training continues from its last save; with other settings the old training is moved to `train/previous`. Every step prints the command it runs.
 
 ## By hand
 

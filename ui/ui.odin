@@ -46,6 +46,7 @@ Phase :: enum {
 	Cameras,
 	Training,
 	Finishing,
+	Mesh,
 }
 
 PHASE_NAMES := [Phase]string {
@@ -53,6 +54,7 @@ PHASE_NAMES := [Phase]string {
 	.Cameras   = "Finding where the camera was",
 	.Training  = "Training the splat",
 	.Finishing = "Cleaning up",
+	.Mesh      = "Making the mesh for games",
 }
 
 Work_State :: enum {
@@ -214,7 +216,8 @@ phase_of :: proc(stage: string) -> (p: Phase, ok: bool) {
 	switch stage {
 	case "frames", "measure", "select": return .Frames, true
 	case "train", "repair":             return .Training, true
-	case "clean", "report":             return .Finishing, true
+	case "clean":                       return .Finishing, true
+	case "copy", "mesh", "holes", "report": return .Mesh, true // the last: a report takes no time
 	case "checkpoint", "done", "viewing", "": return {}, false
 	}
 	return .Cameras, true
