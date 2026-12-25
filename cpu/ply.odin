@@ -8,6 +8,7 @@ package cpu
 
 import "base:intrinsics"
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -31,11 +32,17 @@ FIELD_NAMES := [Field]string {
 	.Rot0 = "rot_0", .Rot1 = "rot_1", .Rot2 = "rot_2", .Rot3 = "rot_3",
 }
 
+// PlayCanvas's splat-transform writes this in place of the logit for a scene it
+// has thinned out: the opacity itself, which a merged splat can have above 1.
+// As there it wins where a file has both.
+FIELD_OPACITY_LINEAR :: "opacity_linear"
+
 Ply_Header :: struct {
 	count:       int,          // vertices in the file
 	stride:      int,          // bytes per vertex record
 	data_offset: int,          // where the first record starts
 	offset:      [Field]int,   // byte offset of each field within a record
+	linear:      bool,         // offset[.Opacity] is of FIELD_OPACITY_LINEAR
 	properties:  int,          // properties per record, used or not
 }
 
@@ -75,6 +82,7 @@ ply_parse_header :: proc(data: []u8) -> (h: Ply_Header, err: Ply_Error, detail: 
 
 	seen: [Field]bool
 	in_vertex, had_vertex, format_ok := false, false, false
+	linear_at := 0
 	lines := text[:end]
 	for line_raw in strings.split_lines_iterator(&lines) {
 		line := strings.trim_space(line_raw)
@@ -105,6 +113,12 @@ ply_parse_header :: proc(data: []u8) -> (h: Ply_Header, err: Ply_Error, detail: 
 			if len(words) != 3 do return h, .Bad_Header_Line, line
 			size, is_float := type_size(words[1])
 			if size == 0 do return h, .Unknown_Type, line
+			if words[2] == FIELD_OPACITY_LINEAR {
+				if h.linear do return h, .Duplicate_Field, words[2]
+				if !is_float || size != 4 do return h, .Field_Not_Float, words[2]
+				h.linear = true
+				linear_at = h.stride
+			}
 			for f in Field {
 				if FIELD_NAMES[f] != words[2] do continue
 				if seen[f] do return h, .Duplicate_Field, words[2]
@@ -120,6 +134,7 @@ ply_parse_header :: proc(data: []u8) -> (h: Ply_Header, err: Ply_Error, detail: 
 	}
 	if !format_ok do return h, .Not_Binary_Little_Endian, ""
 	if !had_vertex do return h, .No_Vertex_Element, ""
+	if h.linear do seen[.Opacity], h.offset[.Opacity] = true, linear_at
 	for f in Field do if !seen[f] do return h, .Missing_Field, FIELD_NAMES[f]
 	return h, .None, ""
 }
@@ -136,6 +151,15 @@ type_size :: proc(t: string) -> (size: int, is_float: bool) {
 	return 0, false
 }
 
+// 1 & more, which is drawn as 1, gives +inf & 0 & less -inf, as in a .spz
+// (pack_splat); NaN stays.
+@(private = "file")
+logit_of :: #force_inline proc(o: f32) -> f32 {
+	if o >= 1 do return math.inf_f32(1)
+	if o <= 0 do return math.inf_f32(-1)
+	return math.ln(o / (1 - o))
+}
+
 // One record's fields, as stored (RDF frame, logit opacity, log scales).
 ply_read_record :: #force_inline proc(rec: []u8, h: ^Ply_Header) -> (r: Raw_Splat) {
 	get :: #force_inline proc(rec: []u8, off: int) -> f32 {
@@ -144,6 +168,7 @@ ply_read_record :: #force_inline proc(rec: []u8, h: ^Ply_Header) -> (r: Raw_Spla
 	r.pos = {get(rec, h.offset[.X]), get(rec, h.offset[.Y]), get(rec, h.offset[.Z])}
 	r.dc = {get(rec, h.offset[.DC0]), get(rec, h.offset[.DC1]), get(rec, h.offset[.DC2])}
 	r.opacity = get(rec, h.offset[.Opacity])
+	if h.linear do r.opacity = logit_of(r.opacity)
 	r.scale = {get(rec, h.offset[.Scale0]), get(rec, h.offset[.Scale1]), get(rec, h.offset[.Scale2])}
 	r.rot = {get(rec, h.offset[.Rot0]), get(rec, h.offset[.Rot1]), get(rec, h.offset[.Rot2]), get(rec, h.offset[.Rot3])}
 	return

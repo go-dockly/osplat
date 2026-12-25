@@ -102,6 +102,42 @@ header_any_order_and_extras :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.rot, [4]f32{0.1, 0.2, 0.3, 0.4})
 }
 
+// splat-transform's opacity: the value itself, above 1 for a merged splat, & it
+// wins over a logit wherever the two stand.
+@(test)
+opacity_linear :: proc(t: ^testing.T) {
+	rest := []string{"float x", "float y", "float z", "float rot_0", "float rot_1", "float rot_2", "float rot_3", "float scale_0", "float scale_1", "float scale_2"}
+	dc := []string{"float f_dc_0", "float f_dc_1", "float f_dc_2"}
+	Case :: struct {
+		o:     f64,
+		alpha: u32, // 0: dropped as transparent
+	}
+	for before in 0 ..< 3 { // 0: no logit in the file, 1: before it, 2: after it
+		props := make([dynamic]string, context.temp_allocator)
+		append(&props, ..rest)
+		if before == 1 do append(&props, "float opacity")
+		append(&props, "float opacity_linear")
+		if before == 2 do append(&props, "float opacity")
+		append(&props, ..dc)
+		for c in ([]Case{{0.5, 128}, {0.05, 13}, {0.9, 230}, {1, 255}, {1.5, 255}, {0, 0}, {0.001, 0}}) {
+			rec := make([dynamic]f64, context.temp_allocator)
+			append(&rec, 1, 2, 3, 1, 0, 0, 0, -3, -3, -3)
+			if before == 1 do append(&rec, -1)
+			append(&rec, c.o)
+			if before == 2 do append(&rec, -1)
+			append(&rec, 0, 0, 0)
+			data := make_ply(props[:], {rec[:]})
+			h, err, detail := ply_parse_header(data)
+			testing.expectf(t, err == .None, "%v %s", err, detail)
+			p, drop := pack_splat(ply_read_record(data[h.data_offset:], &h))
+			testing.expectf(t, (drop == .Transparent) == (c.alpha == 0) && p.rgba >> 24 == c.alpha, "%v, layout %d: alpha %d, %v", c, before, p.rgba >> 24, drop)
+		}
+	}
+	text := "ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty uchar opacity_linear\nend_header\n"
+	_, err, _ := ply_parse_header(transmute([]u8)text)
+	testing.expect_value(t, err, Ply_Error.Field_Not_Float)
+}
+
 @(test)
 header_errors :: proc(t: ^testing.T) {
 	Case :: struct {
