@@ -9,8 +9,11 @@ package viewer
 import "core:fmt"
 import "core:time"
 
+import stbi "vendor:stb/image"
+
 import "../cpu"
 import "../train"
+import "../ui"
 
 Spotter :: struct {
 	on:     bool,
@@ -18,11 +21,46 @@ Spotter :: struct {
 	loaded: bool,
 	sp:     train.Spot_Photos,
 	note:   string, // what the last click came to
+	sheet:  string, // the spot cut out of the photos (train/spot.odin)
+	tiles:  ui.Tiles, // the same, small, for the interface
+}
+
+SPOT_SMALL :: 3 // a tile's side is this much shorter in the interface
+
+@(private)
+spotter_forget :: proc(st: ^Spotter) {
+	delete(st.sheet)
+	delete(st.tiles.pixels)
+	st.sheet = ""
+	st.tiles = {}
+}
+
+// The sheet as it was written, count pictures of it.
+@(private)
+spotter_tiles :: proc(st: ^Spotter, count: int) {
+	@(static) serial: int
+	x, y, ch: i32
+	px := stbi.load(fmt.ctprintf("%s", st.sheet), &x, &y, &ch, 3)
+	if px == nil do return
+	defer stbi.image_free(px)
+	w, h := int(x) / SPOT_SMALL, int(y) / SPOT_SMALL
+	out := make([]u8, w * h * 4)
+	for j in 0 ..< h do for i in 0 ..< w {
+		for c in 0 ..< 3 {
+			sum := 0
+			for v in 0 ..< SPOT_SMALL do for u in 0 ..< SPOT_SMALL do sum += int(px[3 * ((j * SPOT_SMALL + v) * int(x) + i * SPOT_SMALL + u) + c])
+			out[4 * (j * w + i) + c] = u8(sum / (SPOT_SMALL * SPOT_SMALL))
+		}
+		out[4 * (j * w + i) + 3] = 255
+	}
+	serial += 1
+	st.tiles = {pixels = out, w = w, h = h, cols = int(x) / train.SPOT_TILE, count = count, serial = serial}
 }
 
 spotter_destroy :: proc(st: ^Spotter) {
 	if st.loaded do train.spot_photos_destroy(&st.sp)
 	delete(st.note)
+	spotter_forget(st)
 	st^ = {}
 }
 
@@ -58,6 +96,7 @@ spotter_switch :: proc(st: ^Spotter, on, any_splats: bool) {
 
 spotter_click :: proc(st: ^Spotter, cloud: []cpu.Packed_Splat, marks: []cpu.Marks, cam: cpu.Project_Camera, px: [2]f32) {
 	t0 := time.tick_now()
+	spotter_forget(st)
 	spot, ok := cpu.spot_find(cloud, marks, cam, px)
 	if !ok {
 		spotter_say(st, "Nothing there.")
@@ -81,7 +120,8 @@ spotter_click :: proc(st: ^Spotter, cloud: []cpu.Packed_Splat, marks: []cpu.Mark
 	}
 	if path, made := train.spot_sheet(&st.sp, views, order); made {
 		fmt.printfln("spot:   the spot in these photos (green: shown, red: something is in the way): %s", path)
-		delete(path)
+		st.sheet = path
+		if app.on do spotter_tiles(st, len(order))
 	}
 	fmt.printfln("spot:   %.1f s", time.duration_seconds(time.tick_since(t0)))
 }

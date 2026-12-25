@@ -6,6 +6,7 @@ package viewer
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:time"
 
 import "vendor:glfw"
@@ -45,6 +46,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 	ed := cut_editor_init(opts, scene)
 	er := eraser_init(cloud, extent, opts.floating)
 	if len(opts.floating) > 0 do input.sky = true
+	if opts.gui && opts.cut.kind == .None do ed.shape = .Ellipse // what a flight circles
 	defer eraser_destroy(&er)
 	spotter := Spotter{dir = opts.photos}
 	defer spotter_destroy(&spotter)
@@ -66,13 +68,20 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 
 	for !glfw.WindowShouldClose(window) {
 		free_all(context.temp_allocator)
-		if app_idle(vw) do glfw.WaitEventsTimeout(0.1)
+		if app_idle(vw) do glfw.WaitEventsTimeout(app_wait())
 		else do glfw.PollEvents()
 		app_update(window, camera, &ed, &er)
 		if er.unsaved && !er.warned && glfw.WindowShouldClose(window) {
 			glfw.SetWindowShouldClose(window, false)
 			er.warned = true
-			eraser_say(&er, "What you deleted is not saved. Save it, or close again to lose it.")
+			LOSE :: "What you removed is not saved. Save it, or close again to lose it."
+			if app.on {
+				// where it is seen whatever tool is in hand
+				delete(ed.said)
+				ed.said = strings.clone(LOSE)
+			} else {
+				eraser_say(&er, LOSE)
+			}
 		}
 
 		// ---- timing: wall clock between frame starts, as sandtable's bench ----
@@ -174,7 +183,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		if input.export {
 			delete(ed.said)
 			saved: bool
-			ed.said, saved = cut_editor_export(ed, opts, scene, er)
+			ed.said, saved = cut_editor_export(ed, opts, scene, er, app.keep if app.on else 1)
 			if saved {
 				er.unsaved = false
 				eraser_say(&er, "")
@@ -209,6 +218,14 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 				remode = true
 			}
 		}
+		if m, asked := input.show.?; asked {
+			input.show = nil
+			if m != mode && (vw.mesh.tris > 0 if m == .Mesh else vw.splats.count > 0) {
+				if m == .Mesh do before = mode
+				mode = m
+				remode = true
+			}
+		}
 		if input.cycle || input.switch_camera || remode {
 			if input.cycle && vw.splats.count > 0 { // a mesh alone has one way to be drawn
 				mode = Draw_Mode((int(mode) + 1) % len(Draw_Mode))
@@ -232,7 +249,8 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		// ---- readout ------------------------------------------------------
 		if time.tick_diff(last_readout, now) >= READOUT_EVERY {
 			last_readout = now
-			if !app.on do glfw.SetWindowTitle(window, window_title(g, vw, &fs, mode, camera, game, art_px, ed, er, spotter))
+			if app.on do app.fps = int(cpu.rolling_summary(&fs.recent).mean_fps + 0.5) if fs.recent.n > 0 else 0
+			else do glfw.SetWindowTitle(window, window_title(g, vw, &fs, mode, camera, game, art_px, ed, er, spotter))
 		}
 
 		// ---- frame --------------------------------------------------------
@@ -302,7 +320,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		}
 		render.timer_begin_frame(&vw.timer)
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
-		app_frame(g, vw, window, scene, opts, camera, tour.on, ed, er, spotter, dt)
+		app_frame(g, vw, window, scene, opts, mode, camera, tour.on, ed, er, spotter, dt)
 		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, scaled = scaled, points = points, resort = resort}
 		result := render_frame(g, vw, frame, window, sharp)
 		frame_stats_record(&fs, result, start, &sw)

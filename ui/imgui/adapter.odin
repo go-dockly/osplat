@@ -1,18 +1,18 @@
 package imgui_ui
 
 // Dear ImGui under osplat's window: input in, a ui.View drawn, ui.Actions and
-// triangles (draw.Mesh) out. With screens.odin, what the window looks like,
-// this is all there is of ImGui in osplat: nothing outside ui/imgui imports
-// it. Neither of ImGui's own backends is used: the viewer has the window's
+// triangles (draw.Mesh) out. This package is all there is of ImGui in osplat: nothing outside ui/imgui
+// imports it. theme.odin is its look, widgets.odin and peak.odin what the
+// screens are made of, start.odin, work.odin, scene.odin and palette.odin the
+// screens. Neither of ImGui's own backends is used: the viewer has the window's
 // events already, and owgpu's draw/mesh.odin draws.
 //
 // What the viewer calls (viewer/toolkit.odin), and so what another toolkit
-// must have: NAME, init, destroy, mouse_button, scroll, wants_mouse,
-// wants_keyboard, frame.
+// must have: NAME, init, destroy, mouse_button, scroll, key, character,
+// wants_mouse, wants_keyboard, cursor, animating, frame.
 
 import "core:fmt"
 import "core:mem"
-import "core:os"
 
 import "../../../owgpu/draw"
 import "../../../owgpu/gpu"
@@ -24,7 +24,8 @@ NAME :: "Dear ImGui " + im.VERSION
 @(private)
 ctx: ^im.Context
 
-init :: proc() -> bool {
+// clipboard: the window's, for the text fields.
+init :: proc(g: ^gpu.Device, m: ^draw.Mesh, clipboard: Clipboard) -> bool {
 	if !im.DebugCheckVersionAndDataLayout(im.VERSION, size_of(im.IO), size_of(im.Style), size_of(im.Vec2), size_of(im.Vec4), size_of(im.DrawVert), size_of(im.DrawIdx)) {
 		fmt.eprintfln("gui: the library is Dear ImGui %s, the bindings want %s: run ui/imgui/build.sh", im.GetVersion(), im.VERSION)
 		return false
@@ -34,10 +35,22 @@ init :: proc() -> bool {
 	io.IniFilename = nil // no imgui.ini beside people's files
 	io.LogFilename = nil
 	io.BackendFlags += {.RendererHasVtxOffset, .RendererHasTextures}
+	platform := im.GetPlatformIO()
+	platform.PlatformGetClipboardTextFn = proc "c" (_: ^im.Context) -> cstring {return board.get() if board.get != nil else nil}
+	platform.PlatformSetClipboardTextFn = proc "c" (_: ^im.Context, text: cstring) {if board.set != nil do board.set(text)}
+	board = clipboard
 	look(im.GetStyle())
-	add_font(io.Fonts)
+	add_fonts(io.Fonts)
+	peak_init(g, m)
 	return true
 }
+
+Clipboard :: struct {
+	get: proc "c" () -> cstring,
+	set: proc "c" (text: cstring),
+}
+@(private = "file")
+board: Clipboard
 
 destroy :: proc(m: ^draw.Mesh) {
 	if ctx == nil do return
@@ -45,9 +58,13 @@ destroy :: proc(m: ^draw.Mesh) {
 	for t in textures.Data[:textures.Size] do texture_free(m, t)
 	im.DestroyContext(ctx)
 	ctx = nil
+	peak_destroy()
 }
 
-mouse_button :: proc(button: int, down: bool) {
+// at: where the mouse was then, points. Said with it, for on a slow frame it
+// has moved on since the last one, & a click belongs where it was made.
+mouse_button :: proc(button: int, down: bool, at: [2]f32) {
+	im.IO_AddMousePosEvent(im.GetIO(), at.x, at.y)
 	if button < 5 do im.IO_AddMouseButtonEvent(im.GetIO(), i32(button), down)
 }
 
@@ -60,11 +77,48 @@ wants_mouse :: proc() -> bool {
 	return im.GetIO().WantCaptureMouse
 }
 
-// Someone types. No screen has a text field yet: the first one also needs
-// the window's keys and characters handed on (IO_AddKeyEvent,
-// IO_AddInputCharacter).
+// Someone types: the keys are the field's.
 wants_keyboard :: proc() -> bool {
 	return im.GetIO().WantTextInput
+}
+
+key :: proc(k: ui.Key, down: bool) {
+	KEYS := [ui.Key]im.Key{
+		.Left = .LeftArrow, .Right = .RightArrow, .Up = .UpArrow, .Down = .DownArrow, .Home = .Home, .End = .End,
+		.Backspace = .Backspace, .Delete = .Delete, .Enter = .Enter, .Escape = .Escape, .Tab = .Tab,
+		.A = .A, .C = .C, .V = .V, .X = .X, .Z = .Z,
+	}
+	im.IO_AddKeyEvent(im.GetIO(), KEYS[k], down)
+}
+
+modifiers :: proc(ctrl, shift, alt, super: bool) {
+	io := im.GetIO()
+	// ImGuiMod_Ctrl, _Shift, _Alt, _Super
+	for m, i in ([]bool{ctrl, shift, alt, super}) do im.IO_AddKeyEvent(io, im.Key(i32(4096) << u32(i)), m)
+}
+
+character :: proc(c: rune) {
+	im.IO_AddInputCharacter(im.GetIO(), u32(c))
+}
+
+cursor :: proc() -> ui.Cursor {
+	#partial switch im.GetMouseCursor() {
+	case .Hand:      return .Hand
+	case .TextInput: return .Text
+	}
+	return .Arrow
+}
+
+// Something is on its way from one place to another: draw on, without
+// waiting for the next event.
+animating :: proc() -> bool {
+	return moving
+}
+
+@(private)
+photos: struct { // ui.Spot's, on the GPU
+	serial:  int,
+	texture: u64,
 }
 
 // One frame: the view drawn into the mesh, and what was clicked. mouse and
@@ -75,7 +129,13 @@ frame :: proc(g: ^gpu.Device, m: ^draw.Mesh, view: ^ui.View, actions: ^[dynamic]
 	io.DisplayFramebufferScale = {scale.x, scale.y} // text is rasterised at the screen's own resolution
 	io.DeltaTime = max(dt, 1e-4)
 	im.IO_AddMousePosEvent(io, mouse.x, mouse.y)
+	if t := view.scene.spot.photos; t.serial != photos.serial {
+		if photos.texture != 0 do draw.mesh_texture_free(m, photos.texture)
+		photos = {serial = t.serial}
+		if t.serial != 0 do photos.texture = draw.mesh_texture(g, m, u32(t.w), u32(t.h), t.pixels)
+	}
 	im.NewFrame()
+	moving = false
 	screens(view, actions, size)
 	im.Render()
 	to_mesh(g, m, im.GetDrawData())
@@ -135,62 +195,3 @@ texture_free :: proc(m: ^draw.Mesh, t: ^im.TextureData) {
 	im.TextureData_SetTexID(t, 0)
 	im.TextureData_SetStatus(t, .Destroyed)
 }
-
-// ---- the look
-
-@(private = "file")
-FONT_SIZE :: 16
-
-// The system's own interface font where it is known to be, else ImGui's.
-@(private = "file")
-add_font :: proc(atlas: ^im.FontAtlas) {
-	im.GetStyle().FontSizeBase = FONT_SIZE
-	for path in ([]cstring{
-		"/System/Library/Fonts/SFNS.ttf",
-		"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-		"/usr/share/fonts/noto/NotoSans-Regular.ttf",
-		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-		"C:/Windows/Fonts/segoeui.ttf",
-	}) {
-		if os.exists(string(path)) && im.FontAtlas_AddFontFromFileTTF(atlas, path, FONT_SIZE) != nil do return
-	}
-	im.FontAtlas_AddFontDefaultVector(atlas)
-}
-
-@(private = "file")
-look :: proc(s: ^im.Style) {
-	im.StyleColorsDark(s)
-	s.WindowPadding, s.FramePadding = {20, 18}, {14, 8}
-	s.ItemSpacing, s.ItemInnerSpacing = {10, 10}, {8, 6}
-	s.WindowRounding, s.ChildRounding, s.FrameRounding, s.GrabRounding = 10, 8, 6, 6
-	s.ScrollbarRounding, s.ScrollbarSize = 6, 10
-	s.WindowBorderSize = 0
-	set :: proc(s: ^im.Style, which: im.Col, rgb: u32, alpha: f32 = 1) {
-		s.Colors[int(which)] = {f32(rgb >> 16 & 255) / 255, f32(rgb >> 8 & 255) / 255, f32(rgb & 255) / 255, alpha}
-	}
-	set(s, .Text, 0xE8EAED)
-	set(s, .TextDisabled, 0x9AA0AA)
-	set(s, .WindowBg, 0x1C1E23, 0.94)
-	set(s, .ChildBg, 0x141519, 0.6)
-	set(s, .FrameBg, 0x2A2D35)
-	set(s, .FrameBgHovered, 0x343842)
-	set(s, .FrameBgActive, 0x3D424E)
-	set(s, .Button, 0x343842)
-	set(s, .ButtonHovered, 0x414755)
-	set(s, .ButtonActive, 0x4C5364)
-	set(s, .Header, 0x2A2D35)
-	set(s, .HeaderHovered, 0x343842)
-	set(s, .HeaderActive, 0x3D424E)
-	set(s, .Separator, 0x33363F)
-	set(s, .CheckMark, 0x8AB4F8)
-	set(s, .SliderGrab, 0x5E7FB8)
-	set(s, .SliderGrabActive, 0x8AB4F8)
-	set(s, .PlotHistogram, 0x5E8FE0) // the progress bar
-}
-
-@(private)
-ACCENT := [3]im.Vec4{{0.23, 0.42, 0.76, 1}, {0.28, 0.49, 0.86, 1}, {0.20, 0.37, 0.68, 1}} // the one button that goes on: at rest, under the mouse, pressed
-@(private)
-GOOD := im.Vec4{0.51, 0.79, 0.58, 1}
-@(private)
-WARN := im.Vec4{0.95, 0.72, 0.40, 1}

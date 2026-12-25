@@ -57,11 +57,11 @@ It writes `OUT.ply` (full colour), `OUT.glb` (opaque triangles, for any engine),
 | `P` | draw mode: tiles, Gaussians, points, none, mesh |
 | `M` | the triangles of `--mesh`, or back to the splats |
 | `C`, `G`, `R` | crisp, grid, reset |
-| `F1` | hides the interface, in a build with [one](gui.md) |
+| `F1` | hides the interface, in a build with [one](gui.md); there `Cmd+K` or `Ctrl+K` finds any feature by name, & `F` opens the haze limits |
 | `E` | click to remove, below on/off (orbit cam) |
 | `W` | which photos show a spot: click it (orbit cam; needs `--photos`) |
 | `X` | saves what is left to `NAME_cut` |
-| `Esc`, `Q` | quit |
+| `Esc`, `Q` | quit; with the interface `Esc` only goes back a step |
 
 Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°.
 

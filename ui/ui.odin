@@ -19,25 +19,32 @@ Screen :: enum {
 }
 
 View :: struct {
-	screen: Screen,
-	notice: string, // one line on what just happened or went wrong; "": none
-	start:  Start,
-	work:   Work,
-	scene:  Scene,
-}
-
-Quality :: enum {
-	Quick, // is the footage any good?
-	Full,
+	screen:  Screen,
+	notice:  string, // one line on what just happened or went wrong; "": none
+	palette: bool,   // everything there is, to search (features.odin)
+	mac:     bool,   // Cmd, where others have Ctrl
+	start:   Start,
+	work:    Work,
+	scene:   Scene,
 }
 
 Start :: struct {
-	input:   string, // the video or folder chosen; "": none yet
-	name:    string, // its last part, to show
-	videos:  int,    // in it
-	quality: Quality,
-	clips:   bool, // several clips of one place: matches are looked for between them
-	busy:    bool, // a file dialog is open, or another window is on its way
+	input:   string,   // the video or folder chosen; "": none yet
+	name:    string,   // its last part, to show
+	videos:  int,      // in it
+	setup:   Setup,    // how it is to be made (setup.odin)
+	capture: string,   // a splat to train on instead of starting from nothing; "": none
+	more:    string,   // training flags as typed
+	command: string,   // the same in a terminal
+	busy:    bool,     // a file dialog is open, or another window is on its way
+	recent:  []Recent, // last opened first
+}
+
+// A splat opened before.
+Recent :: struct {
+	name:  string,
+	place: string, // its folder
+	when_: string, // "today", "3 days ago"
 }
 
 // A make's steps as people see them; COLMAP's many are one.
@@ -65,21 +72,56 @@ Work_State :: enum {
 	Done,
 }
 
+// How well the splat matches photos it was not trained on, now and then.
+Score :: struct {
+	step: int,
+	db:   f64, // PSNR, more is better
+}
+
 Work :: struct {
 	name:    string,
 	state:   Work_State,
 	phase:   Phase,
+	mesh:    bool,   // there will be one: else that phase is not shown
+	polish:  bool,   // the phase's main part is over: this counts what comes after it
 	share:   f32,    // of the phase, 0 to 1; below 0: not known
+	done:    int,    // of the phase, counted; total 0: not known
+	total:   int,
 	elapsed: f64,    // seconds
 	left:    f64,    // seconds the phase still takes; below 0: not known
 	preview: bool,   // there is a splat to look at meanwhile
+	scores:  []Score,
+	steps:   int,    // of training, in all: the scores' right end
 	report:  bool,   // there is a report on what to film again
+	facts:   []string, // the report's first part: what the capture gave
+	again:   []string, // and its second: what to make better
 	lines:   []string, // the last it said, oldest first
+}
+
+// What is drawn of the scene.
+Show :: enum {
+	Splats,
+	Points, // every splat a dot, hidden ones too
+	Mesh,   // the triangles for games
+}
+
+// The one tool in hand. Each has a card of its own and nothing below it.
+Tool :: enum {
+	Look,
+	Haze,
+	Remove,
+	Trim,
+	Coverage,
+	Save,
 }
 
 Scene :: struct {
 	name:       string,
 	splats:     int,
+	triangles:  int, // of the mesh loaded beside them; 0: none
+	fps:        int, // 0: not known yet
+	tool:       Tool,
+	show:       Show,
 	touring:    bool,
 	has_colour: bool, // the file has view-dependent colour
 	colour:     bool, // and it is drawn
@@ -89,6 +131,7 @@ Scene :: struct {
 	cut:        Cut,
 	erase:      Erase,
 	spot:       Spot,
+	keep:       f32,  // the share of the splats left that is saved, 0 to 1
 	savable:    bool, // something is hidden, so there is something to save
 }
 
@@ -108,6 +151,7 @@ Erase :: struct {
 	on:       bool,
 	possible: bool,
 	sky:      bool, // what floats before open sky is known
+	photos:   bool, // it could be: the photos are at hand
 	selected: int, // splats, lit up
 	deleted:  int, // since the file was opened
 	undo:     bool, // there is a deletion to bring back
@@ -123,6 +167,15 @@ Spot :: struct {
 	on:       bool,
 	possible: bool, // the photos are known
 	note:     string, // on the last click
+	photos:   Tiles,  // the spot, cut out of the photos that show it best
+}
+
+// Pictures of one size in a grid, RGBA. serial: another one, other pixels; 0: none.
+Tiles :: struct {
+	pixels:      []u8,
+	w, h:        int, // of all of it
+	cols, count: int,
+	serial:      int,
 }
 
 Cut :: struct {
@@ -141,12 +194,17 @@ Command :: enum {
 	Choose_Folder,
 	Choose_Video,
 	Choose_Splat,
+	Choose_Capture, // a splat to train on
+	Clear_Capture,
+	Clear_Input,    // other videos
+	Copy_Command,
 	Make,
 	Stop,
 	Look_Meanwhile, // open the last checkpoint in a window of its own
 	Open_Result,
 	Open_Report,
 	Start_Over, // back to the start screen
+	Palette,    // open or close it
 	Tour,
 	Colour,
 	Camera,
@@ -157,17 +215,21 @@ Command :: enum {
 	Cut_Whole,
 	Cut_Apply,
 	Cut_Clear,
-	Erase, // on or off
 	Erase_Sky, // select all that floats before open sky
 	Erase_Delete,
 	Erase_Undo,
 	Erase_Clear,
-	Spot, // on or off
+	Open_Photos, // the spot's, large
+	Find_Sky, // look for open sky in the photos, to know what floats before it
 	Save, // what is not hidden, to a file of its own
 }
 
-Set_Quality :: distinct Quality
-Set_Clips :: distinct bool
+Set_Tool :: distinct Tool
+Set_Show :: distinct Show
+Set_Keep :: distinct f32
+Set_More :: distinct string // the toolkit's own memory: copied when carried out
+Open_Recent :: distinct int
+Flip :: distinct Option // on to off, off to on
 Set_Cut_Heights :: struct {
 	bottom, top: f32,
 }
@@ -183,11 +245,29 @@ Set_Erase :: struct {
 
 Action :: union {
 	Command,
-	Set_Quality,
-	Set_Clips,
+	Setup,
+	Set_Tool,
+	Set_Show,
+	Set_Keep,
+	Set_More,
+	Open_Recent,
+	Flip,
 	Set_Cut_Heights,
 	Set_Haze,
 	Set_Erase,
+}
+
+// The keys a text field and the search want; the window hands them on.
+Key :: enum {
+	Left, Right, Up, Down, Home, End,
+	Backspace, Delete, Enter, Escape, Tab,
+	A, C, V, X, Z,
+}
+
+Cursor :: enum {
+	Arrow,
+	Hand,
+	Text,
 }
 
 // "2 h 5 min", "4 min", "20 s"
@@ -199,6 +279,26 @@ duration :: proc(seconds: f64, allocator := context.temp_allocator) -> string {
 	}
 	m := (s + 30) / 60
 	return fmt.aprintf("%d h %d min", m / 60, m % 60, allocator = allocator)
+}
+
+// How long ago, as people say it.
+ago :: proc(seconds: i64, allocator := context.temp_allocator) -> string {
+	n := max(seconds, 0)
+	switch {
+	case n < 90:         return "just now"
+	case n < 3600:       return fmt.aprintf("%d minutes ago", (n + 30) / 60, allocator = allocator)
+	case n < 2 * 3600:   return "an hour ago"
+	case n < 24 * 3600:  return fmt.aprintf("%d hours ago", n / 3600, allocator = allocator)
+	case n < 48 * 3600:  return "yesterday"
+	case n < 14 * 86400: return fmt.aprintf("%d days ago", n / 86400, allocator = allocator)
+	}
+	return fmt.aprintf("%d weeks ago", n / (7 * 86400), allocator = allocator)
+}
+
+// 30000 as "30,000"
+thousands :: proc(n: int, allocator := context.temp_allocator) -> string {
+	if abs(n) < 1000 do return fmt.aprint(n, allocator = allocator)
+	return fmt.aprintf("%s,%03d", thousands(n / 1000, allocator), abs(n) % 1000, allocator = allocator)
 }
 
 // 1234567 as "1.2 million", 45678 as "46 thousand"
@@ -218,7 +318,7 @@ phase_of :: proc(stage: string) -> (p: Phase, ok: bool) {
 	case "train", "repair":             return .Training, true
 	case "clean":                       return .Finishing, true
 	case "copy", "mesh", "holes", "report": return .Mesh, true // the last: a report takes no time
-	case "checkpoint", "done", "viewing", "": return {}, false
+	case "checkpoint", "score", "done", "viewing", "": return {}, false
 	}
 	return .Cameras, true
 }

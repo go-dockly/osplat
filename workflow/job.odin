@@ -11,6 +11,7 @@ package workflow
 
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:time"
 
@@ -148,4 +149,22 @@ result_path :: proc(input: string, allocator := context.allocator) -> string {
 	place(&o, is_dir)
 	dir := strings.trim_right(input, "/") if is_dir else os.dir(input)
 	return fmt.aprintf("%s/%s", dir, o.out, allocator = allocator)
+}
+
+// What belongs to a splat that make wrote, by where make puts it: the folder
+// its photos are in, and its mesh; "" for what is not there. A copy saved in
+// the window (_cut) has the photos but not the mesh, which shows all of it.
+beside_result :: proc(path: string, allocator := context.temp_allocator) -> (photos, mesh: string) {
+	context.allocator = allocator
+	dir := os.dir(path)
+	name := strings.trim_suffix(path, filepath.ext(path))
+	whole := strings.trim_suffix(name, "_cut")
+	for d in ([]string{dir, fmt.aprintf("%s_osplat", whole)}) {
+		if !os.is_dir(fmt.aprintf("%s/recon/undistorted", d)) do continue
+		photos = strings.clone(d)
+		break
+	}
+	glb := fmt.aprintf("%s.glb", name)
+	if whole == name && glb != path && os.exists(glb) do mesh = glb
+	return
 }

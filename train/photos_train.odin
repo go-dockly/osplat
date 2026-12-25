@@ -439,6 +439,7 @@ photo_train :: proc(g: ^gpu.Device, splats: []cpu.Packed_Splat, extent: f32, o: 
 	run.after = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
 	run.tafter = photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 	photo_report("after ", run.after, run.tafter, &run.before, &run.tbefore, run.masks != nil)
+	progress.say({stage = "score", done = run.o.steps, total = run.o.steps, score = photo_score_said(run.after)})
 	photo_clip_line(run.g, &run.st, &run.ps, run.held[:], run.extent) or_return
 	if run.o.lod.levels > 0 do photo_run_lod(run) or_return
 	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, scoring and the log included)", run.o.steps, run.secs, 1000 * run.secs / f64(run.o.steps))
@@ -722,6 +723,7 @@ photo_run_score_before :: proc(run: ^Photo_Run) -> bool {
 	run.before = photo_score(run.g, &run.st, &run.ps, run.held[:], run.rgb, run.masks, run.extent, run.sky)
 	run.tbefore = photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 	photo_report("before", run.before, run.tbefore, nil, nil, run.masks != nil)
+	progress.say({stage = "score", total = run.o.steps, score = photo_score_said(run.before)})
 	fmt.printfln("photos: scoring %d photos takes %.1f s", len(run.held) + len(run.probe), time.duration_seconds(time.tick_since(ts)))
 	if max(run.before.pairs, run.tbefore.pairs) > int(run.st.capacity) {
 		fmt.eprintfln("photos: a scored photo wants %d tile pairs, over the capacity %d", max(run.before.pairs, run.tbefore.pairs), run.st.capacity)
@@ -1072,7 +1074,7 @@ photo_run_train :: proc(run: ^Photo_Run, first: int) -> bool {
 			tc := photo_score(run.g, &run.st, &run.ps, run.probe[:], run.rgb, nil, run.extent, run.sky)
 			photo_report(fmt.tprintf("step %d", s + 1), sc, tc, &run.before, &run.tbefore, run.masks != nil)
 			if !photo_write(run, checkpoint_path(run.o.export, s + 1)) do return false
-			progress.say({stage = "checkpoint", path = checkpoint_path(run.o.export, s + 1)})
+			progress.say({stage = "checkpoint", done = s + 1, total = run.o.steps, score = photo_score_said(sc), path = checkpoint_path(run.o.export, s + 1)})
 		}
 		// after the step's refine and checkpoint: what the next step starts from
 		if (s + 1) % save_every == 0 && s + 1 < run.o.steps && !resume_save(run, s + 1) do return false
@@ -1325,6 +1327,12 @@ photo_run_bake_repair :: proc(run: ^Photo_Run, baked: Photo_Score) {
 @(private = "file")
 photo_sky_words :: proc(s: Photo_Score) -> string {
 	return fmt.tprintf("  |  splats cover %.1f%% of the open sky", 100 * s.sky) if s.sky_photos > 0 else ""
+}
+
+// For a progress event: 0, no score, rather than what JSON cannot say.
+@(private = "file")
+photo_score_said :: proc(s: Photo_Score) -> f64 {
+	return s.psnr if s.photos > 0 && s.psnr - s.psnr == 0 else 0
 }
 
 @(private = "file")

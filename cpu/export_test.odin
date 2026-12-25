@@ -243,3 +243,19 @@ deleted_by_hand_goes :: proc(t: ^testing.T) {
 	header, _ := export_header("ply\nelement vertex 6\nend_header\n", 2, {marks = marks})
 	testing.expect(t, header == "ply\ncomment cleaned by osplat: 1 splats removed by hand or before the sky\nelement vertex 2\nend_header\n", header)
 }
+
+// The window's share: of what the deletions and the live limits leave, the
+// most important, and the header says so.
+@(test)
+export_keeps_a_share_of_what_is_left :: proc(t: ^testing.T) {
+	splats: [6]Packed_Splat
+	for &p, i in splats do p = {pos = {f32(i), 0, 0}, rgba = 255 << 24, rot = {0, 0, 0, 1}, scale = {0.1 * f16(i + 1), 0.1, 0.01, 0}}
+	loaded := []bool{true, true, true, true, false, true}
+	marks := []Marks{{}, {}, {}, {}, {.Deleted}} // the last, the largest, is gone
+	keep, ok := export_select(splats[:], loaded, {marks = marks, share = 0.5})
+	defer delete(keep)
+	testing.expect(t, ok)
+	for want, i in ([]bool{false, false, true, true, false, false}) do testing.expectf(t, keep[i] == want, "splat %d", i)
+	header, err := export_header("ply\nelement vertex 6\nend_header\n", 2, {share = 0.5})
+	testing.expect(t, err == "" && header == "ply\ncomment pruned by osplat: --keep 0.5\nelement vertex 2\nend_header\n", header)
+}

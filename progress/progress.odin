@@ -13,7 +13,7 @@ package progress
 //
 // Stages, in the order they come: frames, measure, select, features,
 // matching, mapping (and COLMAP's other steps by the collector's names),
-// undistort, train, checkpoint (path: a splat to look at meanwhile), repair,
+// undistort, train, checkpoint (path: a splat to look at meanwhile, score after done steps), score, repair,
 // clean, copy, mesh & holes (the triangles), report, done (path: the result; view: the flags that show it).
 // A viewer says viewing once its first frame is on screen.
 
@@ -31,6 +31,7 @@ Event :: struct {
 	stage: string   `json:"stage"`,
 	done:  int      `json:"done,omitempty"`,
 	total: int      `json:"total,omitempty"`, // 0: not known
+	score: f64      `json:"score,omitempty"`, // dB on the photos kept to judge
 	path:  string   `json:"path,omitempty"`,
 	view:  []string `json:"view,omitempty"`,
 }

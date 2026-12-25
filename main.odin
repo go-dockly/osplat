@@ -97,6 +97,13 @@ main :: proc() {
 
 	src := load_source(opts)
 
+	// before the window too: the first time this takes minutes
+	if opts.sky != "" && opts.path != "" && opts.train < 0 && opts.check == {} {
+		sky_ok: bool
+		if opts.floating, sky_ok = train.sky_floating(opts.sky, src.cloud); !sky_ok do os.exit(1)
+		opts.sky_looked = true
+	}
+
 	if !glfw.Init() {
 		fmt.eprintln("glfw: init failed")
 		os.exit(1)
@@ -141,11 +148,6 @@ main :: proc() {
 	// is not what is in the file, so there is nothing to remove it from
 	defer delete(src.cloud_alloc if src.cloud_alloc != nil else src.cloud)
 	shown := src.cloud if opts.path != "" && opts.train < 0 else nil
-
-	if opts.sky != "" && shown != nil {
-		sky_ok: bool
-		if opts.floating, sky_ok = train.sky_floating(opts.sky, shown); !sky_ok do os.exit(1)
-	}
 
 	if opts.photos == "" do opts.photos = opts.sky // the same folder
 	if !viewer.app_init(&g, window, src, opts) do os.exit(1)

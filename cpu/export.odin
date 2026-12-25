@@ -32,6 +32,7 @@ Export_Filter :: struct {
 	live_clean: Clean, // the floaters hidden live, with it
 	clean: Clean,   // --min-opacity, --max-size, --below: after the crop, before keep
 	marks: []Marks, // of the splats the load kept, in their order: the deleted go (cpu/pick.odin); nil: none
+	share: f32,     // last of all: so much of what is left, the most important of it; 0 or 1: all
 }
 
 // Which splats an export keeps: `loaded[i]` says whether the loader kept
@@ -67,6 +68,18 @@ export_select :: proc(splats: []Packed_Splat, loaded: []bool, f: Export_Filter, 
 	}
 	if f.live.kind != .None do for p, i in splats do if keep[i] && !inside_cut_splat(f.live, p) do keep[i] = false
 	if clean_active(f.live_clean) do for p, i in splats do if clean_drops(f.live_clean, p) do keep[i] = false
+	if f.share > 0 && f.share < 1 {
+		// marks and live limits first: --keep's own place is before them, for
+		// the marks count the splats it left
+		left := make([dynamic]int, 0, n, context.temp_allocator)
+		scores := make([dynamic]f32, 0, n, context.temp_allocator)
+		for k, i in keep do if k {
+			append(&left, i)
+			append(&scores, importance(splats[i]))
+		}
+		mask, _ := keep_mask(scores[:], f.share, context.temp_allocator)
+		for i, k in left do keep[i] = mask[k]
+	}
 	return keep, true
 }
 
@@ -167,7 +180,7 @@ export_header :: proc(src_header: string, count: int, f: Export_Filter) -> (stri
 			by_hand := 0
 			for m in f.marks do if .Deleted in m do by_hand += 1
 			if by_hand > 0 do fmt.sbprintf(&b, "comment cleaned by osplat: %d splats removed by hand or before the sky\n", by_hand)
-			if f.keep > 0 && f.keep < 1 do fmt.sbprintf(&b, "comment pruned by osplat: --keep %g\n", f.keep)
+			for k in ([]f32{f.keep, f.share}) do if k > 0 && k < 1 do fmt.sbprintf(&b, "comment pruned by osplat: --keep %g\n", k)
 			fmt.sbprintf(&b, "element vertex %d\n", count)
 			found = true
 			continue

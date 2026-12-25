@@ -67,6 +67,7 @@ Options :: struct {
 	sweep:         f64,            // > 0: time every raster variant and binning for this long each, then quit
 	no_sh:         bool,           // --no-sh: base colour only, as sandtable
 	stats:         bool,           // count what the raster did in the last frame (tiles_count)
+	sky_looked:    bool,           // the photos were searched for it
 	floating:      []u32,          // --sky: the splats loaded that float before open sky (train/sky.odin), lit up at start
 	photos:        string,         // --photos: the folder of the videos, for W (spot.odin)
 	check_tiles:   bool,           // --check compares the tile raster: compile every variant and its counting build
@@ -102,6 +103,7 @@ Input :: struct {
 	grid:     bool, // G toggles it
 	cycle:    bool, // P: next draw mode
 	mesh:     bool, // M: the mesh, or back to the splats
+	show:     Maybe(Draw_Mode), // the interface: this
 	crisp:    bool, // C toggles it
 	tour:     bool, // T: the tour on or off
 	sh:       bool, // H: the view-dependent colour on or off
@@ -127,11 +129,11 @@ install_input :: proc(window: glfw.WindowHandle) {
 	glfw.SetFramebufferSizeCallback(window, proc "c" (w: glfw.WindowHandle, width, height: i32) {input.resized = true})
 	glfw.SetMouseButtonCallback(window, proc "c" (w: glfw.WindowHandle, button, action, mods: i32) {
 		context = runtime.default_context()
-		app_mouse_button(int(button), action == glfw.PRESS)
-		// from the events: a tap on a trackpad can be shorter than a frame
-		if button != glfw.MOUSE_BUTTON_LEFT do return
 		x, y := glfw.GetCursorPos(w)
 		at := [2]f32{f32(x), f32(y)}
+		app_mouse_button(int(button), action == glfw.PRESS, at)
+		// from the events: a tap on a trackpad can be shorter than a frame
+		if button != glfw.MOUSE_BUTTON_LEFT do return
 		if action == glfw.PRESS {
 			input.pressed, input.dragged, input.press_at = !app_has_mouse(), false, at
 		} else {
@@ -147,9 +149,13 @@ install_input :: proc(window: glfw.WindowHandle) {
 		input.scroll_x += f32(dx)
 		input.scroll_y += f32(dy)
 	})
+	glfw.SetCharCallback(window, proc "c" (w: glfw.WindowHandle, c: rune) {
+		context = runtime.default_context()
+		app_character(c)
+	})
 	glfw.SetKeyCallback(window, proc "c" (w: glfw.WindowHandle, key, scancode, action, mods: i32) {
 		context = runtime.default_context()
-		if app_has_keyboard() do return
+		if app_key(key, scancode, action, mods) do return
 		// the cut's heights follow a held arrow
 		if (key == glfw.KEY_UP || key == glfw.KEY_DOWN) && (action == glfw.PRESS || action == glfw.REPEAT) {
 			step := 1 if key == glfw.KEY_UP else -1

@@ -1,6 +1,7 @@
 #+build !windows
 package workflow
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -78,4 +79,29 @@ the_result_is_shown_as_make_shows_it :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	testing.expect_value(t, strings.join(view_flags({alignment = Alignment{true, 30}}, "ellipse,0,0,36,36,0", "home"), " "), "--tour --photos home --cut ellipse,0,0,36,36,0 --tour-radius 30")
 	testing.expect_value(t, strings.join(view_flags({}, "", "home"), " "), "--tour --photos home")
+}
+
+// The photos & the mesh of a splat are found where make puts them.
+@(test)
+what_lies_beside_a_result :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	dir, err := os.make_directory_temp("", "osplat-beside-*", context.temp_allocator)
+	testing.expect(t, err == nil)
+	defer os.remove_all(dir)
+	at :: proc(dir, name: string) -> string {return fmt.tprintf("%s/%s", dir, name)}
+	os.make_directory_all(at(dir, "home/recon/undistorted"))
+	os.make_directory_all(at(dir, "flight_osplat/recon/undistorted"))
+	for f in ([]string{"home/home.glb", "flight.glb", "lone.ply"}) do testing.expect(t, os.write_entire_file(at(dir, f), "x") == nil)
+	for c in ([]struct{path, photos, mesh: string}{
+		{"home/home.ply", "home", "home/home.glb"},     // a folder of videos
+		{"home/home_cut.ply", "home", ""},              // saved in the window: the mesh shows more
+		{"flight.ply", "flight_osplat", "flight.glb"},  // one video
+		{"flight_cut.spz", "flight_osplat", ""},
+		{"lone.ply", "", ""},
+		{"home/home.glb", "home", ""},                  // not beside itself
+	}) {
+		photos, mesh := beside_result(at(dir, c.path))
+		testing.expectf(t, photos == (at(dir, c.photos) if c.photos != "" else ""), "%s: photos %q", c.path, photos)
+		testing.expectf(t, mesh == (at(dir, c.mesh) if c.mesh != "" else ""), "%s: mesh %q", c.path, mesh)
+	}
 }

@@ -105,9 +105,9 @@ cut_editor_keys :: proc(ed: ^Cut_Editor, opts: Options, scene: Scene) -> (resort
 
 // X: what is on screen: without what was deleted by hand (eraser.odin), the cut applied live, and --cut, --crop and --keep
 // if the file was pruned at load. <source>_cut.ply and .spz from a .ply,
-// _cut.spz from a .spz.
-cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene, er: Eraser) -> (said: string, ok: bool) {
-	if er.deleted == 0 && ed.applied.kind == .None && !cpu.clean_active(ed.clean) && opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 {
+// _cut.spz from a .spz. share: of all that, the most important, 1: everything.
+cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene, er: Eraser, share: f32) -> (said: string, ok: bool) {
+	if er.deleted == 0 && ed.applied.kind == .None && !cpu.clean_active(ed.clean) && opts.cut.kind == .None && opts.crop == nil && !cpu.clean_active(opts.clean) && opts.keep >= 1 && share >= 1 {
 		fmt.println("export: nothing cut, deleted or pruned (B, draw, Enter; E, click, Backspace; or --cut, --crop, --keep)")
 		return strings.clone("Nothing is hidden yet: there is nothing to save."), false
 	}
@@ -117,7 +117,7 @@ cut_editor_export :: proc(ed: Cut_Editor, opts: Options, scene: Scene, er: Erase
 		trimmed := strings.trim_suffix(strings.trim_suffix(opts.path, ".spz"), ".SPZ")
 		spz_out = fmt.tprintf("%s_cut.spz", trimmed)
 	}
-	if !spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, live = ed.applied, live_clean = ed.clean, marks = eraser_marks(er)}) {
+	if !spz.export_cut(opts.path, spz_out, {cut = opts.cut, crop = opts.crop, clean = opts.clean, keep = opts.keep, live = ed.applied, live_clean = ed.clean, marks = eraser_marks(er), share = share}) {
 		return strings.clone("It could not be saved: the terminal says why."), false
 	}
 	return fmt.aprintf("Saved beside the original as %s%s.", filepath.base(spz_out), " and .ply" if scene.is_ply else ""), true

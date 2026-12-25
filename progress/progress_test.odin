@@ -33,3 +33,14 @@ said_only_when_asked :: proc(t: ^testing.T) {
 	testing.expect(t, os.set_env(ENV, "1") == nil)
 	testing.expect(t, on())
 }
+
+@(test)
+a_score_comes_back :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	data, err := json.marshal(Event{stage = "checkpoint", done = 5000, total = 30000, score = 18.25, path = "a.ply"})
+	testing.expect(t, err == nil)
+	e, ok := parse(fmt.tprintf("%s%s", PREFIX, string(data)))
+	testing.expect(t, ok && e.done == 5000 && e.score == 18.25)
+	e, ok = parse(`@@osplat {"stage":"checkpoint","path":"a.ply"}`) // an older osplat's
+	testing.expect(t, ok && e.score == 0)
+}

@@ -595,7 +595,6 @@ resolve_options :: proc(o: ^Options) -> bool {
 				return false
 			}
 			o.draw = .Mesh
-			o.no_gui = true // its panel is about splats
 		}
 		if o.mesh_samples == 0 do o.mesh_samples = 4
 	}
