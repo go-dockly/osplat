@@ -36,6 +36,7 @@ judge_or_train_on_photos :: proc(g: ^gpu.Device, src: Source, opts: Options) -> 
 			copy       = opts.tri_copy,
 			between    = opts.tri_between,
 			around     = opts.tri_around,
+			mend       = opts.tri_mend,
 			exposure   = opts.photo_exposure,
 			sky        = opts.photo_sky,
 			hold_out   = opts.hold_out,

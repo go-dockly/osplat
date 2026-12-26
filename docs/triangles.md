@@ -18,6 +18,7 @@ They start from a trained scene of splats, here `make`'s. `--from-points` in its
 | `--max-splats N` | the most triangles, default 3000000; of a scene with more splats, those that cover most |
 | `--tri-copy` | trained on the splats as the photos' cameras see them, not on the photos. For what shone in the sun (below) |
 | `--tri-around N` | with it: N more pictures a photo, from round what it shows (below) |
+| `--tri-mend IN.glb` | no training: only the holes of a finished mesh closed ([below](#and-once-more-at-the-end)) |
 | `--tri-between N` | the same from between it & a neighbour; `--tri-around` does more |
 | `--tri-samples N` | N x N samples a pixel by the end: 1, 2 (default), 4. Draw the mesh with as much anti-aliasing as it was trained with |
 | `--photo-renders DIR` | the held-out photos, each beside what an engine draws |
@@ -60,7 +61,30 @@ South Building had few holes, so 40 were cut into its mesh (7,683 of 73,000 tria
 
 Tried: a hole's triangles stay though later only one photo sees them (6 % of them go for that), & up to four views may each try a place, the best stays (a quarter more were put there). Neither left fewer holes: 2.3 % & 2.3 % for 2.2 % of South Building with `--tri-around 1`, seen anew from elsewhere at the end.
 
-Where the rest is: there the mesh shows the ground in another 4.2 % where the splats let no light through but are too thick for a surface (`TRI_FILL_THICK`), so nothing is tried; & of 17,300 triangles that did not stay 12,600 went for want of two photos that show a surface there. Some of that is fog round the scene, & should stay open.
+### And once more at the end
+
+The triangles' sides are still soft at 5/6 of the run, & as they harden holes open again: 1.7 to 2.0 % before the filling, 2.2 to 2.3 % at the end, in three runs. So when training is over there are two more looks. Doing just the same then made it worse: of the pixels it changed 4 % had been holes, the rest was surface that the mesh did have, now under flat patches that nothing trains any more. So then
+
+- only where one sees through to the ground,
+- one photo that shows a surface there is enough, not two,
+- to four views that come out better one at most may come out worse.
+
+| South Building, 2,688 steps, `--tri-around 1` | See-through from the photos' places | From all | Held out, opaque |
+|---|---|---|---|
+| As trained | 0.076 % | 1.14 % | 18.78 dB, 0.6809 |
+| Looked again by the old rules | | | 18.77 dB, 0.6770 |
+| Only what is see-through, two photos | 0.065 % | 1.09 % | 18.78 dB, 0.6789 |
+| & one photo | 0.040 % | 0.97 % | 18.79 dB, 0.6789 |
+| **& hardly a view worse** | 0.046 % | 1.02 % | 18.79 dB, 0.6809 |
+
+What stays open is mostly what no photo shows a surface at, & cells that go over an edge.
+
+`--tri-mend IN.glb` does only this, to a mesh there is already, in minutes:
+
+```sh
+./osplat home/train/scene_baked.ply --colmap home/recon/undistorted --recipe triangles --tri-copy --tri-around 1 \
+         --photo-sky --tri-mend home.glb --export home_mended.glb
+```
 
 ## Two scores
 
@@ -156,6 +180,7 @@ That flight again, 1920 x 1080, 15,000 steps on an M4 Pro, 85 photos held out:
 | & `--tri-around 1` | 16.2 dB, 0.487 | 18.4 dB | 1.7 M | 52 min |
 | & thin layers a photo sees well stay | 16.3 dB, 0.494 | 18.5 dB | 2.2 M | 51 min |
 | & holes closed, colour rate x 3 | 16.4 dB, 0.496 | 18.6 dB | 2.2 M | 59 min |
+| the same in 15,000 steps, as `make` has it | 16.4 dB, 0.492 | 18.6 dB | 2.2 M | 28 min |
 | *The splats themselves*, base colour, sky counted too | 16.4 dB, 0.554 | 18.9 dB | 10 M | |
 
 Twice the triangles are better while soft (0.526 for 0.499 at step 5,000) & no better solid, twice the steps hardly: what costs most is turning solid.

@@ -122,7 +122,7 @@ After the clean-up `make` trains `NAME.glb`: opaque triangles with a colour each
 
 | Good to know | |
 |---|---|
-| How long | 15,000 steps, about half an hour for a flight of 587 photos on an M4 Pro. Half of the pictures it learns from are from places nobody flew to, where a player may stand. A quick look with `--steps 7000` takes a quarter of the steps, only the photos' places, & its mesh is coarse |
+| How long | 15,000 steps, 28 minutes for a flight of 587 photos on an M4 Pro, & some four more to close holes. Half of the pictures it learns from are from places nobody flew to, where a player may stand. A quick look with `--steps 7000` takes a quarter of the steps, only the photos' places, & its mesh is coarse |
 | Only the splat | `--no-mesh`. Without it later, the same command adds the mesh & trains no splat again |
 | It broke off in the mesh | the splat is finished & stays; the mesh starts from its beginning |
 | Another crop (`--radius`) | makes the mesh anew, for it is made of what the crop left |

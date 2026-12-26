@@ -39,6 +39,7 @@ Options :: struct {
 	sh_degree:     int,      // --sh-degree: SH trained beside the colour and written with it (0059)
 	recipe:        cpu.Recipe, // --recipe: how splats densify; --from-points: brush (default since 0066) or mcmc; a capture: mcmc
 	recipe_set:    bool,
+	tri_mend:      string,   // --tri-mend: a finished mesh of the scene, to close its holes
 	tri_around:    int,      // --tri-around: with it, so many a photo from round what the photo shows
 	tri_between:   int,      // --tri-between: with it, so many pictures a photo from cameras between the photos'
 	tri_copy:      bool,     // --tri-copy: triangles trained on pictures of the splats they start from
@@ -168,6 +169,8 @@ usage :: proc() {
                  a little further back. For views the photos do not have. Twice the pictures want twice the steps
   --tri-around N  the same from round what each photo shows: beside it, higher, further away, where one who looks at
                  the model stands. The better of the two
+  --tri-mend IN.glb  with --tri-copy: no training, only close the holes of a mesh made of this SCENE.ply before:
+                 where one sees through it & the splats have a surface. Minutes, where a training takes an hour
   --tri-samples N  --recipe triangles: N x N samples a pixel by the end of the run, 1, 2 (default) or 4: as the
                  engine's anti-aliasing. 4 costs memory & time (16 samples a pixel)
   --min-scale-factor X  --recipe brush: the Mip-Splatting 3D filter, each splat's axes floored at
@@ -442,6 +445,8 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			o.recipe_set = true
 		case "--tri-copy":
 			o.tri_copy = true
+		case "--tri-mend":
+			o.tri_mend = next(args, &i) or_return
 		case "--tri-around":
 			v := next(args, &i) or_return
 			o.tri_around = strconv.parse_int(v) or_return
@@ -549,6 +554,10 @@ resolve_triangles :: proc(o: ^Options) -> bool {
 		fmt.eprintln("triangles: --keep, --crop, --min-opacity, --max-size, --below and --attached do not go with --recipe triangles: write the cleaned scene first (--export), then start from that")
 		return false
 	}
+	if o.tri_mend != "" && (!o.tri_copy || !strings.has_suffix(strings.to_lower(o.tri_mend, context.temp_allocator), ".glb") || o.tri_mend == o.export) {
+		fmt.eprintln("triangles: --tri-mend IN.glb goes with --tri-copy & the SCENE.ply it was made of, and --export to another file")
+		return false
+	}
 	if o.path == o.export {
 		fmt.eprintln("triangles: --export would write over the scene they start from")
 		return false
@@ -576,6 +585,7 @@ resolve_triangles :: proc(o: ^Options) -> bool {
 // The flags that only go with others, refused with a line saying which, and
 // the defaults that depend on other flags; false if the flags cannot run.
 resolve_options :: proc(o: ^Options) -> bool {
+	if o.tri_mend != "" && o.train <= 0 do o.train = 1 // it is not trained, but looked at as at the end of a training
 	photo_training := is_photo_training(o^)
 	if strings.has_suffix(strings.to_lower(o.path, context.temp_allocator), ".glb") && o.mesh == "" && !(o.recipe_set && o.recipe == .Triangles) {
 		o.mesh, o.path = o.path, ""
@@ -644,8 +654,8 @@ resolve_options :: proc(o: ^Options) -> bool {
 		return false
 	}
 	triangles := o.recipe_set && o.recipe == .Triangles
-	if !triangles && (o.tri_samples > 0 || o.tri_copy || o.tri_between > 0 || o.tri_around > 0 || strings.has_suffix(strings.to_lower(o.export, context.temp_allocator), ".glb")) {
-		fmt.eprintln("photos: --tri-samples, --tri-copy, --tri-between, --tri-around and --export OUT.glb go with --recipe triangles")
+	if !triangles && (o.tri_samples > 0 || o.tri_copy || o.tri_mend != "" || o.tri_between > 0 || o.tri_around > 0 || strings.has_suffix(strings.to_lower(o.export, context.temp_allocator), ".glb")) {
+		fmt.eprintln("photos: --tri-samples, --tri-copy, --tri-mend, --tri-between, --tri-around and --export OUT.glb go with --recipe triangles")
 		return false
 	}
 	if triangles do return resolve_triangles(o)

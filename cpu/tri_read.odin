@@ -115,3 +115,15 @@ mesh_file_bounds :: proc(m: Mesh_File) -> (center: Vec3, extent, low, high: f32)
 	center, extent = robust_bounds(at, 0.02, 0.98)
 	return center, extent, height_quantile(at, 0.05), height_quantile(at, 0.95)
 }
+
+// To go on with: all solid, & without Adam's moments.
+tri_from_file :: proc(m: Mesh_File) -> (mesh: Tri_Mesh) {
+	LOGIT :: 12 // over TRI_FLOOR_END
+	mesh.verts = make([dynamic]Tri_Vertex_32, len(m.verts))
+	mesh.m = make([dynamic]Tri_Vertex_32, len(m.verts))
+	mesh.v = make([dynamic]Tri_Vertex_32, len(m.verts))
+	for v, i in m.verts do mesh.verts[i] = {pos = v.pos, logit = LOGIT, colour = {f32(v.colour.r), f32(v.colour.g), f32(v.colour.b)} / 255}
+	append(&mesh.index, ..m.index)
+	tri_reach(&mesh)
+	return
+}

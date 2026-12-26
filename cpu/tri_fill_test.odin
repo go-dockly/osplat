@@ -86,6 +86,36 @@ tri_fill_closes_holes :: proc(t: ^testing.T) {
 		st := tri_fill(&mesh, &filled, 1, cam, W, H, splats, drawn, rgb)
 		testing.expectf(t, st.open == 0 && st.tris == 0, "%v", st)
 	}
+	// closing: another colour behind is let be, the ground is not
+	{
+		for &d in drawn do d = {1.0 / 7, 0.9, 0.9, 0.9}
+		mesh: Tri_Mesh
+		filled: Tri_Filled
+		defer tri_mesh_destroy(&mesh)
+		defer delete(filled)
+		st := tri_fill(&mesh, &filled, 1, cam, W, H, splats, drawn, rgb, closing = true)
+		testing.expectf(t, st.open == 0 && st.tris == 0, "%v", st)
+		for &d in drawn do d = {0.2, 0.2, 0.2, 0.2}
+		for y in 20 ..< 24 do for x in 20 ..< 24 do drawn[y * W + x] = 0
+		st = tri_fill(&mesh, &filled, 1, cam, W, H, splats, drawn, rgb, closing = true)
+		testing.expectf(t, st.open == 16 && st.tris == 8, "%v", st)
+		// it does great good in one view, a little harm in another: that is one too many
+		good := tri_near(cam, W, H, splats, drawn, rgb)
+		defer delete(good.px)
+		for &d in drawn do d = {1.0 / 5.6, 0.22, 0.22, 0.22}
+		for &c in rgb do c = 56
+		bad := tri_near(cam, W, H, splats, drawn, rgb)
+		defer delete(bad.px)
+		for &c in rgb do c = 51
+		why := tri_fill_judge(&mesh, 0, {good}, 1, closing = true)
+		testing.expectf(t, why == {} && len(mesh.index) == 8, "%v", why) // one photo is enough
+		why = tri_fill_judge(&mesh, 0, {good, good, good, good, bad}, 5, closing = true)
+		testing.expectf(t, why == {} && len(mesh.index) == 8, "%v", why)
+		why = tri_fill_judge(&mesh, 0, {good, bad}, 2)
+		testing.expectf(t, why == {} && len(mesh.index) == 8, "%v", why) // while there is training to come
+		why = tri_fill_judge(&mesh, 0, {good, bad}, 2, closing = true)
+		testing.expectf(t, why == {no_good = 8} && len(mesh.index) == 0, "%v", why)
+	}
 	// fog has no place to put one, nor has what the splats let light through
 	for &s, k in splats do s = {3, 5, 7, 0.01} if k % 2 == 0 else {5, 5, 5, 0.5}
 	mesh: Tri_Mesh

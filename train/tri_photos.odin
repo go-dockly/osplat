@@ -55,6 +55,7 @@ TRI_AROUND_TURN :: 0.8          // --tri-around: radians round what a photo show
 TRI_AROUND_LIFT :: 0.7          // & up; down, a third of it
 TRI_BETWEEN_OF :: 8             // --tri-between: one of its so many nearest neighbours
 TRI_BETWEEN_BACK :: 0.25        // of the flight's radius, the furthest back
+TRI_CLOSE_ROUNDS :: 2            // --tri-copy: looks for holes when training is over
 TRI_COPY_UNSURE :: 0.1          // & where this much, it is not said
 
 Tri_Train_Options :: struct {
@@ -69,6 +70,7 @@ Tri_Train_Options :: struct {
 	sky:        bool,   // --photo-sky
 	copy:       bool,   // --tri-copy: trained on pictures of `splats`, not on the photos
 	around:     int,    // --tri-around: & on this many a photo from round what it shows
+	mend:       string, // --tri-mend: a finished mesh; no training, only its holes are closed
 	between:    int,    // --tri-between: & on this many a photo from where none was taken
 	hold_out:   cpu.Hold_Out,
 	all_photos: bool,
@@ -137,7 +139,7 @@ tri_train :: proc(g: ^gpu.Device, extent: f32, o: Tri_Train_Options) -> bool {
 	run := &run_state
 	defer tri_run_destroy(run)
 	tri_run_photos(run) or_return
-	return tri_run_train(run)
+	return tri_run_mend(run) if o.mend != "" else tri_run_train(run)
 }
 
 @(private = "file")
@@ -190,6 +192,17 @@ tri_run_photos :: proc(run: ^Tri_Run) -> bool {
 			return false
 		}
 		defer cpu.train_capture_destroy(&c)
+		if run.o.mend != "" {
+			f, ferr := cpu.mesh_file_read(run.o.mend)
+			defer cpu.mesh_file_destroy(&f)
+			if ferr != "" {
+				fmt.eprintfln("triangles: %s: %s", run.o.mend, ferr)
+				return false
+			}
+			run.mesh = cpu.tri_from_file(f)
+			fmt.printfln("triangles: the %d of %s; only its holes are closed, nothing is trained", len(run.mesh.index), run.o.mend)
+			return tri_run_copy(run, c.splats)
+		}
 		run.mesh = cpu.tri_from_splats(c.splats, run.most)
 		fmt.printfln("triangles: %d of the %d splats of %s as triangles, those of opacity %.1f and more; at most %d triangles", len(run.mesh.index), len(c.splats), run.o.splats, cpu.TRI_SPLAT_LEAST, run.most)
 		if len(run.mesh.index) == 0 {
@@ -390,7 +403,7 @@ tri_run_draw :: proc(run: ^Tri_Run, st: ^Step, which: []int, photos_stay := fals
 // took are taken anew first, from other places: a hole they showed so far had
 // its chance, & one that they did not show is found only from elsewhere.
 @(private = "file")
-tri_run_fill :: proc(run: ^Tri_Run, s: int) -> bool {
+tri_run_fill :: proc(run: ^Tri_Run, s: int, closing := false) -> bool {
 	g := run.g
 	t0 := time.tick_now()
 	st := photo_step_init(g, &run.ps, run.splats, 0) or_return
@@ -404,7 +417,7 @@ tri_run_fill :: proc(run: ^Tri_Run, s: int) -> bool {
 	splats, drawn := make([][4]f32, px), make([][4]f32, px)
 	defer delete(splats)
 	defer delete(drawn)
-	all: cpu.Tri_Fill_Stats
+	all, own: cpu.Tri_Fill_Stats // own: from where the photos were taken, the same places each time
 	look := run.look
 	look.background = {}
 	first := len(run.mesh.index)
@@ -422,19 +435,20 @@ tri_run_fill :: proc(run: ^Tri_Run, s: int) -> bool {
 		tri_encode(&run.st, enc, .Opaque)
 		gpu.submit_wait(g, enc)
 		gpu.read_rows(g, run.st.image, drawn) or_return
-		fs := cpu.tri_fill(&run.mesh, &filled, k, cpu.tri_camera(tri_run_camera(run, i)), run.ps.w, run.ps.h, splats, drawn, run.rgb[i])
+		fs := cpu.tri_fill(&run.mesh, &filled, k, cpu.tri_camera(tri_run_camera(run, i)), run.ps.w, run.ps.h, splats, drawn, run.rgb[i], closing)
 		near[k] = cpu.tri_near(cpu.tri_camera(tri_run_camera(run, i)), run.ps.w, run.ps.h, splats, drawn, run.rgb[i])
 		all = {all.solid + fs.solid, all.open + fs.open, all.thick + fs.thick, all.tris + fs.tris}
+		if k < photos do own = {solid = own.solid + fs.solid, open = own.open + fs.open}
 		progress.count("holes", k + 1, len(run.used))
 	}
-	why := cpu.tri_fill_judge(&run.mesh, first, near, photos)
+	why := cpu.tri_fill_judge(&run.mesh, first, near, photos, closing)
 	if len(run.mesh.index) > max(run.most, first) do resize(&run.mesh.index, max(run.most, first))
 	put := len(run.mesh.index) - first
 	cpu.tri_drop_unused(&run.mesh)
 	cpu.tri_reach(&run.mesh)
 	fmt.printfln(
-		"train: step %5d: holes in %.2f%% of what the splats have solid, & in %.2f%% where they are too thick to put one, over %d pictures%s; %d triangles put there of %d, %d went for want of two photos, %d for what they hid, %d for doing no good; in %.0f s",
-		s, 100 * f64(all.open) / f64(max(all.solid, 1)), 100 * f64(all.thick) / f64(max(all.solid, 1)), len(run.used), " (those nobody took taken anew)" if len(run.extra) > 0 else "", put, all.tris, why.unsure, why.hides, why.no_good, time.duration_seconds(time.tick_since(t0)),
+		"train: %s: holes in %.2f%% of what the splats have solid (%.3f%% from the photos' places), & in %.2f%% where they are too thick to put one, over %d pictures%s; %d triangles put there of %d, %d went for want of photos that show a surface there, %d for what they hid, %d for doing no good; in %.0f s",
+		"training is over" if closing else fmt.tprintf("step %5d", s), 100 * f64(all.open) / f64(max(all.solid, 1)), 100 * f64(own.open) / f64(max(own.solid, 1)), 100 * f64(all.thick) / f64(max(all.solid, 1)), len(run.used), " (those nobody took taken anew)" if len(run.extra) > 0 else "", put, all.tris, why.unsure, why.hides, why.no_good, time.duration_seconds(time.tick_since(t0)),
 	)
 	return tri_run_buffers(run, tri_samples_at(run, s + 1))
 }
@@ -573,9 +587,15 @@ tri_run_train :: proc(run: ^Tri_Run) -> bool {
 	}
 	secs := time.duration_seconds(time.tick_since(t0)) - scoring
 	tri_run_finish(run) or_return
+	if run.splats != nil do tri_run_close(run) or_return
 	tri_report(run, "after ", run.o.renders, true) or_return
 	fmt.printfln("train: %d steps in %.1f s (%.1f ms a step, the refines in it, the scores not)", steps, secs, 1000 * secs / f64(steps))
 	if run.clipped > 0 do fmt.eprintfln("train: %d steps wanted more tile pairs than there was room for: their pictures were clipped", run.clipped)
+	return tri_run_export(run)
+}
+
+@(private = "file")
+tri_run_export :: proc(run: ^Tri_Run) -> bool {
 	if err := cpu.tri_export(run.mesh, run.o.export); err != "" {
 		fmt.eprintfln("export: %s: %s", run.o.export, err)
 		return false
@@ -650,6 +670,24 @@ tri_run_finish :: proc(run: ^Tri_Run) -> bool {
 	fmt.printfln("train: at the end %d triangles that no photo shows or only one does went, %d are left", rs.unseen + rs.faint + rs.lone, rs.tris)
 	if rs.tris == 0 do return false
 	return tri_run_buffers(run, int(run.st.ss))
+}
+
+// What opened since the last refine that looked (cpu/tri_fill.odin, closing).
+@(private = "file")
+tri_run_close :: proc(run: ^Tri_Run) -> bool {
+	for n in 1 ..= TRI_CLOSE_ROUNDS do tri_run_fill(run, run.o.steps + n, true) or_return
+	return true
+}
+
+// --tri-mend: as at the end of a training, without one.
+@(private = "file")
+tri_run_mend :: proc(run: ^Tri_Run) -> bool {
+	run.look = {alpha_max = cpu.ALPHA_MAX_TRAIN, sigma = cpu.tri_sigma(1, 1, cpu.TRI_SIGMA_SPLATS), floor = cpu.TRI_FLOOR_END, background = TRI_BACKGROUND}
+	tri_run_buffers(run, run.o.samples) or_return
+	tri_report(run, "before", "", true) or_return
+	tri_run_close(run) or_return
+	tri_report(run, "after ", run.o.renders, true) or_return
+	return tri_run_export(run)
 }
 
 // The held-out photos, soft and opaque.
