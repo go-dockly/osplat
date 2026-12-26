@@ -5,6 +5,7 @@ package viewer
 // refreshes, a frame is drawn; then the run's summary (report.odin).
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:strings"
 import "core:time"
@@ -18,7 +19,8 @@ import "../progress"
 import "../render"
 
 // cloud: the splats shown, for click to remove; nil if they are not opts.path's.
-run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu.Packed_Splat, scene: Scene, opts: Options) {
+// false: a film that was asked for (--film, --video) could not be had.
+run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu.Packed_Splat, scene: Scene, opts: Options) -> bool {
 	mode := opts.draw
 	before := Draw_Mode.Tiles // what M goes back to
 	art_px := art_px_of(opts)
@@ -50,6 +52,10 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 	defer eraser_destroy(&er)
 	spotter := Spotter{dir = opts.photos}
 	defer spotter_destroy(&spotter)
+	film, film_ok := film_init(opts, extent, tour.tour, cam)
+	defer film_destroy(&film)
+	if !film_ok do return false
+	if opts.gui && opts.film != "" do app.tool = .Film
 	sw := sweep_init(opts)
 	defer sweep_destroy(&sw)
 	fs := frame_stats_init()
@@ -66,11 +72,12 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 	last_cursor: [2]f64
 	last_cursor.x, last_cursor.y = glfw.GetCursorPos(window)
 
+	if film.quit do film_start(&film, opts.video)
 	for !glfw.WindowShouldClose(window) {
 		free_all(context.temp_allocator)
 		if app_idle(vw) do glfw.WaitEventsTimeout(app_wait())
 		else do glfw.PollEvents()
-		app_update(window, camera, &ed, &er)
+		app_update(window, camera, &cam, &ed, &er, &film, tour.tour)
 		if er.unsaved && !er.warned && glfw.WindowShouldClose(window) {
 			glfw.SetWindowShouldClose(window, false)
 			er.warned = true
@@ -128,6 +135,12 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 				spotter_switch(&spotter, false, true)
 			}
 		}
+		if film.on {
+			// its camera is the orbit's, & it flies it
+			if camera != .Orbit do input.switch_camera = true
+			else do input.switch_camera = false
+			input.tour, tour.on = false, false
+		}
 		if er.on && (input.tour || input.switch_camera && camera == .Orbit) do eraser_switch(&er, false)
 		if spotter.on && (input.tour || input.switch_camera && camera == .Orbit) do spotter_switch(&spotter, false, true)
 		if input.escape {
@@ -143,8 +156,20 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		case .Orbit:
 			// where a click means something, what may still be one does not turn the camera
 			turning := left && (!er.on && !spotter.on || input.dragged)
-			user_moved := (turning && (dx != 0 || dy != 0)) || input.scroll_y != 0
+			// the other buttons, or Shift, take the scene along
+			shift := glfw.GetKey(window, glfw.KEY_LEFT_SHIFT) == glfw.PRESS || glfw.GetKey(window, glfw.KEY_RIGHT_SHIFT) == glfw.PRESS
+			panning := shift && turning && !er.on || scene_mouse && (glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_RIGHT) == glfw.PRESS || glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_MIDDLE) == glfw.PRESS)
+			turning &&= !panning
+			if film_busy(film) do turning, panning, input.scroll_y = false, false, 0
+			user_moved := ((turning || panning) && (dx != 0 || dy != 0)) || input.scroll_y != 0
 			if turning do cpu.orbit_drag(&cam, dx, dy)
+			if panning {
+				_, win_h := glfw.GetWindowSize(window)
+				through := cam
+				if film.on do through.fovy_deg = film_window_angle(film, {0, f32(win_h)}, film_frame(film, {f32(g.config.width), f32(win_h)}, app_panels()))
+				cpu.orbit_pan(&through, dx, dy, f32(win_h))
+				cam.target = through.target
+			}
 			if input.scroll_y != 0 do cpu.orbit_zoom(&cam, input.scroll_y)
 			if input.tour {
 				if tour.on {
@@ -156,6 +181,8 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 				}
 			}
 			cam = cpu.tour_update(&tour, cam, dt, user_moved)
+			cam = film_drive(&film, cam, dt, user_moved)
+			film.wide += ((1 if film.playing || film.phase != .Editing else 0) - film.wide) * (1 - math.exp(-9 * min(dt, 0.1)))
 		case .Game:
 			// sandtable's iso_update: shift + left, right or middle drag pans,
 			// left drag turns (or, selecting, draws the cut); cursor moves are
@@ -253,6 +280,19 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			else do glfw.SetWindowTitle(window, window_title(g, vw, &fs, mode, camera, game, art_px, ed, er, spotter))
 		}
 
+		// ---- a film being written ------------------------------------------
+		look := Film_Look{mode, ed.applied, ed.clean, er.deleted, vw.project.sh_on}
+		if film_busy(film) {
+			if vw.project.pipeline != nil do eraser_sync(g, &vw.project, &er)
+			film_shoot(g, vw, &film, look, opts, extent)
+			wgpu.InstanceProcessEvents(g.instance)
+		}
+		if film.quit {
+			if !film_busy(film) do break // over, or it could not be
+			continue // no one looks
+		}
+		film_keep(&film)
+
 		// ---- frame --------------------------------------------------------
 		w, h := f32(g.config.width), f32(g.config.height)
 		pcam: cpu.Project_Camera
@@ -264,9 +304,15 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		case .Orbit:
 			if scaled do w, h = points.x, points.y
 			near, far := cpu.clip_planes(extent, false, 0)
+			proj := cpu.perspective(cam.fovy_deg, w / h, near, far)
+			if film.on {
+				at := film_frame(film, points, app_panels())
+				proj = cpu.perspective(film_window_angle(film, points, at), w / h, near, far)
+				cpu.film_shift(&proj, points, at)
+			}
 			pcam = {
 				view   = cpu.orbit_view(cam),
-				proj   = cpu.perspective(cam.fovy_deg, w / h, near, far),
+				proj   = proj,
 				screen = {w, h},
 				near   = near,
 				far    = far,
@@ -295,20 +341,28 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		if vw.project.pipeline != nil && eraser_sync(g, &vw.project, &er) && camera == .Game {
 			sorted_view, resort = {}, true // what is deleted leaves the sorted splats
 		}
+		apart := film_busy(film)
+		if film.on && camera == .Orbit && !apart {
+			film_trace(&film, pcam, points)
+			if app.on && !film.playing do film_pictures(g, vw, &film, look, opts, extent, {u32(w), u32(h)})
+		}
+		if apart {
+			// the last frame of it, where the film's frame is
+			at := film_frame(film, points, app_panels())
+			k := f32(g.config.width) / points.x
+			size := film_px(film)
+			if film.target.color_view != nil && vw.upscale.source != film.target.color_view do vw.upscale.source = nil
+			render.upscale_set(g, &vw.upscale, film.target.color_view, u32(size.x), u32(size.y), {f32(g.config.width), f32(g.config.height)}, smooth = true, place = [3]f32{at.x * k, at.y * k, at.z * k / f32(size.x)})
+			sorted_view = {}
+		}
 		vw.timer.record = time.tick_diff(start, now) > WARM_UP
 		if camera == .Game && vw.timer.record {
 			fs.game_frames += 1
 			if resort do fs.game_resorts += 1
 		}
-		if vw.project.pipeline != nil do render.project_set_camera(g, &vw.project, pcam, write_src = camera == .Game, reset = resort)
-		if vw.draw.soft != nil do render.draw_set_frame(g, &vw.draw, pcam.screen)
-		if mode == .Tiles && vw.sorter.scatter != nil {
-			if !render.tiles_ensure(g, &vw.tiles, &vw.project, vw.sorter.out_vals, u32(pcam.screen.x), u32(pcam.screen.y), vw.want_variants, vw.want_stats) do os.exit(1)
-			if sw.phase >= 0 {
-				render.tiles_choose(&vw.tiles, sw.phases[sw.phase].variant, sw.phases[sw.phase].bin)
-			} else {
-				render.tiles_choose(&vw.tiles, opts.raster, opts.bin)
-			}
+		if !apart {
+			if !look_through(g, vw, pcam, mode, opts, write_src = camera == .Game, reset = resort) do os.exit(1)
+			if mode == .Tiles && vw.sorter.scatter != nil && sw.phase >= 0 do render.tiles_choose(&vw.tiles, sw.phases[sw.phase].variant, sw.phases[sw.phase].bin)
 		}
 		vw.timer.tag = sw.phase if sw.settled else -1
 		// the tiles' image is copied into the art target like the hardware's
@@ -320,8 +374,8 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		}
 		render.timer_begin_frame(&vw.timer)
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
-		app_frame(g, vw, window, scene, opts, mode, camera, tour.on, ed, er, spotter, dt)
-		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, scaled = scaled, points = points, resort = resort}
+		app_frame(g, vw, window, scene, opts, mode, camera, tour.on, ed, er, spotter, &film, cam, dt)
+		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, scaled = scaled, points = points, resort = resort, apart = apart}
 		result := render_frame(g, vw, frame, window, sharp)
 		frame_stats_record(&fs, result, start, &sw)
 		if result == .Presented && !shown {
@@ -330,8 +384,9 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		}
 	}
 
-	print_summary(g, vw, &fs, &sw, mode, camera, game, art_px, opts)
+	if !film.quit do print_summary(g, vw, &fs, &sw, mode, camera, game, art_px, opts)
 	wgpu.DevicePoll(g.device, true) // let in-flight work finish before releasing
+	return !(film.quit && film.phase != .Done)
 }
 
 // What the tour flies round, said once when it starts.

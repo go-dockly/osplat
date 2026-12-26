@@ -37,6 +37,11 @@ Scenery :: struct {
 	shots:    f32, // photos taken on each
 	held:     f32, // every eighth kept back
 	joined:   f32, // lines between the flights' photos
+	way:      f32, // a film's camera on its way:
+	way_turn: f32, //   radians from its start to its end
+	way_from: [2]f32, // where it starts, height & distance
+	way_to:   [2]f32, // where it ends
+	way_at:   f32, //   how far along it is, 0 to 1
 }
 
 @(private)
@@ -230,6 +235,7 @@ peak :: proc(r: Rect, s: Scenery, alpha: f32 = 1) {
 		}
 	}
 	flights(d, w, s, alpha, thin, back = true)
+	camera_way(d, w, s, alpha, thin, back = true)
 
 	Item :: struct {
 		z: f32,
@@ -333,6 +339,7 @@ peak :: proc(r: Rect, s: Scenery, alpha: f32 = 1) {
 		dashes(d, c, {u.x, -u.y}, {v.x, -v.y}, 26, col(WHITE, 0.95 * s.crop * alpha), 2 * thin + 0.3)
 	}
 	flights(d, w, s, alpha, thin, back = false)
+	camera_way(d, w, s, alpha, thin, back = false)
 	if s.pick > 0.01 {
 		c := on(w, turn(w, flakes[PICKED()].p))
 		k := 0.085 * w.s
@@ -371,6 +378,42 @@ dashes :: proc(d: ^im.DrawList, c: im.Vec2, u, v: [2]f32, n: int, ink: u32, thic
 		}
 		im.DrawList_AddPolyline(d, &p[0], len(p), ink, thick)
 	}
+}
+
+// The way of a film's camera, & the camera on it, looking at the mountain.
+@(private = "file")
+camera_way :: proc(d: ^im.DrawList, w: View, s: Scenery, alpha, thin: f32, back: bool) {
+	if s.way < 0.01 do return
+	at :: proc(s: Scenery, t: f32) -> V3 {
+		a := -0.55 + s.way_turn * t
+		p := s.way_from + (s.way_to - s.way_from) * smooth(t)
+		return {math.sin(a) * p.y, p.x, math.cos(a) * p.y}
+	}
+	N :: 72
+	last: im.Vec2
+	open := false
+	for i in 0 ..= N {
+		q := turn(w, at(s, f32(i) / N))
+		if (q.z < 0) != back {
+			open = false
+			continue
+		}
+		p := on(w, q)
+		if open do im.DrawList_AddLine(d, last, p, col(WHITE, s.way * alpha * (0.3 if back else 0.9)), 1.7 * thin + 0.3)
+		last, open = p, true
+	}
+	eye := turn(w, at(s, clamp01(s.way_at)))
+	if (eye.z < 0) != back do return
+	// what it sees, as a cone of light, & the camera
+	c := on(w, eye)
+	to := on(w, turn(w, {0.02, -0.05, 0}))
+	dir := linalg.normalize([2]f32{to.x - c.x, to.y - c.y} + 1e-4)
+	side := [2]f32{-dir.y, dir.x}
+	ink := s.way * alpha * (0.4 if back else 1)
+	k := 0.24 * w.s
+	im.DrawList_AddTriangleFilled(d, c, {c.x + (dir.x + 0.36 * side.x) * k, c.y + (dir.y + 0.36 * side.y) * k}, {c.x + (dir.x - 0.36 * side.x) * k, c.y + (dir.y - 0.36 * side.y) * k}, col(APRICOT, 0.30 * ink))
+	im.DrawList_AddCircleFilled(d, c, 5.5 * thin + 1, col(WHITE, ink))
+	im.DrawList_AddCircleFilled(d, c, 3.6 * thin + 0.6, col(CORAL, ink))
 }
 
 // The ways the drone flew, the half behind the mountain before it is drawn.

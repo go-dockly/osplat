@@ -22,6 +22,8 @@ It writes `OUT.ply` (full colour), `OUT.glb` (opaque triangles, for any engine),
 | Task | Command |
 |---|---|
 | Screen saver round a cut | `./osplat --tour --cut "…" FILE` (`--tour-lap S`, default 36 s) |
+| A video of a round of the tour | `./osplat --video OUT.mp4 FILE` (`--tour-lap S`, `--video-size 3840x2160`, `--video-fps 60`; add `--cut`, `--min-opacity` & the like) |
+| A video of [your own views](gui.md#film) | `./osplat --film NAME_film.json --video OUT.mp4 FILE` |
 | Look at a mesh of triangles | `./osplat OUT.glb` |
 | Splats & mesh from one camera (`M` switches) | `./osplat --mesh OUT.glb FILE` |
 | Time either on the same way round | `./osplat --mesh OUT.glb --draw mesh --tour --seconds 20 FILE`, then `--draw tiles` |
@@ -58,12 +60,13 @@ It writes `OUT.ply` (full colour), `OUT.glb` (opaque triangles, for any engine),
 | `M` | the triangles of `--mesh`, or back to the splats |
 | `C`, `G`, `R` | crisp, grid, reset |
 | `F1` | hides the interface, in a build with [one](gui.md); there `Cmd+K` or `Ctrl+K` finds any feature by name, & `F` opens the haze limits |
+| `K` | with [the interface](gui.md#film): makes a film. There `N` adds the view, `Space` plays, `Backspace` takes the chosen view out, `Cmd+Z` undoes |
 | `E` | click to remove, below on/off (orbit cam) |
 | `W` | which photos show a spot: click it (orbit cam; needs `--photos`) |
 | `X` | saves what is left to `NAME_cut` |
 | `Esc`, `Q` | quit; with the interface `Esc` only goes back a step |
 
-Orbit cam turns with left drag & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°.
+Orbit cam turns with left drag, moves along with right drag (or `Shift` & left) & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°.
 
 **Click to remove** (`E`, orbit cam only; a drag still turns it):
 

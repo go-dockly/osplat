@@ -34,7 +34,7 @@ FEATURES := []Feature{
 	{Command.Open_Result, "Open the finished splat", "", "", "result view", {.Working}},
 	{Command.Open_Report, "Open the report", "What the footage gave and what to film again", "", "score psnr refly", {.Working}},
 	// ---- to look
-	{Command.Tour, "Fly by itself", "A slow flight round the scene; drag to take over", "T", "tour orbit animation screen saver camera path turntable", {.Scene}},
+	{Command.Tour, "Fly by itself", "A slow flight round the scene; drag to take over", "T", "tour orbit screen saver", {.Scene}},
 	{Command.Camera, "Look from above", "Or back to turning round it", "V", "camera top map game iso orthographic", {.Scene}},
 	{Command.Reset_View, "Reset the view", "All of the scene in the picture", "R", "home frame fit center camera", {.Scene}},
 	{Command.Colour, "Sheen and reflections", "Colours that change with the angle, as in the video", "H", "sh spherical harmonics view dependent colour color", {.Scene}},
@@ -49,6 +49,17 @@ FEATURES := []Feature{
 	{Command.Erase_Undo, "Undo the last deletion", "", "Cmd+Z", "back restore", {.Scene}},
 	{Set_Tool.Trim, "Trim the edges", "From above, draw round what to keep", "B", "crop cut box rectangle ellipse bounds", {.Scene}},
 	{Set_Tool.Coverage, "Check the coverage", "Click a hole: how many photos show it, and what to film", "W", "who shows this spot photos missing hole refly quality", {.Scene}},
+	// ---- to show
+	{Set_Tool.Film, "Make a film", "Fly the camera from view to view and save it as a video", "K", "video mp4 render movie camera path animation keyframe timeline flythrough trailer clip record", {.Scene}},
+	{Use_Move.Circle, "Film a full circle", "Once round what you look at; it can run on for ever", "", "video orbit turntable loop move camera path", {.Scene}},
+	{Use_Move.Rise, "Film a rise", "From low and near up to over it all", "", "video reveal crane up move camera path", {.Scene}},
+	{Use_Move.Fly_In, "Film a flight in", "From afar and high to close by", "", "video approach dolly zoom move camera path", {.Scene}},
+	{Use_Move.Wander, "Film a slow wander", "Round the place like a drone, a little nearer and higher in turn", "", "video tour drift move camera path", {.Scene}},
+	{Command.Film_Add, "Add this view to the film", "At the playhead, or behind the last", "N", "keyframe key new camera video", {.Scene}},
+	{Command.Film_Play, "Play the film", "Or pause it", "Space", "preview pause video", {.Scene}},
+	{Command.Film_Save, "Save the film", "An .mp4 beside the splat, of just what the frame shows", "", "render video mp4 write", {.Scene}},
+	{Command.Film_Undo, "Undo the last change to the film", "", "Cmd+Z", "back restore", {.Scene}},
+	// ---- to keep
 	{Set_Tool.Save, "Save a copy", "What is left, to a new file; thinner if you like", "X", "export ply spz prune keep share compress smaller", {.Scene}},
 	// ---- anywhere
 	{Command.Choose_Splat, "Open a finished splat", "A .ply, a .spz, or a .glb mesh of osplat's", "", "load file view", {.Start, .Working, .Scene}},
@@ -72,8 +83,11 @@ available :: proc(v: View, f: Feature) -> bool {
 		case .Remove:   return s.erase.possible
 		case .Coverage: return s.spot.possible
 		}
-		return s.splats > 0
+		return s.splats > 0 || Tool(a) == .Film
+	case Use_Move:
+		return s.film.state != .Filming
 	case Command:
+		filming := s.tool == .Film && s.film.state == .Editing
 		running := v.work.state == .Running
 		#partial switch a {
 		case .Make, .Choose_Capture, .Copy_Command: return v.start.input != "" && !v.start.busy
@@ -84,10 +98,14 @@ available :: proc(v: View, f: Feature) -> bool {
 		case .Open_Report:                          return v.work.report
 		case .Colour:                               return s.has_colour && !s.above && s.show == .Splats
 		case .Find_Sky:                             return s.erase.possible && s.erase.photos && !s.erase.sky
-		case .Erase_Undo:                           return s.erase.undo
+		case .Erase_Undo:                           return s.erase.undo && s.tool != .Film
+		case .Tour:                                 return s.tool != .Film
+		case .Film_Add:                             return filming
+		case .Film_Play, .Film_Save:                return filming && len(s.film.times) > 1
+		case .Film_Undo:                            return filming && s.film.undo
 		case .Start_Over:                           return !running && v.work.state != .Stopping
 		}
-	case Setup, Set_Keep, Set_More, Open_Recent, Set_Cut_Heights, Set_Haze, Set_Erase:
+	case Setup, Set_Keep, Set_More, Open_Recent, Set_Cut_Heights, Set_Haze, Set_Erase, Set_Film, Film_Seek, Film_Choose, Film_Retime:
 	}
 	return true
 }

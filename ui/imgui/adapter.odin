@@ -115,10 +115,21 @@ animating :: proc() -> bool {
 	return moving
 }
 
+// ui.Tiles on the GPU.
 @(private)
-photos: struct { // ui.Spot's, on the GPU
+Tiles :: struct {
 	serial:  int,
 	texture: u64,
+}
+@(private)
+photos, strip: Tiles // ui.Spot's & ui.Film's
+
+@(private = "file")
+tiles_sync :: proc(g: ^gpu.Device, m: ^draw.Mesh, have: ^Tiles, t: ui.Tiles) {
+	if t.serial == have.serial do return
+	if have.texture != 0 do draw.mesh_texture_free(m, have.texture)
+	have^ = {serial = t.serial}
+	if t.count > 0 do have.texture = draw.mesh_texture(g, m, u32(t.w), u32(t.h), t.pixels)
 }
 
 // One frame: the view drawn into the mesh, and what was clicked. mouse and
@@ -129,11 +140,8 @@ frame :: proc(g: ^gpu.Device, m: ^draw.Mesh, view: ^ui.View, actions: ^[dynamic]
 	io.DisplayFramebufferScale = {scale.x, scale.y} // text is rasterised at the screen's own resolution
 	io.DeltaTime = max(dt, 1e-4)
 	im.IO_AddMousePosEvent(io, mouse.x, mouse.y)
-	if t := view.scene.spot.photos; t.serial != photos.serial {
-		if photos.texture != 0 do draw.mesh_texture_free(m, photos.texture)
-		photos = {serial = t.serial}
-		if t.serial != 0 do photos.texture = draw.mesh_texture(g, m, u32(t.w), u32(t.h), t.pixels)
-	}
+	tiles_sync(g, m, &photos, view.scene.spot.photos)
+	tiles_sync(g, m, &strip, view.scene.film.pictures)
 	im.NewFrame()
 	moving = false
 	screens(view, actions, size)

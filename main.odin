@@ -114,7 +114,7 @@ main :: proc() {
 	glfw.WindowHint(glfw.CLIENT_API, glfw.NO_API) // wgpu owns the surface, no GL context
 	// checks only: no window to show (the checks draw into their own buffers)
 	checks_only := opts.check != {} && opts.seconds == 0 && opts.sweep == 0
-	if checks_only || opts.train >= 0 do glfw.WindowHint(glfw.VISIBLE, glfw.FALSE)
+	if checks_only || opts.train >= 0 || opts.video != "" do glfw.WindowHint(glfw.VISIBLE, glfw.FALSE)
 	window := glfw.CreateWindow(opts.width, opts.height, "osplat", nil, nil)
 	if window == nil {
 		fmt.eprintln("glfw: no window")
@@ -152,5 +152,5 @@ main :: proc() {
 	if opts.photos == "" do opts.photos = opts.sky // the same folder
 	if !viewer.app_init(&g, window, src, opts) do os.exit(1)
 	defer viewer.app_destroy()
-	viewer.run(&g, &vw, window, shown, src, opts)
+	if !viewer.run(&g, &vw, window, shown, src, opts) do os.exit(1)
 }

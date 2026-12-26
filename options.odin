@@ -96,6 +96,12 @@ usage :: proc() {
                  slowly so no lap is the same; a drag or the wheel takes over, and it goes on after
                  12 s untouched; T stops and starts it. Turns on --vsync
   --tour-lap S   seconds a lap, default 36
+  --video OUT.mp4  write a film & quit: --film's, or a round of the tour. Needs ffmpeg. What --cut, --min-opacity,
+                 --max-size, --below & --draw show is what is filmed
+  --film FILE.json  the camera's views, one after the other, as the window makes & keeps them (NAME_film.json beside
+                 the splat); without --video it is played, or gone on with in the interface
+  --video-size WxH  pixels, both even; default the film's own, 1920x1080
+  --video-fps N  frames a second, default the film's own, 30
   --tour-radius M  fly M metres from the middle instead of round the cut: a drone's own radius shows a place best
   --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
   --export OUT     with --cut, --crop, --min-opacity, --max-size, --below, --attached or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
@@ -204,6 +210,16 @@ usage :: proc() {
                  in the last frame, and divide the run's raster time by them (with --sweep: for every variant)`)
 }
 
+// "1280x720"
+@(private = "file")
+parse_size :: proc(v: string) -> (w, h: int, ok: bool) {
+	parts := strings.split(v, "x", context.temp_allocator)
+	if len(parts) != 2 do return
+	w = strconv.parse_int(parts[0]) or_return
+	h = strconv.parse_int(parts[1]) or_return
+	return w, h, w > 0 && h > 0
+}
+
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1, bin = .Folded, train = -1}
 	o.mcmc_opacity_reg, o.mcmc_noise_lr = -1, -1 // the defaults: cpu.mcmc_default's
@@ -281,11 +297,7 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			if o.mesh_samples != 1 && o.mesh_samples != 4 do return o, false // what every WebGPU device has
 		case "--size":
 			v := next(args, &i) or_return
-			parts := strings.split(v, "x", context.temp_allocator)
-			if len(parts) != 2 do return o, false
-			w, wok := strconv.parse_int(parts[0])
-			h, hok := strconv.parse_int(parts[1])
-			if !wok || !hok || w <= 0 || h <= 0 do return o, false
+			w, h := parse_size(v) or_return
 			o.width, o.height = i32(w), i32(h)
 		case "--seconds":
 			v := next(args, &i) or_return
@@ -335,6 +347,20 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			v := next(args, &i) or_return
 			o.tour_radius = strconv.parse_f32(v) or_return
 			if !(o.tour_radius > 0) do return o, false
+		case "--film":
+			o.film = next(args, &i) or_return
+		case "--video":
+			o.video = next(args, &i) or_return
+		case "--video-size":
+			v := next(args, &i) or_return
+			w, h := parse_size(v) or_return
+			// even, as video wants it
+			if w < 16 || h < 16 || w > 8192 || h > 8192 || w % 2 != 0 || h % 2 != 0 do return o, false
+			o.video_size = {w, h}
+		case "--video-fps":
+			v := next(args, &i) or_return
+			o.video_fps = strconv.parse_int(v) or_return
+			if o.video_fps < 1 || o.video_fps > 240 do return o, false
 		case "--raster":
 			v := next(args, &i) or_return
 			o.raster = render.raster_variant_by_name(v) or_return
@@ -619,6 +645,25 @@ resolve_options :: proc(o: ^Options) -> bool {
 		}
 		if o.seconds == 0 do o.vsync = true // a screen saver: no tearing, no fan at full tilt; timed, as fast as it goes
 	}
+	if o.film != "" || o.video != "" {
+		if o.path == "" && o.mesh == "" || o.train >= 0 || o.export != "" || o.check != {} || o.sweep > 0 {
+			fmt.eprintln("film: --film and --video go with a finished splat or mesh to look at: not with --train, --export or --check")
+			return false
+		}
+		if o.camera == .Game || o.tour || o.video != "" && o.seconds > 0 {
+			fmt.eprintln("film: a film flies the orbit camera by itself: not with --camera game or --tour, and --video not with --seconds")
+			return false
+		}
+		if o.video != "" && !strings.has_suffix(strings.to_lower(o.video, context.temp_allocator), ".mp4") {
+			fmt.eprintln("film: --video writes OUT.mp4")
+			return false
+		}
+	}
+	if (o.video_size != {} || o.video_fps > 0) && o.video == "" {
+		fmt.eprintln("film: --video-size and --video-fps go with --video OUT.mp4")
+		return false
+	}
+	if o.video != "" do o.no_gui = true
 	o.gui = viewer.GUI && !o.no_gui && o.check == {} && o.train < 0 && o.seconds == 0 && o.sweep == 0
 	if o.gui do o.vsync = true // as many frames as are seen
 	if o.all_photos && !photo_training {

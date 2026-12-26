@@ -70,6 +70,10 @@ Options :: struct {
 	sky_looked:    bool,           // the photos were searched for it
 	floating:      []u32,          // --sky: the splats loaded that float before open sky (train/sky.odin), lit up at start
 	photos:        string,         // --photos: the folder of the videos, for W (spot.odin)
+	film:          string,         // --film: camera views to go on with (film.odin)
+	video:         string,         // --video: the film written there, then quit
+	video_size:    [2]int,         // --video-size; 0: the film's own
+	video_fps:     int,            // --video-fps; 0: the film's own
 	check_tiles:   bool,           // --check compares the tile raster: compile every variant and its counting build
 }
 
@@ -342,36 +346,28 @@ Frame :: struct {
 	scaled:    bool, // the orbit camera into vw.points, then the same
 	points:    [2]f32, // the window's size, for the interface
 	resort:    bool, // game camera: project and sort; otherwise reproject the cached splats
+	apart:     bool, // the picture is drawn already (a film's frame) & only laid over the window
 }
 
-render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowHandle, sharp: bool) -> Frame_Result {
-	scene, splats, project, sorter, tiles := &vw.scene, &vw.splats, &vw.project, &vw.sorter, &vw.tiles
-	draw, depth, art, upscale, timer := &vw.draw, &vw.depth, &vw.art, &vw.upscale, &vw.timer
-	mode, crisp := f.mode, f.crisp
-	st := wgpu.SurfaceGetCurrentTexture(g.surface)
-	switch st.status {
-	case .SuccessOptimal, .SuccessSuboptimal:
-	case .Timeout, .Outdated, .Lost:
-		// The surface changed under us (resize, display switch): reconfigure,
-		// skip this frame.
-		if st.texture != nil do wgpu.TextureRelease(st.texture)
-		gpu.resize(g, surface_size(window, sharp))
-		return .Reconfigured
-	case .Occluded:
-		return .Occluded
-	case .Error:
-		fmt.panicf("wgpu: could not get the surface texture: %v", st.status)
+// Points the passes at what `cam` sees, its screen's size included. false: the
+// tiles cannot be had at that size.
+look_through :: proc(g: ^gpu.Device, vw: ^Viewer, cam: cpu.Project_Camera, mode: Draw_Mode, opts: Options, write_src := false, reset := true) -> bool {
+	if vw.project.pipeline != nil do render.project_set_camera(g, &vw.project, cam, write_src = write_src, reset = reset)
+	if vw.draw.soft != nil do render.draw_set_frame(g, &vw.draw, cam.screen)
+	if mode == .Tiles && vw.sorter.scatter != nil {
+		if !render.tiles_ensure(g, &vw.tiles, &vw.project, vw.sorter.out_vals, u32(cam.screen.x), u32(cam.screen.y), vw.want_variants, vw.want_stats) do return false
+		render.tiles_choose(&vw.tiles, opts.raster, opts.bin)
 	}
-	defer wgpu.TextureRelease(st.texture)
+	return true
+}
 
-	target := wgpu.TextureCreateView(st.texture, nil)
-	defer wgpu.TextureViewRelease(target)
-
+// The scene into color_view, w x h: the splats' passes, then what is drawn of
+// them, & the grid. timer nil: not timed.
+encode_scene :: proc(g: ^gpu.Device, vw: ^Viewer, enc: wgpu.CommandEncoder, f: Frame, color_view, depth_view: wgpu.TextureView, w, h: u32, timer: ^render.Gpu_Timer) {
+	scene, splats, project, sorter, tiles, draw := &vw.scene, &vw.splats, &vw.project, &vw.sorter, &vw.tiles, &vw.draw
+	mode, crisp := f.mode, f.crisp
 	vp := f.view_proj
 	wgpu.QueueWriteBuffer(g.queue, scene.uniforms, 0, &vp, size_of(vp))
-
-	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
-	defer wgpu.CommandEncoderRelease(enc)
 
 	project_all := !f.game || f.resort
 	if project.pipeline != nil && mode != .Mesh {
@@ -382,13 +378,6 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 	if project_all && sorter.scatter != nil && (mode == .Gaussians || mode == .Tiles) do render.sort_encode(sorter, enc, timer)
 	if mode == .Tiles && tiles.raster != nil do render.tiles_encode(tiles, enc, timer)
 
-	// the orbit camera draws on the surface; the game camera into the art
-	// target, which a second pass lays over the window, as does the orbit
-	// camera on a surface sharper than its picture
-	color_view, depth_view := target, depth.view
-	w, h := g.config.width, g.config.height
-	if f.game do color_view, depth_view, w, h = art.color_view, art.depth.view, art.w, art.h
-	else if f.scaled do color_view, depth_view, w, h = vw.points.color_view, vw.points.depth.view, vw.points.w, vw.points.h
 	if mode == .Mesh do render.mesh_encode(g, &vw.mesh, enc, color_view, w, h, timer)
 	bg := render.BACKGROUND
 	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
@@ -419,7 +408,44 @@ render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowH
 	}
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)
-	if f.game || f.scaled {
+}
+
+render_frame :: proc(g: ^gpu.Device, vw: ^Viewer, f: Frame, window: glfw.WindowHandle, sharp: bool) -> Frame_Result {
+	project, tiles := &vw.project, &vw.tiles
+	depth, art, upscale, timer := &vw.depth, &vw.art, &vw.upscale, &vw.timer
+	mode := f.mode
+	st := wgpu.SurfaceGetCurrentTexture(g.surface)
+	switch st.status {
+	case .SuccessOptimal, .SuccessSuboptimal:
+	case .Timeout, .Outdated, .Lost:
+		// The surface changed under us (resize, display switch): reconfigure,
+		// skip this frame.
+		if st.texture != nil do wgpu.TextureRelease(st.texture)
+		gpu.resize(g, surface_size(window, sharp))
+		return .Reconfigured
+	case .Occluded:
+		return .Occluded
+	case .Error:
+		fmt.panicf("wgpu: could not get the surface texture: %v", st.status)
+	}
+	defer wgpu.TextureRelease(st.texture)
+
+	target := wgpu.TextureCreateView(st.texture, nil)
+	defer wgpu.TextureViewRelease(target)
+
+	enc := wgpu.DeviceCreateCommandEncoder(g.device, nil)
+	defer wgpu.CommandEncoderRelease(enc)
+
+	// the orbit camera draws on the surface; the game camera into the art
+	// target, which a second pass lays over the window, as does the orbit
+	// camera on a surface sharper than its picture, & a film being written
+	color_view, depth_view := target, depth.view
+	w, h := g.config.width, g.config.height
+	if f.game do color_view, depth_view, w, h = art.color_view, art.depth.view, art.w, art.h
+	else if f.scaled do color_view, depth_view, w, h = vw.points.color_view, vw.points.depth.view, vw.points.w, vw.points.h
+	bg := render.BACKGROUND
+	if !f.apart do encode_scene(g, vw, enc, f, color_view, depth_view, w, h, timer)
+	if f.game || f.scaled || f.apart {
 		up := wgpu.CommandEncoderBeginRenderPass(enc, &{
 			colorAttachmentCount = 1,
 			colorAttachments = &wgpu.RenderPassColorAttachment{

@@ -31,7 +31,7 @@ art_ensure :: proc(g: ^gpu.Device, a: ^Art_Target, w, h: u32) {
 	art_destroy(a)
 	a.w, a.h = w, h
 	a.color = wgpu.DeviceCreateTexture(g.device, &{
-		label = "art target", usage = {.RenderAttachment, .TextureBinding}, dimension = ._2D,
+		label = "art target", usage = {.RenderAttachment, .TextureBinding, .CopySrc}, dimension = ._2D,
 		size = {w, h, 1}, format = g.config.format, mipLevelCount = 1, sampleCount = 1,
 	})
 	a.color_view = wgpu.TextureCreateView(a.color, nil)
@@ -118,7 +118,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 		let f = fract(p);
 		let above = mix(textureLoad(image, a, 0).rgb, textureLoad(image, vec2<i32>(b.x, a.y), 0).rgb, f.x);
 		let below = mix(textureLoad(image, vec2<i32>(a.x, b.y), 0).rgb, textureLoad(image, b, 0).rgb, f.x);
-		col = mix(above, below, f.y);
+		if (all(q >= vec2<f32>(0.0)) && all(q < size)) { col = mix(above, below, f.y); }
 	}
 	if (u.cut_kind != 0u && u.cut_look != 0u) {
 		if (u.cut_look == 2u && m < 1.0) { col = mix(col, CUT_FILL, 0.3); }
@@ -246,8 +246,9 @@ upscale_init :: proc(g: ^gpu.Device) -> (u: Upscale, ok: bool) {
 }
 
 // Lays `source` (w x h) over a window of `win` pixels for this frame: its
-// pixels as squares, the game's look, or `smooth`.
-upscale_set :: proc(g: ^gpu.Device, u: ^Upscale, source: wgpu.TextureView, w, h: u32, win: [2]f32, overlay: Cut_Overlay = {}, smooth := false) {
+// pixels as squares, the game's look, or `smooth`. It covers the window, or
+// lies where `place` says: its corner & the window pixels per pixel of it.
+upscale_set :: proc(g: ^gpu.Device, u: ^Upscale, source: wgpu.TextureView, w, h: u32, win: [2]f32, overlay: Cut_Overlay = {}, smooth := false, place: Maybe([3]f32) = nil) {
 	if u.source != source {
 		if u.group != nil do wgpu.BindGroupRelease(u.group)
 		e := [2]wgpu.BindGroupEntry{
@@ -258,6 +259,7 @@ upscale_set :: proc(g: ^gpu.Device, u: ^Upscale, source: wgpu.TextureView, w, h:
 		u.source = source
 	}
 	offset, scale := cpu.cover(win, {f32(w), f32(h)})
+	if p, ok := place.?; ok do offset, scale = p.xy, p.z
 	bg := BACKGROUND
 	params := Upscale_Params{
 		offset = offset, scale = scale, between = 1 if smooth else 0, background = {f32(bg.r) / 255, f32(bg.g) / 255, f32(bg.b) / 255, 1},

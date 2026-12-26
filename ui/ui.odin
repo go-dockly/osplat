@@ -112,8 +112,60 @@ Tool :: enum {
 	Remove,
 	Trim,
 	Coverage,
+	Film,
 	Save,
 }
+
+// The camera's way through views of one's own, played & written as a video.
+Film :: struct {
+	times:    []f32,    // of the views, seconds; the first is 0
+	pictures: Tiles,    // of the views, in their order
+	at:       f32,      // the playhead
+	length:   f32,
+	playing:  bool,
+	chosen:   int,      // the view the camera went to last; -1: none
+	moved:    bool,     // & it is not there any more: that view may be replaced
+	style:    Set_Film,
+	size:     [2]int,   // pixels
+	fps:      int,
+	undo:     bool,
+	frame:    [4]f32,   // what will be in the picture: x, y, width, height in the window
+	path:     [][2]f32, // the camera's way as the window shows it; NaN: a gap
+	marks:    [][2]f32, // & the views on it
+	state:    Film_State,
+	done, total: int,   // frames written
+	left:     f64,      // seconds; below 0: not known
+	name:     string,   // the video written, or being written
+}
+
+Film_State :: enum {
+	Editing,
+	Filming,
+	Done,
+}
+
+Film_Shape :: enum {
+	Wide,
+	Tall,
+	Square,
+}
+
+// Ready-made ways (cpu.Film_Move, in its order).
+Film_Move :: enum {
+	Circle,
+	Rise,
+	Fly_In,
+	Wander,
+}
+
+FILM_MIN_LENGTH :: 2
+FILM_MAX_LENGTH :: 90 // seconds on the slider
+
+// What the panels take of the window beside the picture, points: left, top,
+// right, bottom (viewer/film.odin puts the picture in what is left,
+// ui/imgui/film.odin draws the panels).
+FILM_ROOM :: [4]f32{16 + 84 + 12, 86, 16 + 300 + 12, 16 + 132 + 12}
+FILM_ROOM_WIDE :: [4]f32{28, 24, 28, 16 + 64 + 14} // while it plays
 
 Scene :: struct {
 	name:       string,
@@ -131,6 +183,7 @@ Scene :: struct {
 	cut:        Cut,
 	erase:      Erase,
 	spot:       Spot,
+	film:       Film,
 	keep:       f32,  // the share of the splats left that is saved, 0 to 1
 	savable:    bool, // something is hidden, so there is something to save
 }
@@ -222,6 +275,15 @@ Command :: enum {
 	Open_Photos, // the spot's, large
 	Find_Sky, // look for open sky in the photos, to know what floats before it
 	Save, // what is not hidden, to a file of its own
+	Film_Add,     // the view as it is now, behind the last or at the playhead
+	Film_Replace, // the chosen view by it
+	Film_Remove,  // the chosen view
+	Film_Undo,
+	Film_Play,    // or pause
+	Film_Save,    // write the video
+	Film_Stop,    // stop writing it
+	Film_Show,    // the video, in the system's player
+	Film_Back,    // to the views, after a video
 }
 
 Set_Tool :: distinct Tool
@@ -243,7 +305,28 @@ Set_Erase :: struct {
 	alike, far: f32,
 }
 
+Use_Move :: distinct Film_Move
+Film_Seek :: distinct f32 // seconds
+Film_Choose :: distinct int
+Film_Retime :: struct {
+	view: int,
+	time: f32,
+}
+Set_Film :: struct {
+	length: f32, // seconds
+	fov:    f32, // degrees over the short side
+	soft:   bool, // starts & ends standing still
+	shape:  Film_Shape,
+	large:  bool, // 4K, else 1080 lines
+	fast:   bool, // 60 frames a second, else 30
+}
+
 Action :: union {
+	Use_Move,
+	Film_Seek,
+	Film_Choose,
+	Film_Retime,
+	Set_Film,
 	Command,
 	Setup,
 	Set_Tool,

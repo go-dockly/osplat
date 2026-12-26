@@ -72,6 +72,15 @@ orbit_zoom :: proc(o: ^Orbit, wheel_y: f32) {
 	o.dist = max(o.dist * (1 - wheel_y * ORBIT_ZOOM_STEP), MIN_DIST)
 }
 
+// A drag that takes the scene along: what is at the target's distance stays
+// under the mouse. win_h: the window's height in the drag's units.
+orbit_pan :: proc(o: ^Orbit, dx, dy, win_h: f32) {
+	v := orbit_view(o^)
+	right, up := Vec3{v[0, 0], v[0, 1], v[0, 2]}, Vec3{v[1, 0], v[1, 1], v[1, 2]}
+	k := 2 * o.dist * math.tan(math.to_radians(o.fovy_deg) / 2) / max(win_h, 1)
+	o.target += (up * dy - right * dx) * k
+}
+
 orbit_view :: proc(o: Orbit) -> Mat4 {
 	return look_at(orbit_position(o), o.target, {0, 1, 0})
 }

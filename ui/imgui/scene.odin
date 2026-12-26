@@ -10,14 +10,14 @@ import "core:fmt"
 import "../../ui"
 import im "lib"
 
-@(private = "file")
+@(private)
 BAR :: im.WindowFlags{.NoTitleBar, .NoResize, .NoMove, .NoCollapse, .NoSavedSettings, .NoScrollbar, .NoScrollWithMouse, .AlwaysAutoResize}
 
-@(private = "file")
+@(private)
 EDGE :: 16
 
 // A panel of ours at a corner of the screen; its padding is `pad`.
-@(private = "file")
+@(private)
 pane :: proc(name: cstring, at: im.Vec2, size: im.Vec2, pad: f32, pivot: im.Vec2 = {}) -> bool {
 	im.SetNextWindowPos(at, .Always, pivot)
 	im.SetNextWindowSize(size)
@@ -31,11 +31,17 @@ pane :: proc(name: cstring, at: im.Vec2, size: im.Vec2, pad: f32, pivot: im.Vec2
 @(private)
 scene :: proc(v: ^ui.View, out: ^Actions, size: [2]f32) {
 	s := &v.scene
-	title(v, out)
-	if s.splats > 0 do rail(v, out)
-	if s.tool != .Look do card(v, out, size)
-	dock(v, out, size)
-	corner(v, out, size)
+	// while a film runs the picture is what counts: nothing else is in the way
+	running := s.tool == .Film && (s.film.playing || s.film.state != .Editing)
+	if s.tool == .Film do film_frame(s.film)
+	if !running {
+		title(v, out)
+		rail(v, out)
+		if s.tool != .Look do card(v, out, size)
+		corner(v, out, size)
+	}
+	if s.tool == .Film do film_bar(v, out, size)
+	else do dock(v, out, size)
 	toast(v, size)
 }
 
@@ -78,15 +84,18 @@ rail :: proc(v: ^ui.View, out: ^Actions) {
 		shown: Scenery,
 	}
 	haze, remove, trim, coverage := STILL, STILL, STILL, STILL
+	film := film_scenery(.Rise)
 	haze.dropped = 1
 	remove.floaters, remove.pick = 0.8, 1
 	trim.crop = 0.85
 	coverage.paths, coverage.shots, coverage.hole = 1, 20, 1
-	entries := [?]Entry{
-		{.Haze, "Haze", .Cloud_Fog, haze}, {.Remove, "Remove", .Eraser, remove}, {.Trim, "Trim", .Crop, trim}, {.Coverage, "Coverage", .Scan_Eye, coverage},
+	all := [?]Entry{
+		{.Haze, "Haze", .Cloud_Fog, haze}, {.Remove, "Remove", .Eraser, remove}, {.Trim, "Trim", .Crop, trim}, {.Coverage, "Coverage", .Scan_Eye, coverage}, {.Film, "Film", .Film, film},
 	}
+	entries := all[:]
+	if s.splats == 0 do entries = all[len(all) - 1:] // a mesh alone can only be filmed
 	H :: 66
-	if pane("rail", {EDGE, 86}, {RAIL_W, 12 + len(entries) * H}, 0) {
+	if pane("rail", {EDGE, 86}, {RAIL_W, f32(12 + len(entries) * H)}, 0) {
 		for e, i in entries {
 			r := Rect{EDGE + 6, 86 + 6 + f32(i) * H, RAIL_W - 12, H}
 			possible := e.tool != .Remove && e.tool != .Coverage || e.tool == .Remove && s.erase.possible || e.tool == .Coverage && s.spot.possible
@@ -118,10 +127,11 @@ rail :: proc(v: ^ui.View, out: ^Actions) {
 @(private = "file")
 card :: proc(v: ^ui.View, out: ^Actions, size: [2]f32) {
 	s := &v.scene
-	W :: 316
-	save := s.tool == .Save
-	at := im.Vec2{size.x - EDGE - W, 86} if save else im.Vec2{EDGE + RAIL_W + 10, 86}
-	im.SetNextWindowSizeConstraints({W, 0}, {W, max(size.y - 86 - 100, 160)})
+	film := s.tool == .Film
+	W := f32(300) if film else 316 // ui.FILM_ROOM counts on it
+	right := s.tool == .Save || film
+	at := im.Vec2{size.x - EDGE - W, 86} if right else im.Vec2{EDGE + RAIL_W + 10, 86}
+	im.SetNextWindowSizeConstraints({W, 0}, {W, max(size.y - 86 - (ui.FILM_ROOM.w if film else 100), 160)})
 	im.SetNextWindowPos(at)
 	flags := BAR - {.NoScrollbar, .NoScrollWithMouse}
 	im.PushStyleVarVec2(.WindowPadding, {20, 18})
@@ -144,6 +154,7 @@ card :: proc(v: ^ui.View, out: ^Actions, size: [2]f32) {
 		case .Remove:   remove(s.erase, out, &f)
 		case .Trim:     trim(s, out, &f)
 		case .Coverage: coverage(s.spot, out, &f)
+		case .Film:     film_card(s, out, &f)
 		case .Save:     saving(s, out, &f)
 		}
 		flow_end(f, -6)
@@ -393,6 +404,7 @@ toast :: proc(v: ^ui.View, size: [2]f32) {
 	if hint do #partial switch s.tool {
 	case .Remove:   words = "Click a floater. Dragging still turns the scene."
 	case .Coverage: words = "Click the spot in question. Dragging still turns the scene."
+	case .Film:     if len(s.film.times) == 0 do words = "Turn the scene to a view you like. The right button moves it."
 	case .Trim:     if s.cut.drawing do words = "Drag on the ground to draw. Drag with the right button to move the view."
 	}
 	if words == "" do return

@@ -18,3 +18,9 @@ stop_group :: proc(pid: int, now: bool) {
 	// it may not have made its group yet
 	if posix.killpg(posix.pid_t(pid), sig) != .OK do posix.kill(posix.pid_t(pid), sig)
 }
+
+// What is written to a process that has ended is an error to handle, not a
+// signal that ends this one too. What is started meanwhile inherits it.
+write_to_the_dead :: proc(allowed: bool) {
+	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN if allowed else auto_cast posix.SIG_DFL)
+}

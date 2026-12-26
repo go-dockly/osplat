@@ -28,9 +28,10 @@ That is osplat doing it all. To train in Brush & have osplat repair its model, a
 
 ```
 ./osplat --tour home.ply       # flies round by itself; also views any 3DGS .ply or .spz
+./osplat --video home.mp4 home.ply   # that round as a video; your own camera path: docs/gui.md
 ```
 
-`T` tour, `H` view-dependent colour on/off, `V` orbit or game cam, `Esc` quit. Left drag turns, the wheel zooms. [All keys & commands](docs/commands.md).
+`T` tour, `H` view-dependent colour on/off, `V` orbit or game cam, `Esc` quit. Left drag turns, right drag moves, the wheel zooms. [All keys & commands](docs/commands.md).
 
 ## Docs
 

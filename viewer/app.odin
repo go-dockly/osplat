@@ -18,6 +18,7 @@ import "core:time"
 
 import "vendor:glfw"
 
+import "../cpu"
 import "../../owgpu/draw"
 import "../../owgpu/gpu"
 import "../ui"
@@ -56,6 +57,8 @@ App :: struct {
 	spot_on: bool, // the loop's spotter, last frame
 	show:    ui.Show, // and what it draws
 	photos:  string,  // --photos
+	source:  string,  // the file on screen
+	filming: bool,
 	sheet:   string,  // the photos of the spot last clicked
 	fps:     int,
 	cursors: [Pointer]glfw.CursorHandle,
@@ -98,7 +101,8 @@ app_init :: proc(g: ^gpu.Device, window: glfw.WindowHandle, scene: Scene, opts: 
 	if !mesh_ok || !toolkit_init(g, &app.mesh, proc "c" () -> cstring {return cstring(glfwGetClipboardString(app.window))}, proc "c" (text: cstring) {glfw.SetClipboardString(app.window, text)}) do return false
 	app.on = true
 	app.window = window
-	app.screen = .Start if opts.path == "" && opts.mesh == "" else .Scene
+	app.source = opts.path if opts.path != "" else opts.mesh
+	app.screen = .Start if app.source == "" else .Scene
 	app.start.setup = ui.setup_default()
 	app.keep = 1
 	app.cursors = {.Arrow = nil, .Hand = glfw.CreateStandardCursor(glfw.HAND_CURSOR), .Text = glfw.CreateStandardCursor(glfw.IBEAM_CURSOR), .Cross = glfw.CreateStandardCursor(glfw.CROSSHAIR_CURSOR)}
@@ -181,6 +185,11 @@ app_key :: proc(key, scancode, action, mods: i32) -> bool {
 	}
 	if app.palette || app_has_keyboard() do return true
 	if app.screen != .Scene do return key != glfw.KEY_Q
+	if app.filming do return key != glfw.KEY_Q || mods == 0 // only its Stop button ends it
+	if action == glfw.PRESS && app.tool == .Film && mods & (glfw.MOD_SUPER | glfw.MOD_CONTROL) != 0 && (name == "z" || name == "" && key == glfw.KEY_Z) {
+		if !app.filming do append(&app.actions, ui.Command.Film_Undo)
+		return true
+	}
 	if action != glfw.PRESS || mods & (glfw.MOD_SUPER | glfw.MOD_CONTROL) != 0 do return false
 	tool: ui.Tool
 	switch key {
@@ -189,6 +198,12 @@ app_key :: proc(key, scancode, action, mods: i32) -> bool {
 	case glfw.KEY_B: tool = .Trim
 	case glfw.KEY_W: tool = .Coverage
 	case glfw.KEY_X: tool = .Save
+	case glfw.KEY_K: tool = .Film
+	case glfw.KEY_SPACE, glfw.KEY_N, glfw.KEY_BACKSPACE, glfw.KEY_DELETE:
+		if app.tool != .Film do return false
+		if app.filming do return true
+		append(&app.actions, ui.Command.Film_Play if key == glfw.KEY_SPACE else ui.Command.Film_Add if key == glfw.KEY_N else ui.Command.Film_Remove)
+		return true
 	case glfw.KEY_ESCAPE:
 		// back a step, never out: that is the window's own button, & Q
 		if app.tool == .Look do return true
@@ -220,7 +235,7 @@ app_tool :: proc(t: ui.Tool, camera: Camera_Kind, ed: ^Cut_Editor, er: ^Eraser) 
 		if app.from_orbit && camera == .Game do input.switch_camera = true
 		app.from_orbit = false
 	}
-	if app.show == .Mesh && t != .Look && t != .Save do input.show = .Tiles // they are about splats
+	if app.show == .Mesh && t != .Look && t != .Save && t != .Film do input.show = .Tiles // they are about splats
 	// turning one of these on turns the other off (loop.odin)
 	switch {
 	case t == .Remove:
@@ -241,6 +256,11 @@ app_idle :: proc(vw: ^Viewer) -> bool {
 	return app.on && vw.splats.count == 0 && vw.mesh.tris == 0
 }
 
+// Its panels are on the scene.
+app_panels :: proc() -> bool {
+	return app.on && !app.hidden
+}
+
 app_has_mouse :: proc() -> bool {
 	return app.on && !app.hidden && toolkit_wants_mouse()
 }
@@ -251,17 +271,29 @@ app_has_keyboard :: proc() -> bool {
 
 // Before the frame's input is used: what was asked for last frame, and what
 // the processes said since.
-app_update :: proc(window: glfw.WindowHandle, camera: Camera_Kind, ed: ^Cut_Editor, er: ^Eraser) {
+app_update :: proc(window: glfw.WindowHandle, camera: Camera_Kind, cam: ^cpu.Orbit, ed: ^Cut_Editor, er: ^Eraser, fm: ^Film_Maker, tour: cpu.Tour) {
 	if !app.on do return
 	later := len(app.later) // app_do may add to it
-	for i in 0 ..< later do app_do(app.later[i], window, camera, ed, er, again = true)
+	for i in 0 ..< later do app_do(app.later[i], window, camera, cam, ed, er, fm, tour, again = true)
 	remove_range(&app.later, 0, later)
-	for a in app.actions do app_do(a, window, camera, ed, er)
+	for a in app.actions do app_do(a, window, camera, cam, ed, er, fm, tour)
 	clear(&app.actions)
 	if ed.said != "" {
 		app_say(ed.said)
 		delete(ed.said)
 		ed.said = ""
+	}
+	if fm.said != "" {
+		app_say(fm.said)
+		delete(fm.said)
+		fm.said = ""
+	}
+	fm.on = app.tool == .Film
+	if !fm.on do fm.playing = false
+	if fm.on && fm.kept {
+		// a film from another day shows itself
+		film_choose_view(fm, 0, cam^)
+		fm.kept = false
 	}
 	app_making()
 	app_opening(window)
@@ -275,7 +307,15 @@ app_say :: proc(s: string) {
 }
 
 @(private = "file")
-app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed: ^Cut_Editor, er: ^Eraser, again := false) {
+app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, cam: ^cpu.Orbit, ed: ^Cut_Editor, er: ^Eraser, fm: ^Film_Maker, tour: cpu.Tour, again := false) {
+	if film_busy(fm^) {
+		// what is on screen is what is filmed: nothing changes it now
+		c, is_command := a.(ui.Command)
+		if !is_command || c != .Film_Stop && c != .Palette {
+			app_say("Filming. Stop it first, or wait until it is done.")
+			return
+		}
+	}
 	switch v in a {
 	case ui.Setup:
 		app.start.setup = v
@@ -287,6 +327,19 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed:
 	case ui.Set_Tool:
 		app_say("")
 		app_tool(ui.Tool(v), camera, ed, er)
+	case ui.Use_Move:
+		app_say("")
+		if app.tool != .Film do app_tool(.Film, camera, ed, er)
+		if fm.phase == .Done do fm.phase = .Editing
+		film_use_move(fm, cpu.Film_Move(v), cam^, tour)
+	case ui.Film_Seek:
+		if len(fm.views) > 0 do cam^ = film_seek(fm, f32(v))
+	case ui.Film_Choose:
+		film_choose_view(fm, int(v), cam^)
+	case ui.Film_Retime:
+		film_retime_view(fm, v.view, v.time)
+	case ui.Set_Film:
+		film_restyle(fm, {fov = clamp(v.fov, 10, 100), soft = v.soft, shape = cpu.Film_Shape(v.shape), lines = 2160 if v.large else 1080, fps = 60 if v.fast else 30}, v.length)
 	case ui.Set_Show:
 		switch ui.Show(v) {
 		case .Splats: input.show = .Tiles
@@ -386,6 +439,15 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, ed:
 		case .Erase_Delete: eraser_delete(er, ed.applied, ed.clean)
 		case .Erase_Undo:   eraser_undo(er)
 		case .Erase_Clear:  eraser_clear(er)
+		case .Film_Add:     film_add_view(fm, cam^)
+		case .Film_Replace: film_replace_view(fm, cam^)
+		case .Film_Remove:  film_remove_view(fm)
+		case .Film_Undo:    film_undo(fm)
+		case .Film_Play:    film_play(fm)
+		case .Film_Save:    film_start(fm, film_free_name(app.source))
+		case .Film_Stop:    film_stop(fm)
+		case .Film_Show:    app_open_outside(fm.name)
+		case .Film_Back:    fm.phase = .Editing
 		case .Save:
 			// the window stands still while it writes, so say so a frame before
 			if again {
@@ -694,12 +756,13 @@ app_opening :: proc(window: glfw.WindowHandle) {
 // ---- the frame
 
 // The interface for this frame, into app.mesh.
-app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options, mode: Draw_Mode, camera: Camera_Kind, touring: bool, ed: Cut_Editor, er: Eraser, spotter: Spotter, dt: f32) {
+app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene: Scene, opts: Options, mode: Draw_Mode, camera: Camera_Kind, touring: bool, ed: Cut_Editor, er: Eraser, spotter: Spotter, fm: ^Film_Maker, cam: cpu.Orbit, dt: f32) {
 	if !app.on do return
 	draw.mesh_clear(&app.mesh)
 	app.show = .Mesh if mode == .Mesh else .Points if mode == .Points else .Splats
 	app.spot_on, app.sheet = spotter.on, spotter.sheet
 	app.photos = opts.photos
+	app.filming = film_busy(fm^)
 	// a key may have changed what is in hand
 	switch {
 	case er.on:                                     app.tool = .Remove
@@ -744,6 +807,7 @@ app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene:
 	w, h := glfw.GetWindowSize(window)
 	if w <= 0 || h <= 0 do return
 	size := [2]f32{f32(w), f32(h)}
+	if app.tool == .Film do v.scene.film = film_shown(fm^, cam, size)
 	pressed :: proc(w: glfw.WindowHandle, a, b: i32) -> bool {return glfw.GetKey(w, a) == glfw.PRESS || glfw.GetKey(w, b) == glfw.PRESS}
 	toolkit_modifiers(pressed(window, glfw.KEY_LEFT_CONTROL, glfw.KEY_RIGHT_CONTROL), pressed(window, glfw.KEY_LEFT_SHIFT, glfw.KEY_RIGHT_SHIFT), pressed(window, glfw.KEY_LEFT_ALT, glfw.KEY_RIGHT_ALT), pressed(window, glfw.KEY_LEFT_SUPER, glfw.KEY_RIGHT_SUPER))
 	toolkit_frame(g, &app.mesh, &v, &app.actions, {f32(cx), f32(cy)}, size, {f32(g.config.width), f32(g.config.height)} / size, dt)

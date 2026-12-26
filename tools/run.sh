@@ -235,6 +235,16 @@ make_it --no-mesh --out "$work/made_plain.ply" > "$work/make4.log" 2>&1
 make_it --radius 3 > "$work/make5.log" 2>&1
 [ "$(grep -c "done before, kept" "$work/make5.log")" = 2 ] && grep -q "recipe triangles" "$work/make5.log" && pass "make: another crop makes the mesh anew, not the splat" || fail "make: another crop (see $work/make5.log)"
 
+echo "== a film"
+if command -v ffmpeg > /dev/null; then
+	python3 "$here/film.py" make "$work" || fail "film.py"
+	"$bin" "$work/balls.ply" --film "$work/balls.json" --video "$work/balls.mp4" --video-size 320x180 --video-fps 10 > "$work/film.log" 2>&1 || fail "film: the run failed (see $work/film.log)"
+	expect "film: the balls are where the camera's way has them, in each frame" "off <= 0.5" off="$(python3 "$here/film.py" off "$work/balls.mp4")" # 0.14
+	"$bin" "$work/balls.ply" --video "$work/nowhere/balls.mp4" > "$work/film_nowhere.log" 2>&1 && fail "film: a folder that is not there passes" || pass "film: a folder that is not there fails the run"
+else
+	echo "SKIP  film: no ffmpeg"
+fi
+
 echo "== the default cap fits the device"
 "$bin" --colmap "$D" --from-points --train 1 --export "$work/cap.ply" > "$work/cap.log" 2>&1 || fail "cap: the run failed (see $work/cap.log)"
 binds=$(grep -m1 -oE "the adapter binds [0-9]+ MiB" "$work/cap.log" | grep -oE "[0-9]+")

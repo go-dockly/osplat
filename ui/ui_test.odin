@@ -71,7 +71,7 @@ the_search_finds :: proc(t: ^testing.T) {
 	v := View{screen = .Scene, scene = {splats = 10, triangles = 5, has_colour = true, erase = {possible = true, photos = true}}}
 	for c in ([]struct{typed: string, want: Action}{
 		{"crop", Set_Tool.Trim}, {"mesh", Set_Show.Mesh}, {"floaters", Set_Tool.Haze}, {"sh", Command.Colour}, {"spherical", Command.Colour},
-		{"export", Set_Tool.Save}, {"TOUR", Command.Tour}, {"delete", Set_Tool.Remove}, {"undo", nil}, {"train", nil}, {"nonsense", nil},
+		{"export", Set_Tool.Save}, {"TOUR", Command.Tour}, {"delete", Set_Tool.Remove}, {"undo", nil}, {"video", Set_Tool.Film}, {"turntable", Use_Move.Circle}, {"train", nil}, {"nonsense", nil},
 	}) {
 		found := search(v, c.typed)
 		if c.want == nil do testing.expectf(t, len(found) == 0, "%s: %v", c.typed, found[0].name if len(found) > 0 else "")
@@ -110,4 +110,23 @@ times_ago :: proc(t: ^testing.T) {
 	for c in ([]struct{s: i64, want: string}{{-5, "just now"}, {89, "just now"}, {120, "2 minutes ago"}, {4000, "an hour ago"}, {3 * 3600, "3 hours ago"}, {30 * 3600, "yesterday"}, {5 * 86400, "5 days ago"}, {30 * 86400, "4 weeks ago"}}) {
 		testing.expect_value(t, ago(c.s), c.want)
 	}
+}
+
+@(test)
+film_can_do_what_it_can :: proc(t: ^testing.T) {
+	can :: proc(v: View, a: Action) -> bool {
+		for f in FEATURES do if f.action == a do return available(v, f)
+		return false
+	}
+	v := View{screen = .Scene, scene = {splats = 10, has_colour = true}}
+	testing.expect(t, !can(v, Command.Film_Add) && !can(v, Command.Film_Undo), "another tool is in hand")
+	v.scene.tool = .Film
+	testing.expect(t, can(v, Command.Film_Add) && !can(v, Command.Film_Save), "nothing to play or save yet")
+	times := []f32{0, 2}
+	v.scene.film.times = times
+	testing.expect(t, can(v, Command.Film_Save) && can(v, Command.Film_Play))
+	v.scene.film.state = .Filming
+	testing.expect(t, !can(v, Command.Film_Save) && !can(v, Command.Film_Add) && !can(v, Use_Move.Rise))
+	mesh := View{screen = .Scene, scene = {triangles = 5, show = .Mesh}}
+	testing.expect(t, can(mesh, Set_Tool.Film) && !can(mesh, Set_Tool.Haze), "a mesh alone can be filmed")
 }

@@ -1,6 +1,6 @@
 # The interface
 
-For people who would rather not type: drop videos on the window, press a button, watch it work, trim, save. It is built in on request; without it osplat is keys & mouse as before, & needs nothing new.
+For people who would rather not type: drop videos on the window, press a button, watch it work, trim, film, save. It is built in on request; without it osplat is keys & mouse as before, & needs nothing new.
 
 ## Build
 
@@ -47,6 +47,7 @@ Three rules hold it together: every feature is on the screen or one click away, 
 | Remove | `E` | click a floater, `Backspace` deletes it, `Cmd+Z` brings it back. *Find what hangs in the sky* looks for open sky in the photos (`--sky`) |
 | Trim | `B` | from above: draw round what to keep |
 | Coverage | `W` | click a hole: how many photos show it, & those photos. Needs the folder of the videos, which is found by itself where `make` put the splat |
+| Film | `K` | a flight from view to view, written as a video ([below](#film)) |
 | Save | `X` | what is left to `NAME_cut.ply` & `.spz` beside the original, thinned to its most important share if asked |
 
 **`Cmd+K` or `Ctrl+K` finds anything by name**, or by another word for it: "crop" finds Trim, "floaters" the haze. The arrows & `Enter` do the rest. `Esc` goes back a step & never quits; `F1` hides the interface, `--no-gui` leaves it out.
@@ -54,6 +55,19 @@ Three rules hold it together: every feature is on the screen or one click away, 
 The result is written into the folder of videos (`home/home.ply`, & `home/home.glb` for a game engine), or beside the one video. Opened from there, the splat has its mesh (`M`) & its photos with it. A `.glb` of osplat's opens alone too.
 
 It still needs what `make` needs: ffmpeg & COLMAP.
+
+## Film
+
+![Making a film: the picture as it will be, moves to start from, the views on their timeline](gui_film.png)
+
+The frame is the film: what is in it is in the video, what is dark is not. Left drag turns, the right button (or `Shift`) moves the scene, the wheel comes closer.
+
+1. **A move** makes a film with one click, from the view you have: *Circle* round what you look at, *Rise*, *Fly in* to it, *Wander* like a drone. Or turn the scene & *Add this view* (`N`), twice or more: the camera flies through them on a smooth way that never swings past a view.
+2. **The timeline** has the views as pictures. Click one to go there, drag it to change when, drag anywhere on the line to look at that moment. A view added at a moment inside the film goes in there. The three buttons put the present view in place of the chosen one, take it out (`Backspace`), & undo (`Cmd+Z`). `Space` plays.
+3. **The card**: how long, how wide a lens, 16:9, 9:16 or square, 1080 lines or 4K, 30 or 60 frames a second, & whether it starts & ends softly (off for a circle: it then runs round without a jolt).
+4. **Save the film** writes `NAME.mp4` beside the splat, never over one that is there (`NAME_2.mp4`). *Stop* leaves nothing behind.
+
+What is hidden, trimmed or removed is not in the film; what is drawn, splats, points or the mesh, is what is filmed. The views are kept in `NAME_film.json` beside the splat as you go & are there next time. The same film without the window: `./osplat --film NAME_film.json --video OUT.mp4 NAME.ply`.
 
 ## How it is put together
 
@@ -67,7 +81,8 @@ It does nothing a command cannot. Making is `osplat make` as a process of its ow
 | `viewer/app.odin` | fills the view, carries out the actions |
 | `viewer/toolkit.odin` | the one import that says which toolkit, & the calls into it |
 | `viewer/recent.odin` | the splats opened before |
-| `ui/imgui/` | Dear ImGui: `adapter.odin` (input, triangles), `theme.odin` (colours, type, icons), `widgets.odin`, `start.odin`, `work.odin`, `scene.odin`, `palette.odin` (the search), `lib/` (the bindings) |
+| `cpu/film.odin`, `viewer/film.odin`, `viewer/film_out.odin` | the camera's way through the views, the editing & filming of it, & ffmpeg ([how](viewer.md)) |
+| `ui/imgui/` | Dear ImGui: `adapter.odin` (input, triangles), `theme.odin` (colours, type, icons), `widgets.odin`, `start.odin`, `work.odin`, `scene.odin`, `film.odin`, `palette.odin` (the search), `lib/` (the bindings) |
 | `ui/imgui/peak.odin` | the mountain, from [the site](https://github.com/go-dockly/splatterhorn)'s `peak.ts`. What it shows is a `Scenery`, a handful of numbers; to act out something new, add one |
 | `ui/imgui/fonts/` | Marcellus & Figtree (OFL) & the icons in use from Lucide (ISC), built in, with their licences. A new icon has to be added to `Icons.ttf` |
 | `../owgpu/draw/mesh.odin` | a toolkit's triangles, clips & textures over the frame, on our own wgpu |

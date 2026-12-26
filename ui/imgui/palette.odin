@@ -40,6 +40,7 @@ icon_of :: proc(a: ui.Action) -> Icon {
 		case .Remove:   return .Eraser
 		case .Trim:     return .Crop
 		case .Coverage: return .Scan_Eye
+		case .Film:     return .Film
 		case .Save:     return .Download
 		}
 	case ui.Set_Show:
@@ -48,8 +49,19 @@ icon_of :: proc(a: ui.Action) -> Icon {
 		case .Points: return .Circle_Dot
 		case .Mesh:   return .Triangle
 		}
+	case ui.Use_Move:
+		switch ui.Film_Move(q) {
+		case .Circle: return .Orbit
+		case .Rise:   return .Mountain
+		case .Fly_In: return .Arrow_Right
+		case .Wander: return .Waypoints
+		}
 	case ui.Command:
 		#partial switch q {
+		case .Film_Add:                 return .Plus
+		case .Film_Play:                return .Play
+		case .Film_Save:                return .Film
+		case .Film_Undo:                return .Undo
 		case .Choose_Folder:            return .Folder_Open
 		case .Choose_Video:             return .Film
 		case .Choose_Splat:             return .Box
@@ -68,7 +80,7 @@ icon_of :: proc(a: ui.Action) -> Icon {
 		case .Erase_Undo:               return .Undo
 		case .Find_Sky:                 return .Sun
 		}
-	case ui.Setup, ui.Set_Keep, ui.Set_More, ui.Open_Recent, ui.Set_Cut_Heights, ui.Set_Haze, ui.Set_Erase:
+	case ui.Setup, ui.Set_Keep, ui.Set_More, ui.Open_Recent, ui.Set_Cut_Heights, ui.Set_Haze, ui.Set_Erase, ui.Set_Film, ui.Film_Seek, ui.Film_Choose, ui.Film_Retime:
 	}
 	return .Arrow_Right
 }
