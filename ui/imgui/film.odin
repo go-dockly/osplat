@@ -25,6 +25,20 @@ film_scenery :: proc(m: ui.Film_Move) -> Scenery {
 		s.way_at = math.mod(f32(im.GetTime()), 5) / 5
 	case .Rise:   s.way_turn, s.way_from, s.way_to = 1.5, {-0.42, 0.55}, {0.62, 0.66}
 	case .Fly_In: s.way_turn, s.way_from, s.way_to = 1.2, {0.50, 0.98}, {-0.18, 0.40}
+	case .Advance:
+		s.way_from, s.way_to, s.way_ahead, s.way_off, s.way_look = {-0.12, 0}, {-0.12, 0}, 0.95, 0.52, 1
+	case .Hook:      s.way_turn, s.way_from, s.way_to, s.way_dip = 0.9, {-0.05, 0.98}, {0.80, 0.16}, 0.52
+	case .Pull_Back: s.way_turn, s.way_from, s.way_to = -0.5, {-0.18, 0.36}, {0.50, 1.0}
+	case .Spiral:
+		s.way_turn = 3 * math.PI
+		s.way_from, s.way_to = {-0.38, 0.52}, {0.56, 0.78}
+		s.way_at = math.mod(f32(im.GetTime()), 6) / 6
+	case .Fly_Over:
+		s.way_from, s.way_to, s.way_ahead = {0.66, 0}, {0.66, 0}, 0.95
+	case .Slide:
+		s.way_from, s.way_to, s.way_aside = {-0.05, 0.62}, {-0.05, 0.62}, 0.72
+		s.way_turn = 0
+		s.way_off = 0.62 * math.sin(f32(0.55))
 	case .Wander:
 		s.way_turn = math.TAU * 0.92
 		s.way_from, s.way_to = {-0.25, 0.80}, {0.38, 0.52}
@@ -33,9 +47,35 @@ film_scenery :: proc(m: ui.Film_Move) -> Scenery {
 	return s
 }
 
-// What is not in the picture goes dark, & the camera's way lies over it.
+@(private = "file")
+is_gap :: proc(p: [2]f32) -> bool {return p.x != p.x || p.y != p.y || abs(p.x) > 1e5 || abs(p.y) > 1e5}
+
+// How far p is from the piece a to b.
+@(private = "file")
+beside :: proc(p, a, b: [2]f32) -> (far, along: f32) {
+	d := b - a
+	along = clamp(((p.x - a.x) * d.x + (p.y - a.y) * d.y) / max(d.x * d.x + d.y * d.y, 1e-6), 0, 1)
+	q := a + d * along - p
+	return math.sqrt(q.x * q.x + q.y * q.y), along
+}
+
+// What of the way is under the mouse, or held.
+@(private = "file")
+grip: struct {
+	held:  bool,
+	moved: bool,
+	what:  ui.Film_Grip,
+	view:  int,
+	time:  f32,
+	from:  [2]f32,
+}
+
+SMOOTH_H :: 54
+
+// What is not in the picture goes dark, & the camera's way lies over it, to
+// be taken hold of.
 @(private)
-film_frame :: proc(f: ui.Film) {
+film_frame :: proc(f: ^ui.Film, out: ^Actions) {
 	d := im.GetBackgroundDrawList()
 	size := im.GetIO().DisplaySize
 	x, y, w, h := f.frame.x, f.frame.y, f.frame.z, f.frame.w
@@ -45,27 +85,168 @@ film_frame :: proc(f: ui.Film) {
 	im.DrawList_AddRectFilled(d, {0, y}, {x, y + h}, dark)
 	im.DrawList_AddRectFilled(d, {x + w, y}, {size.x, y + h}, dark)
 	im.DrawList_AddRect(d, {x - 1, y - 1}, {x + w + 1, y + h + 1}, col(LILAC, 0.55), 2, 1)
-	if f.playing || f.state != .Editing do return
+	if f.playing || f.state != .Editing {
+		grip = {}
+		return
+	}
+
+	// ---- what the mouse is on: a handle, a view, or the line itself
+	bar := film_smoothing(f, out)
+	m := im.GetMousePos()
+	mouse := [2]f32{m.x, m.y}
+	inside := m.x > x && m.x < x + w && m.y > y && m.y < y + h && !(m.x > bar.x && m.x < bar.x + bar.w && m.y > bar.y && m.y < bar.y + bar.h)
+	over, what, view, at := false, ui.Film_Grip.View, -1, f32(0)
+	if grip.held {
+		over, what, view, at = true, grip.what, grip.view, grip.time
+	} else if inside && !im.IsMouseDown(.Left) && !im.IsMouseDown(.Right) || inside && im.IsMouseClicked(.Left) {
+		best := f32(12)
+		for p, i in f.handles do if !is_gap(p) {
+			if far, _ := beside(mouse, p, p); far < best do best, over, what, view = far, true, .Before if i == 0 else .Behind, f.chosen
+		}
+		if !over do for p, i in f.marks do if !is_gap(p) {
+			if far, _ := beside(mouse, p, p); far < best do best, over, what, view = far, true, .View, i
+		}
+		if !over {
+			best = 8
+			for i in 1 ..< len(f.path) do if !is_gap(f.path[i - 1]) && !is_gap(f.path[i]) {
+				if far, along := beside(mouse, f.path[i - 1], f.path[i]); far < best do best, over, what, at = far, true, .Way, f.length * (f32(i - 1) + along) / f32(len(f.path) - 1)
+			}
+		}
+	}
+	if over {
+		// a window under the mouse: so the drag is ours, & not the camera's
+		R :: 18
+		im.SetNextWindowPos({m.x - R, m.y - R})
+		im.SetNextWindowSize({2 * R, 2 * R})
+		im.PushStyleVarVec2(.WindowPadding, {0, 0})
+		if im.Begin("the way", nil, BAR - {.AlwaysAutoResize} + {.NoBackground, .NoFocusOnAppearing, .NoBringToFrontOnFocus}) {
+			g := hit("grip", {m.x - R, m.y - R, 2 * R, 2 * R})
+			shift := im.IsKeyDown(.LeftShift) || im.IsKeyDown(.RightShift) || im.GetIO().KeyShift
+			switch {
+			case g.held && !grip.held:
+				grip = {true, false, what, view, at, mouse}
+			case g.held:
+				far, _ := beside(mouse, grip.from, grip.from)
+				begin := !grip.moved && far > 4
+				if begin do grip.moved = true
+				if grip.moved do append(out, ui.Film_Pull{grip.what, grip.view, grip.time, mouse, begin})
+			case grip.held:
+				if !grip.moved do #partial switch grip.what {
+				case .View: append(out, ui.Film_Pick{grip.view, shift})
+				case .Way:  append(out, ui.Command.Film_All)
+				}
+				grip = {}
+			}
+			if !g.held do #partial switch what {
+			case .View:
+				p := f.marks[view]
+				if f.chosen >= 0 && f.chosen != view && shift do explain(true, {p.x - 10, p.y - 12, 20, 24}, .Above, fmt.tprintf("From view %d to view %d", min(view, f.chosen) + 1, max(view, f.chosen) + 1), "Click to smooth only this part.", "")
+				else do explain(true, {p.x - 10, p.y - 12, 20, 24}, .Above, fmt.tprintf("View %d", view + 1), "Drag it to change the way. Click it, then another with Shift, to smooth the part between.", "")
+			case .Way: explain(true, {m.x, m.y - 14, 0, 28}, .Above, "The camera's way", "Drag it anywhere to bend it. Click it to smooth all of it.", "")
+			case .Before, .Behind: explain(true, {m.x, m.y - 14, 0, 28}, .Above, "The curve", "Drag to swing the way through this view.", "")
+			}
+		}
+		im.End()
+		im.PopStyleVar()
+	} else {
+		grip = {}
+	}
+
+	// ---- drawn
 	im.DrawList_PushClipRect(d, {x, y}, {x + w, y + h})
 	defer im.DrawList_PopClipRect(d)
-	is_gap :: proc(p: [2]f32) -> bool {return p.x != p.x || p.y != p.y || abs(p.x) > 1e5 || abs(p.y) > 1e5}
+	// where the move under the mouse would go, dashed
+	ON, OFF :: f32(8), f32(6)
+	gone: f32
+	for p, i in f.hint {
+		if i == 0 || is_gap(p) || is_gap(f.hint[i - 1]) do continue
+		q := f.hint[i - 1]
+		long, _ := beside(p, q, q)
+		if long < 0.01 || long > 3000 do continue
+		for along := f32(0); along < long; {
+			phase := math.mod(gone, ON + OFF)
+			step := min((ON if phase < ON else ON + OFF) - phase, long - along) + 0.01
+			if phase < ON {
+				a, b := q + (p - q) * (along / long), q + (p - q) * (min(along + step, long) / long)
+				im.DrawList_AddLine(d, {a.x, a.y}, {b.x, b.y}, col(WHITE, 0.85), 2.2)
+			}
+			along, gone = along + step, gone + step
+		}
+	}
+	n := len(f.path)
+	lit_a, lit_b := n, -1
+	if f.parts[0] >= 0 && f.parts[1] < len(f.times) {
+		lit_a = int(f.times[f.parts[0]] / max(f.length, 1e-3) * f32(n - 1))
+		lit_b = int(math.ceil(f.times[f.parts[1]] / max(f.length, 1e-3) * f32(n - 1)))
+	}
+	on_way := over && what == .Way
+	faint := f32(0.35 if len(f.hint) > 0 else 1)
 	for pass in 0 ..< 2 {
 		for p, i in f.path {
 			if i == 0 || is_gap(p) || is_gap(f.path[i - 1]) do continue
 			q := f.path[i - 1]
-			im.DrawList_AddLine(d, {q.x, q.y}, {p.x, p.y}, col(NIGHT, 0.7) if pass == 0 else col(APRICOT, 0.95), 4.5 if pass == 0 else 2)
+			lit := i > lit_a && i <= lit_b
+			thick := f32(3.2 if lit || on_way else 2)
+			im.DrawList_AddLine(d, {q.x, q.y}, {p.x, p.y}, col(NIGHT, 0.7 * faint) if pass == 0 else col(CORAL if lit else APRICOT, 0.95 * faint), thick + 2.5 if pass == 0 else thick)
 		}
+	}
+	for p, i in f.handles do if !is_gap(p) && f.chosen >= 0 && f.chosen < len(f.marks) && !is_gap(f.marks[f.chosen]) {
+		c := f.marks[f.chosen]
+		held := over && (what == .Before && i == 0 || what == .Behind && i == 1)
+		im.DrawList_AddLine(d, {c.x, c.y}, {p.x, p.y}, col(WHITE, 0.8), 1.5)
+		im.DrawList_AddCircleFilled(d, {p.x, p.y}, 7.5 if held else 6, col(NIGHT, 0.9))
+		im.DrawList_AddCircleFilled(d, {p.x, p.y}, 6 if held else 4.5, col(WHITE))
 	}
 	for p, i in f.marks {
 		if is_gap(p) do continue
 		c := im.Vec2{p.x, p.y}
-		chosen := i == f.chosen
-		im.DrawList_AddCircleFilled(d, c, 10, col(NIGHT, 0.85))
-		im.DrawList_AddCircleFilled(d, c, 8.5, col(CORAL if chosen else VIOLET))
-		n := fmt.tprint(i + 1)
-		m := measure(n, strong, 12)
-		im.DrawList_AddTextFontPtr(d, strong, 12, {math.round(c.x - m.x / 2), math.round(c.y - m.y / 2)}, col(INDIGO if chosen else WHITE), cstring(raw_data(n)), cstring(raw_data(n)[len(n):]))
+		chosen := i == f.chosen || i == f.parts[0] || i == f.parts[1]
+		r := f32(10 if over && what == .View && view == i else 8.5)
+		im.DrawList_AddCircleFilled(d, c, r + 1.5, col(NIGHT, 0.85 * faint))
+		im.DrawList_AddCircleFilled(d, c, r, col(CORAL if chosen else VIOLET, faint))
+		s := fmt.tprint(i + 1)
+		t := measure(s, strong, 12)
+		im.DrawList_AddTextFontPtr(d, strong, 12, {math.round(c.x - t.x / 2), math.round(c.y - t.y / 2)}, col(INDIGO if chosen else WHITE, faint), cstring(raw_data(s)), cstring(raw_data(s)[len(s):]))
 	}
+}
+
+// What can be done with the part of the way that is taken hold of, at the foot
+// of the picture. Where it is; nothing: {}.
+@(private = "file")
+film_smoothing :: proc(f: ^ui.Film, out: ^Actions) -> (r: Rect) {
+	if !f.picked || len(f.times) < 3 do return
+	part := f.parts[0] >= 0
+	W := f32(560)
+	r = {f.frame.x + (f.frame.z - W) / 2, f.frame.y + f.frame.w - SMOOTH_H - 10, W, SMOOTH_H}
+	if pane("smoothing", {r.x, r.y}, {r.w, r.h}, 0) {
+		if part {
+			whole := f.parts[0] == 0 && f.parts[1] == len(f.times) - 1
+			name := "The whole way" if whole else fmt.tprintf("Views %d to %d", f.parts[0] + 1, f.parts[1] + 1)
+			text(r.x + 18, r.y + 9, name, strong, 15.5)
+			few := f.parts[1] - f.parts[0] < 2
+			text(r.x + 18, r.y + 28, "Already one curve" if few else "Smooth as one curve", body, 14, LILAC)
+			im.BeginDisabled(few)
+			v := f.smooth
+			b := Rect{r.x + 160, r.y + 14, 176, 26}
+			changed, h := slider("smooth", b, &v, 0, 1)
+			if changed do append(out, ui.Film_Smooth(v))
+			explain(h.over && !few, {b.x, r.y, b.w, r.h}, .Above, fmt.tprintf("Smooth by %.0f%%", 100 * v), "To the right the views settle on one curve, the nearest to where you put them. The ends stay.", "")
+			b = {r.x + 346, r.y + 9, 122, 36}
+			if button("even", b, "Even pace", .Plain, .Clock) do append(out, ui.Command.Film_Even)
+			explain_feature(im.IsItemHovered(), b, .Above, ui.Command.Film_Even, false)
+			im.EndDisabled()
+		} else {
+			text(r.x + 18, r.y + 9, fmt.tprintf("View %d", f.chosen + 1), strong, 15.5)
+			text(r.x + 18, r.y + 28, "Shift and click another: only the part between", body, 14, LILAC)
+			b := Rect{r.x + 322, r.y + 9, 148, 36}
+			if button("all", b, "The whole way", .Plain, .Waypoints) do append(out, ui.Command.Film_All)
+			explain_feature(im.IsItemHovered(), b, .Above, ui.Command.Film_All, false)
+		}
+		c := Rect{r.x + r.w - 82, r.y + 9, 68, 36}
+		if button("done", c, "Done", .Go) do append(out, ui.Command.Film_Let_Go)
+	}
+	im.End()
+	return
 }
 
 // ---- the card
@@ -73,30 +254,28 @@ film_frame :: proc(f: ui.Film) {
 @(private)
 film_card :: proc(s: ^ui.Scene, out: ^Actions, f: ^Flow) {
 	film := &s.film
-	names := [ui.Film_Move]string{.Circle = "Circle", .Rise = "Rise", .Fly_In = "Fly in", .Wander = "Wander"}
-	about := [ui.Film_Move]string{.Circle = "Once round what you look at", .Rise = "From low and near up to over it all", .Fly_In = "From afar and high to close by", .Wander = "Round the place like a drone"}
-	a := row(f, 76, 14)
-	for name, m in names {
-		r := split(a, len(names), int(m), 6)
-		h := hit(name, r)
-		fill(r, mix(NIGHT, RAISED, h.warm), 12)
-		// the one under the mouse moves, the others wait
-		p := film_scenery(m)
-		if !h.over do p.way_at = 0.35
-		peak({r.x - 4, r.y + 4, r.w + 8, r.h - 24}, p)
-		t := measure(name, body, 13.5)
-		text(r.x + (r.w - t.x) / 2, r.y + r.h - 20, name, body, 13.5, mix(LILAC, WHITE, h.warm))
-		if h.clicked do append(out, ui.Use_Move(m))
-		explain_feature(h.over, {f.x, r.y, f.w, r.h}, .Left, ui.Use_Move(m), false, film_scenery(m), "" if len(film.times) == 0 else fmt.tprintf("%s. It takes the place of the views you have; undo brings them back.", about[m]))
+	n := len(film.times)
+	// what a move does with the film that is there
+	if n > 0 {
+		here := fmt.tprintf("From view %d", film.from + 1) if film.from >= 0 else "From here"
+		r := row(f, 34, 10)
+		k, over := choice("from", r, {"New film", here}, 1 if film.from >= 0 else 0)
+		if k == 0 do append(out, ui.Command.Film_New)
+		if k == 1 do append(out, ui.Command.Film_From)
+		if over >= 0 do explain(true, {f.x, r.y, f.w, r.h}, .Left, "A new film" if over == 0 else "Go on from there", "A move takes the place of the film you have. Undo brings it back." if over == 0 else "A move starts just where that view is, and takes the place of what came after it. Choose the view on the timeline or in the picture.", "")
 	}
+	moves(film, out, f)
 	p := film.style
 	changed := false
+	// the two of them side by side
+	left, right := Flow{f.x, f.y, f.w / 2 - 9}, Flow{f.x + f.w / 2 + 9, f.y, f.w / 2 - 9}
 	im.BeginDisabled(len(film.times) < 2)
-	c, o := measured(f, "length", "Length", fmt.tprintf("%.1f s", p.length), &p.length, ui.FILM_MIN_LENGTH, max(ui.FILM_MAX_LENGTH, film.length), 1.8)
+	c, o := measured(&left, "length", "Length", fmt.tprintf("%.1f s", p.length), &p.length, ui.FILM_MIN_LENGTH, max(ui.FILM_MAX_LENGTH, film.length), 1.8)
 	changed |= c
 	im.EndDisabled()
-	c, o = measured(f, "lens", "Lens", fmt.tprintf("%.0f degrees", p.fov), &p.fov, 15, 90)
+	c, o = measured(&right, "lens", "Lens", fmt.tprintf("%.0f°", p.fov), &p.fov, 15, 90)
 	changed |= c
+	f.y = left.y
 	explain(o.over, {f.x, f.y - 50, f.w, 40}, .Left, "Lens", "How much fits in. To the left like a tele lens, calm and flat; to the right wide, and faster to look at.", "")
 	k, over := choice("shape", row(f, 36), {"Wide 16:9", "Tall 9:16", "Square"}, int(p.shape))
 	if k >= 0 do p.shape, changed = ui.Film_Shape(k), true
@@ -114,6 +293,68 @@ film_card :: proc(s: ^ui.Scene, out: ^Actions, f: ^Flow) {
 	if button("save", r, "Save the film", .Go, .Film) do append(out, ui.Command.Film_Save)
 	explain(im.IsItemHovered(), r, .Left, "Save the film", fmt.tprintf("%d x %d, %d frames a second, as an .mp4 beside the splat. What you hid or removed is not in it.", film.size.x, film.size.y, film.fps), "")
 	im.EndDisabled()
+}
+
+// The moves, in a strip of their own that slides: more than fit, & the card
+// stays where it is.
+@(private = "file")
+strip_at: struct {
+	x, to:   f32,
+	from:    f32, // where the mouse took hold of it
+	was:     f32,
+	dragged: bool,
+}
+
+@(private = "file")
+moves :: proc(film: ^ui.Film, out: ^Actions, f: ^Flow) {
+	names := [ui.Film_Move]string{
+		.Circle = "Circle", .Rise = "Rise", .Fly_In = "Fly in", .Advance = "Advance", .Hook = "Hook", .Pull_Back = "Pull back", .Spiral = "Spiral", .Fly_Over = "Fly over", .Slide = "Slide", .Wander = "Wander",
+	}
+	W, GAP :: f32(56), f32(6) // a bit of the fifth shows that there are more
+	a := row(f, 76, 2)
+	all := f32(len(names)) * (W + GAP) - GAP
+	most := all - a.w
+	io := im.GetIO()
+	s := &strip_at
+	inside := im.IsWindowHovered() && im.IsMouseHoveringRect({a.x, a.y}, {a.x + a.w, a.y + a.h + 18}, false)
+	if inside do s.to -= 40 * (io.MouseWheelH if abs(io.MouseWheelH) > abs(io.MouseWheel) else io.MouseWheel)
+	s.to = clamp(s.to, 0, most)
+	if d := s.to - s.x; abs(d) > 0.5 {
+		s.x += d * (1 - math.exp(-16 * io.DeltaTime))
+		moving = true
+	} else {
+		s.x = s.to
+	}
+	im.PushClipRect({a.x, a.y}, {a.x + a.w, a.y + a.h}, true)
+	for name, m in names {
+		r := Rect{a.x + f32(m) * (W + GAP) - s.x, a.y, W, a.h}
+		if r.x + r.w < a.x || r.x > a.x + a.w do continue
+		h := hit(name, r)
+		if im.IsItemActivated() do s.from, s.was, s.dragged = im.GetMousePos().x, s.x, false
+		if h.held {
+			d := im.GetMousePos().x - s.from
+			s.dragged ||= abs(d) > 4
+			if s.dragged do s.x, s.to = clamp(s.was - d, 0, most), clamp(s.was - d, 0, most)
+		}
+		fill(r, mix(NIGHT, RAISED, h.warm), 12)
+		// the one under the mouse moves, the others wait
+		p := film_scenery(m)
+		if !h.over do p.way_at = 0.35
+		peak({r.x - 4, r.y + 4, r.w + 8, r.h - 24}, p)
+		t := measure(name, body, 13)
+		text(r.x + (r.w - t.x) / 2, r.y + r.h - 20, name, body, 13, mix(LILAC, WHITE, h.warm))
+		if h.clicked && !s.dragged do append(out, ui.Use_Move(m))
+		else if h.over && !h.held do append(out, ui.Film_Hint(m))
+		explain_feature(h.over && r.x > a.x - W / 2, {f.x, r.y, f.w, r.h}, .Left, ui.Use_Move(m), false, film_scenery(m))
+	}
+	im.PopClipRect()
+	// where in the strip this is, & a way along it for a mouse without a wheel
+	b := row(f, 16, 8)
+	thumb := max(a.w * a.w / all, 30)
+	h := hit("strip", b)
+	if h.held do s.to = clamp((im.GetMousePos().x - b.x - thumb / 2) / (b.w - thumb), 0, 1) * most
+	fill({b.x, b.y + 6, b.w, 4}, NIGHT, 2)
+	fill({b.x + (b.w - thumb) * s.x / most, b.y + 6 - h.warm, thumb, 4 + 2 * h.warm}, mix(VIOLET, LILAC, h.warm), 3)
 }
 
 // ---- the bar under the picture
@@ -179,6 +420,12 @@ seconds :: proc(f: ^ui.Film) -> string {
 
 @(private = "file")
 running :: proc(film: ^ui.Film, out: ^Actions, r: Rect) {
+	if film.flying {
+		play_button(film, out, r.x + 36, r.y + r.h / 2, 21)
+		text(r.x + 72, r.y + 12, fmt.tprintf("Straight on, %.1f s", film.at), strong, 17)
+		text(r.x + 72, r.y + 35, fit("Drag to steer, the wheel for its speed. Pause where the next move is to begin.", body, 15, r.w - 90), body, 15, LILAC)
+		return
+	}
 	play_button(film, out, r.x + 36, r.y + r.h / 2, 21)
 	s := seconds(film)
 	m := measure(fmt.tprintf("%.1f of %.1f s", film.length, film.length), strong, 16)
@@ -289,9 +536,12 @@ timeline :: proc(v: ^ui.View, film: ^ui.Film, out: ^Actions, r: Rect) {
 				im.SetMouseCursor(.ResizeEW)
 			}
 		}
-		if h.clicked && !drag.moved do append(out, ui.Film_Choose(i))
+		if h.clicked && !drag.moved {
+			if im.GetIO().KeyShift && film.chosen >= 0 do append(out, ui.Film_Pick{i, true})
+			else do append(out, ui.Film_Choose(i))
+		}
 		d := im.GetWindowDrawList()
-		lit := i == film.chosen
+		lit := i == film.chosen || i == film.parts[0] || i == film.parts[1]
 		if t := film.pictures; strip.texture != 0 && i < t.count {
 			across, down := f32(t.cols), f32((t.count + t.cols - 1) / t.cols)
 			u, y := f32(i % t.cols) / across, f32(i / t.cols) / down
@@ -306,7 +556,7 @@ timeline :: proc(v: ^ui.View, film: ^ui.Film, out: ^Actions, r: Rect) {
 		s = fmt.tprint(i + 1)
 		m = measure(s, strong, 12)
 		text(c.x + 11 - m.x / 2, c.y + 11 - m.y / 2, s, strong, 12, INDIGO if lit else WHITE)
-		explain(h.over && !drag.on, c, .Above, fmt.tprintf("View %d", i + 1), fmt.tprintf("At %.1f s. Click to go there%s", film.times[i], "." if i == 0 else ", drag to change when."), "")
+		explain(h.over && !drag.on, c, .Above, fmt.tprintf("View %d", i + 1), fmt.tprintf("At %.1f s. Click to go there%s", film.times[i], "." if i == 0 else ", drag to change when. A move then goes on from here."), "")
 	}
 	if released do drag = {}
 

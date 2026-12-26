@@ -261,6 +261,12 @@ app_panels :: proc() -> bool {
 	return app.on && !app.hidden
 }
 
+// Cmd or Ctrl is held: the mouse has the camera, whatever tool is in hand.
+app_tilting :: proc(window: glfw.WindowHandle) -> bool {
+	for k in ([]i32{glfw.KEY_LEFT_SUPER, glfw.KEY_RIGHT_SUPER, glfw.KEY_LEFT_CONTROL, glfw.KEY_RIGHT_CONTROL}) do if glfw.GetKey(window, k) == glfw.PRESS do return true
+	return false
+}
+
 app_has_mouse :: proc() -> bool {
 	return app.on && !app.hidden && toolkit_wants_mouse()
 }
@@ -289,7 +295,10 @@ app_update :: proc(window: glfw.WindowHandle, camera: Camera_Kind, cam: ^cpu.Orb
 		fm.said = ""
 	}
 	fm.on = app.tool == .Film
-	if !fm.on do fm.playing = false
+	if !fm.on {
+		film_run_end(fm)
+		fm.playing = false
+	}
 	if fm.on && fm.kept {
 		// a film from another day shows itself
 		film_choose_view(fm, 0, cam^)
@@ -336,6 +345,14 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, cam
 		if len(fm.views) > 0 do cam^ = film_seek(fm, f32(v))
 	case ui.Film_Choose:
 		film_choose_view(fm, int(v), cam^)
+	case ui.Film_Hint:
+		fm.hint = cpu.Film_Move(v)
+	case ui.Film_Pick:
+		film_pick(fm, v.view, v.to)
+	case ui.Film_Pull:
+		film_pull(fm, v)
+	case ui.Film_Smooth:
+		film_smooth_by(fm, f32(v))
 	case ui.Film_Retime:
 		film_retime_view(fm, v.view, v.time)
 	case ui.Set_Film:
@@ -443,6 +460,11 @@ app_do :: proc(a: ui.Action, window: glfw.WindowHandle, camera: Camera_Kind, cam
 		case .Film_Replace: film_replace_view(fm, cam^)
 		case .Film_Remove:  film_remove_view(fm)
 		case .Film_Undo:    film_undo(fm)
+		case .Film_New:     film_new(fm)
+		case .Film_From:    film_from_here(fm)
+		case .Film_All:     film_pick_all(fm)
+		case .Film_Let_Go:  film_let_go(fm)
+		case .Film_Even:    film_even_out(fm)
 		case .Film_Play:    film_play(fm)
 		case .Film_Save:    film_start(fm, film_free_name(app.source))
 		case .Film_Stop:    film_stop(fm)
@@ -789,7 +811,7 @@ app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene:
 		v.scene = {
 			name = filepath.base(opts.path if opts.path != "" else opts.mesh), splats = int(vw.splats.count) - er.deleted, touring = touring,
 			triangles = int(vw.mesh.tris), fps = app.fps, tool = app.tool, show = app.show, keep = app.keep,
-			has_colour = vw.project.sh_degree > 0, colour = vw.project.sh_on, above = camera == .Game, grid = input.grid,
+			has_colour = vw.project.sh_degree > 0, colour = vw.project.sh_on, above = camera == .Game, grid = input.grid, grid_step = vw.grid_step,
 			haze = app.haze, savable = ed.applied.kind != .None || app.haze.hidden || er.deleted > 0 || app.keep < 1,
 			erase = {
 				on = er.on, possible = er.cloud != nil, sky = len(er.floating) > 0, photos = opts.photos != "" && !opts.sky_looked, selected = er.selected, deleted = er.deleted, undo = len(er.undo) > 0,
@@ -818,7 +840,7 @@ app_frame :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, scene:
 		case .Hand:  app_point(window, .Hand)
 		case .Text:  app_point(window, .Text)
 		}
-	case er.on || spotter.on || ed.selecting: app_point(window, .Cross)
+	case er.on || spotter.on || ed.selecting && !app_tilting(window): app_point(window, .Cross)
 	case:                                     app_point(window, .Arrow)
 	}
 }

@@ -134,6 +134,13 @@ Film :: struct {
 	marks:    [][2]f32, // & the views on it
 	state:    Film_State,
 	done, total: int,   // frames written
+	from:     int,      // the view a move goes on from; -1: it makes a new film
+	flying:   bool,     // straight on, steered with the mouse, until it is paused
+	parts:    [2]int,   // the views between which the way is smoothed; -1: none
+	picked:   bool,     // the chosen view was taken in the picture, not flown to
+	smooth:   f32,      // how far, 0 to 1
+	handles:  [2][2]f32, // of the chosen view's curve, before & behind it; NaN: none
+	hint:     [][2]f32, // the way a move under the mouse would take
 	left:     f64,      // seconds; below 0: not known
 	name:     string,   // the video written, or being written
 }
@@ -155,7 +162,21 @@ Film_Move :: enum {
 	Circle,
 	Rise,
 	Fly_In,
+	Advance,
+	Hook,
+	Pull_Back,
+	Spiral,
+	Fly_Over,
+	Slide,
 	Wander,
+}
+
+// What of the camera's way the mouse has hold of.
+Film_Grip :: enum {
+	View,
+	Way,    // anywhere on the line: a view is made there
+	Before, // the handles of the chosen view's curve
+	Behind,
 }
 
 FILM_MIN_LENGTH :: 2
@@ -179,6 +200,7 @@ Scene :: struct {
 	colour:     bool, // and it is drawn
 	above:      bool, // the camera from above (the game camera), where cuts are drawn
 	grid:       bool,
+	grid_step:  f32,  // metres from line to line
 	haze:       Haze,
 	cut:        Cut,
 	erase:      Erase,
@@ -279,6 +301,11 @@ Command :: enum {
 	Film_Replace, // the chosen view by it
 	Film_Remove,  // the chosen view
 	Film_Undo,
+	Film_New,     // moves start a film of their own again
+	Film_From,    // or go on from here: a view at the playhead, unless one is chosen
+	Film_All,     // all of the way is taken hold of, to smooth it
+	Film_Let_Go,
+	Film_Even,    // one pace all along it
 	Film_Play,    // or pause
 	Film_Save,    // write the video
 	Film_Stop,    // stop writing it
@@ -312,6 +339,19 @@ Film_Retime :: struct {
 	view: int,
 	time: f32,
 }
+Film_Hint :: distinct Film_Move // the mouse is on it, this frame
+Film_Pick :: struct { // in the picture: the camera stays where it is
+	view: int,
+	to:   bool, // all from the one chosen to this
+}
+Film_Pull :: struct { // the way dragged
+	grip:  Film_Grip,
+	view:  int,
+	time:  f32,    // .Way: where on it
+	at:    [2]f32, // the mouse
+	begin: bool,
+}
+Film_Smooth :: distinct f32
 Set_Film :: struct {
 	length: f32, // seconds
 	fov:    f32, // degrees over the short side
@@ -326,6 +366,10 @@ Action :: union {
 	Film_Seek,
 	Film_Choose,
 	Film_Retime,
+	Film_Hint,
+	Film_Pick,
+	Film_Pull,
+	Film_Smooth,
 	Set_Film,
 	Command,
 	Setup,

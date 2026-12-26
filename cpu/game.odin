@@ -140,6 +140,11 @@ game_drag_turn :: proc(c: ^Game, dx: f32) {
 	game_turn(c, -dx * GAME_DEG_PER_PX)
 }
 
+// & the interface's up & down: from the side to straight down. sandtable has none.
+game_drag_tilt :: proc(c: ^Game, dy: f32) {
+	c.elevation = clamp(c.elevation + dy * GAME_DEG_PER_PX, 3, 88)
+}
+
 // Wheel: y zooms, x (a sideways two-finger swipe) turns.
 game_wheel :: proc(c: ^Game, wheel_x, wheel_y: f32) {
 	if wheel_y != 0 do c.view_height = clamp(c.view_height * (1 - wheel_y * GAME_ZOOM_STEP), c.min_height, c.max_height)

@@ -59,6 +59,10 @@ struct Params {
 	below: f32,       // nothing over this y, if capped
 	capped: u32,
 	marked: u32,      // 1: some splat is selected or deleted by hand
+	cut_ghost: u32,   // 1: what is outside the cut is shown faintly, not dropped
+	lod: f32,         // splats narrower than this (one sigma, pixels) are thinned out; 0: none
+	_a: u32,
+	_b: u32,
 }
 
 struct Projected {
@@ -163,15 +167,27 @@ fn cut_measure(p: vec2<f32>) -> f32 {
 	return sqrt(dot(q, q));
 }
 
-fn project_one(s: Splat, mark: u32, cull_screen: bool) -> Result {
+fn ghost(rgba: u32) -> u32 {
+	let c = unpack4x8unorm(rgba);
+	let grey = dot(c.rgb, vec3<f32>(0.3, 0.5, 0.2));
+	return pack4x8unorm(vec4<f32>(mix(vec3<f32>(grey), vec3<f32>(0.45, 0.38, 0.95), 0.55) * 0.6, c.a * 0.4));
+}
+
+// A number of splat i's own in 0 to 1: neighbours in the file get ones far apart.
+fn dice(i: u32) -> f32 {
+	return f32((i * 2654435769u) >> 8u) / 16777216.0;
+}
+
+fn project_one(i: u32, s: Splat, mark: u32, cull_screen: bool) -> Result {
 	var r: Result;
 	r.visible = false;
 	if ((mark & 2u) != 0u) { return r; }
 	var rgba = s.rgba;
 	if ((mark & 1u) != 0u) { rgba = lit(rgba); }
+	var outside = false;
 	if (P.cut_kind != 0u) {
-		if (cut_measure(vec2<f32>(s.pos[0], s.pos[2])) > 1.0) { return r; }
-		if (P.cut_heights != 0u && (s.pos[1] < P.cut_y.x || s.pos[1] > P.cut_y.y)) { return r; }
+		outside = cut_measure(vec2<f32>(s.pos[0], s.pos[2])) > 1.0 || (P.cut_heights != 0u && (s.pos[1] < P.cut_y.x || s.pos[1] > P.cut_y.y));
+		if (outside && P.cut_ghost == 0u) { return r; }
 	}
 	if (P.capped != 0u && s.pos[1] > P.below) { return r; }
 	if (P.min_opacity > 0.0 && f32(s.rgba >> 24u) / 255.0 < P.min_opacity) { return r; }
@@ -204,13 +220,15 @@ fn project_one(s: Splat, mark: u32, cull_screen: bool) -> Result {
 		let u3 = vec3<f32>(P.cut_u.x, 0.0, P.cut_u.y);
 		let v3 = vec3<f32>(P.cut_v.x, 0.0, P.cut_v.y);
 		let e = k * vec3<f32>(sqrt(max(dot(u3, Sigma * u3), 0.0)), sqrt(max(dot(v3, Sigma * v3), 0.0)), sqrt(max(Sigma[1][1], 0.0)));
-		if (P.cut_heights != 0u && (s.pos[1] - e.z < P.cut_y.x || s.pos[1] + e.z > P.cut_y.y)) { return r; }
+		if (P.cut_heights != 0u && (s.pos[1] - e.z < P.cut_y.x || s.pos[1] + e.z > P.cut_y.y)) { outside = true; }
 		let d = vec2<f32>(s.pos[0], s.pos[2]) - P.cut_centre;
 		let q = (abs(vec2<f32>(dot(d, P.cut_u), dot(d, P.cut_v))) + e.xy) / max(P.cut_half, vec2<f32>(1e-6));
 		var m = max(q.x, q.y);
 		if (P.cut_kind == 2u) { m = length(q); }
-		if (m > 1.0) { return r; }
+		if (m > 1.0) { outside = true; }
+		if (outside && P.cut_ghost == 0u) { return r; }
 	}
+	if (outside) { rgba = ghost(rgba); }
 	let W = mat3x3<f32>(P.view[0].xyz, P.view[1].xyz, P.view[2].xyz);
 	let Sv = W * Sigma * transpose(W);
 
@@ -235,8 +253,21 @@ fn project_one(s: Splat, mark: u32, cull_screen: bool) -> Result {
 	let r1c1 = J11*e + J12*h;
 	let r1c2 = J11*f + J12*k;
 	var c00 = r0c0*J00 + r0c2*J02;
-	let c01 = r0c1*J11 + r0c2*J12;
+	var c01 = r0c1*J11 + r0c2*J12;
 	var c11 = r1c1*J11 + r1c2*J12;
+	if (P.lod > 0.0) {
+		// Many splats in one pixel: some of them, larger by as much, cover it
+		// as well as all (Cook et al. 2007, stochastic simplification). Only
+		// those narrow all round, so that wires & edges stay; which ones is
+		// their own number's doing, so nothing flickers from frame to frame.
+		let mid = 0.5 * (c00 + c11);
+		let widest = mid + sqrt(max(0.0, mid*mid - (c00*c11 - c01*c01)));
+		let share = max(widest / (P.lod * P.lod), 0.02);
+		if (share < 1.0) {
+			if (dice(i) > share) { return r; }
+			c00 /= share; c01 /= share; c11 /= share;
+		}
+	}
 	c00 += 0.3;
 	c11 += 0.3;
 	var det = c00*c11 - c01*c01;
@@ -296,7 +327,7 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 	let i = gid.x + gid.y * nwg.x * WG;
 	if (i >= P.count) { return; }
 	let mark = mark_of(i);
-	let r = project_one(splats[i], mark, true);
+	let r = project_one(i, splats[i], mark, true);
 	if (!r.visible) { return; }
 
 	let slot = atomicAdd(&args.instance_count, 1u);
@@ -333,7 +364,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
 	let j = gid.x + gid.y * nwg.x * WG;
 	if (j >= atomicLoad(&args.instance_count)) { return; }
 	let mark = mark_of(src[j]);
-	let r = project_one(splats[src[j]], mark, false);
+	let r = project_one(src[j], splats[src[j]], mark, false);
 	if (r.visible) {
 		projected[j] = r.p;
 		if (P.sh_degree != 0u && mark == 0u) { projected[j].rgba = seen(src[j], r.p.rgba); }
@@ -368,8 +399,11 @@ Project_Params :: struct {
 	below:         f32,
 	capped:        u32,
 	marked:        u32,
+	cut_ghost:     u32,
+	lod:           f32,
+	_a, _b:        u32,
 }
-#assert(size_of(Project_Params) == 240)
+#assert(size_of(Project_Params) == 256)
 
 PROJECT_WG :: 256
 
@@ -495,6 +529,8 @@ project_set_camera :: proc(g: ^gpu.Device, p: ^Project, cam: cpu.Project_Camera,
 		below     = cam.clean.below,
 		capped    = u32(cam.clean.capped),
 		marked    = u32(p.marked),
+		cut_ghost = u32(cam.ghost),
+		lod       = cam.lod,
 	}
 	params.cut_u, params.cut_v = cpu.cut_axes(cam.cut.angle)
 	wgpu.QueueWriteBuffer(g.queue, p.params, 0, &params, size_of(params))

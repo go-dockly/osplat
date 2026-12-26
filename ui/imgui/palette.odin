@@ -55,11 +55,19 @@ icon_of :: proc(a: ui.Action) -> Icon {
 		case .Rise:   return .Mountain
 		case .Fly_In: return .Arrow_Right
 		case .Wander: return .Waypoints
+		case .Advance: return .Arrow_Right
+		case .Hook:   return .Undo
+		case .Pull_Back: return .Focus
+		case .Spiral: return .Orbit
+		case .Fly_Over: return .Map
+		case .Slide:  return .Arrow_Right
 		}
 	case ui.Command:
 		#partial switch q {
 		case .Film_Add:                 return .Plus
 		case .Film_Play:                return .Play
+		case .Film_All:                 return .Waypoints
+		case .Film_From:                return .Waypoints
 		case .Film_Save:                return .Film
 		case .Film_Undo:                return .Undo
 		case .Choose_Folder:            return .Folder_Open
@@ -80,7 +88,7 @@ icon_of :: proc(a: ui.Action) -> Icon {
 		case .Erase_Undo:               return .Undo
 		case .Find_Sky:                 return .Sun
 		}
-	case ui.Setup, ui.Set_Keep, ui.Set_More, ui.Open_Recent, ui.Set_Cut_Heights, ui.Set_Haze, ui.Set_Erase, ui.Set_Film, ui.Film_Seek, ui.Film_Choose, ui.Film_Retime:
+	case ui.Setup, ui.Set_Keep, ui.Set_More, ui.Open_Recent, ui.Set_Cut_Heights, ui.Set_Haze, ui.Set_Erase, ui.Set_Film, ui.Film_Seek, ui.Film_Choose, ui.Film_Retime, ui.Film_Hint, ui.Film_Pick, ui.Film_Pull, ui.Film_Smooth:
 	}
 	return .Arrow_Right
 }

@@ -66,6 +66,8 @@ It writes `OUT.ply` (full colour), `OUT.glb` (opaque triangles, for any engine),
 | `X` | saves what is left to `NAME_cut` |
 | `Esc`, `Q` | quit; with the interface `Esc` only goes back a step |
 
+With the interface: `Cmd` or `Ctrl` & left drag tilts & turns the view from above while a cut is drawn.
+
 Orbit cam turns with left drag, moves along with right drag (or `Shift` & left) & zooms with wheel. The game cam: a left drag turns, a right drag pans, the wheel zooms, the arrows turn 90°.
 
 **Click to remove** (`E`, orbit cam only; a drag still turns it):

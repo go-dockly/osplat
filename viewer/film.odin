@@ -14,6 +14,7 @@ import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:time"
 
@@ -37,6 +38,7 @@ Edit :: enum {
 	Views,
 	Time,  // a drag: one step back for all of it
 	Style, // likewise
+	Smooth,
 }
 
 @(private = "file")
@@ -44,6 +46,7 @@ Before :: struct {
 	views: []cpu.Film_View,
 	style: cpu.Film_Style,
 	at:    f32,
+	chosen, join: int,
 }
 
 // What a picture of a view shows, beside the view.
@@ -80,6 +83,19 @@ Film_Maker :: struct {
 	glide:   f32,    // to it, 0 to 1
 	from:    cpu.Orbit,
 	wide:    f32,    // the frame in the window: 0 with room for the card, 1 large
+	join:    int,    // the view a move goes on from; -1: it makes a new film
+	run:     cpu.Film_Ahead, // straight on, steered, until it is paused
+
+	// the way taken hold of in the picture
+	picked: bool,             // the chosen view was
+	parts:  [2]int,           // the views it is smoothed between; -1: none
+	rough:  []cpu.Film_View,  // the film before it was smoothed; nil: it is not being
+	smooth: f32,
+	grip:   ui.Film_Grip,     // what is dragged
+	held:   int,              // the view it belongs to
+	pcam:   cpu.Project_Camera, // of the last frame, & its window, points
+	win:    [2]f32,
+	hint:   Maybe(cpu.Film_Move), // a move the mouse is on
 
 	steps:     [dynamic]Before, // to undo
 	last:      Edit,
@@ -104,11 +120,13 @@ Film_Maker :: struct {
 
 	path:  [][2]f32, // the camera's way in the window, points; NaN: a gap. This frame's
 	marks: [][2]f32, // the views on it
+	ghost: [][2]f32, // the way of `hint`
+	handles: [2][2]f32, // of the view picked
 }
 
 film_init :: proc(opts: Options, extent: f32, tour: cpu.Tour, cam: cpu.Orbit) -> (fm: Film_Maker, ok: bool) {
 	fm.style = cpu.film_style()
-	fm.chosen, fm.glide = -1, 1
+	fm.chosen, fm.glide, fm.join, fm.parts = -1, 1, -1, -1
 	source := opts.path if opts.path != "" else opts.mesh
 	if source != "" do fm.file = fmt.aprintf("%s_film.json", film_stem(source))
 	if opts.film != "" {
@@ -165,6 +183,7 @@ film_destroy :: proc(fm: ^Film_Maker) {
 	delete(fm.pictures)
 	delete(fm.tiles.pixels)
 	delete(fm.views)
+	delete(fm.rough)
 	delete(fm.file)
 	delete(fm.name)
 	delete(fm.said)
@@ -209,6 +228,7 @@ film_keep :: proc(fm: ^Film_Maker, now := false) {
 
 @(private = "file")
 film_remember :: proc(fm: ^Film_Maker, e: Edit) {
+	if e != .Smooth do film_let_rough_go(fm)
 	go_on := e == fm.last && e != .Views && time.tick_since(fm.last_edit) < 700 * time.Millisecond
 	fm.last, fm.last_edit, fm.unsaved = e, time.tick_now(), true
 	if go_on do return
@@ -216,30 +236,201 @@ film_remember :: proc(fm: ^Film_Maker, e: Edit) {
 		delete(fm.steps[0].views)
 		ordered_remove(&fm.steps, 0)
 	}
-	b := Before{make([]cpu.Film_View, len(fm.views)), fm.style, fm.at}
+	b := Before{make([]cpu.Film_View, len(fm.views)), fm.style, fm.at, fm.chosen, fm.join}
 	copy(b.views, fm.views[:])
 	append(&fm.steps, b)
 }
 
 film_undo :: proc(fm: ^Film_Maker) {
+	film_run_end(fm)
 	b, ok := pop_safe(&fm.steps)
 	if !ok do return
 	clear(&fm.views)
 	append(&fm.views, ..b.views)
 	delete(b.views)
 	fm.style, fm.at = b.style, b.at
-	fm.chosen, fm.playing, fm.last = -1, false, .None
+	fm.chosen, fm.playing, fm.last, fm.join, fm.parts, fm.picked = b.chosen, false, .None, b.join, -1, false
+	fm.glide = 1
+	film_let_rough_go(fm)
 	fm.last_edit, fm.unsaved = time.tick_now(), true
 }
 
+// Smoothing starts over from what is there now.
+@(private = "file")
+film_let_rough_go :: proc(fm: ^Film_Maker) {
+	delete(fm.rough)
+	fm.rough, fm.smooth = nil, 0
+}
+
+// A film of its own, or, from the view `join` on, in the place of what came
+// after it.
 film_use_move :: proc(fm: ^Film_Maker, m: cpu.Film_Move, cam: cpu.Orbit, tour: cpu.Tour) {
+	film_run_end(fm)
+	go_on := fm.join >= 0 && fm.join < len(fm.views)
+	if go_on && len(fm.views) >= cpu.FILM_MOST - 1 && fm.join >= cpu.FILM_MOST - 4 || go_on && fm.views[fm.join].time > cpu.FILM_MAX - 10 {
+		film_say(fm, "The film is as long as it can be.")
+		return
+	}
 	film_remember(fm, .Views)
-	delete(fm.views)
-	fm.views, fm.style.soft = cpu.film_move(m, cam, tour)
-	fm.at, fm.chosen, fm.playing, fm.glide = 0, -1, true, 1
+	fm.parts, fm.picked, fm.chosen, fm.glide = -1, false, -1, 1
+	if m == .Advance {
+		if go_on {
+			fm.at = fm.views[fm.join].time
+			resize(&fm.views, fm.join + 1)
+		} else {
+			clear(&fm.views)
+			append(&fm.views, cpu.film_view(cam, 0))
+			fm.at, fm.style.soft = 0, true
+		}
+		fm.run = cpu.film_ahead(fm.views[len(fm.views) - 1], moving = fm.at > 0)
+		fm.playing = false
+		return
+	}
+	if go_on {
+		if !cpu.film_go_on(&fm.views, fm.join, m, tour) {
+			film_say(fm, fmt.tprintf("%d views are the most.", cpu.FILM_MOST))
+			return
+		}
+		fm.at = max(fm.views[fm.join].time - 1, 0) // to see how it goes over
+	} else {
+		delete(fm.views)
+		fm.views, fm.style.soft = cpu.film_move(m, cam, tour)
+		fm.at, fm.join = 0, -1
+	}
+	fm.playing = true
+}
+
+// Paused: the way flown is kept to here, & the next move goes on from here.
+film_run_end :: proc(fm: ^Film_Maker) {
+	if !fm.run.on do return
+	fm.run.on = false
+	n := len(fm.views)
+	if fm.at - fm.views[n - 1].time < cpu.FILM_MIN_GAP {
+		if n > 1 && n - 1 > max(fm.join, 0) {
+			pop(&fm.views)
+			append(&fm.views, fm.run.before)
+		}
+	} else {
+		append(&fm.views, fm.run.before)
+	}
+	n = len(fm.views)
+	fm.at = fm.views[n - 1].time
+	fm.chosen, fm.join, fm.glide = n - 1, n - 1, 1
+	fm.last_edit, fm.unsaved = time.tick_now(), true
+}
+
+// The mouse while it flies: a drag steers it, the wheel is for its speed.
+film_run_steer :: proc(fm: ^Film_Maker, dx, dy, wheel: f32) {
+	cpu.film_steer(&fm.run, dx, dy, wheel)
+}
+
+film_moving :: proc(fm: Film_Maker) -> bool {
+	return fm.playing || fm.run.on
+}
+
+film_new :: proc(fm: ^Film_Maker) {
+	fm.join, fm.chosen, fm.picked = -1, -1, false
+}
+
+// Moves go on from the chosen view, or from the playhead: a view is made there.
+film_from_here :: proc(fm: ^Film_Maker) {
+	if len(fm.views) == 0 do return
+	if fm.chosen < 0 {
+		for v, i in fm.views do if abs(v.time - fm.at) < cpu.FILM_MIN_GAP do fm.chosen = i
+	}
+	if fm.chosen < 0 {
+		film_remember(fm, .Views)
+		fm.chosen = cpu.film_insert(&fm.views, fm.at, fm.style.soft)
+		if fm.chosen < 0 do fm.chosen = len(fm.views) - 1
+	}
+	fm.join, fm.at = fm.chosen, fm.views[fm.chosen].time
+}
+
+// ---- the way itself, in the picture
+
+// A view, without going there; or all from the one chosen to this one.
+film_pick :: proc(fm: ^Film_Maker, i: int, to: bool) {
+	if i < 0 || i >= len(fm.views) do return
+	film_let_rough_go(fm)
+	fm.playing, fm.glide = false, 1
+	if to && fm.chosen >= 0 && fm.chosen != i {
+		fm.parts = {min(fm.chosen, i), max(fm.chosen, i)}
+		fm.picked = true
+		return
+	}
+	fm.chosen, fm.join, fm.picked, fm.parts = i, i, true, -1
+	fm.at = fm.views[i].time
+}
+
+film_pick_all :: proc(fm: ^Film_Maker) {
+	if len(fm.views) < 2 do return
+	film_let_rough_go(fm)
+	fm.parts, fm.picked = {0, len(fm.views) - 1}, true
+}
+
+film_let_go :: proc(fm: ^Film_Maker) {
+	film_let_rough_go(fm)
+	fm.parts, fm.picked = -1, false
+}
+
+// The part of it taken hold of, or all, laid on one curve by `amount`.
+film_smooth_by :: proc(fm: ^Film_Maker, amount: f32) {
+	a, b := fm.parts[0], fm.parts[1]
+	if a < 0 || b >= len(fm.views) || b - a < 2 do return
+	if fm.rough == nil {
+		film_remember(fm, .Views)
+		fm.rough = slice.clone(fm.views[:])
+	}
+	copy(fm.views[:], fm.rough)
+	fm.smooth = clamp(amount, 0, 1)
+	cpu.film_smooth(fm.views[:], a, b, fm.smooth, fm.style.soft)
+	fm.last_edit, fm.unsaved = time.tick_now(), true
+}
+
+film_even_out :: proc(fm: ^Film_Maker) {
+	if fm.parts[0] < 0 do film_pick_all(fm)
+	if fm.parts[1] - fm.parts[0] < 2 do return
+	film_remember(fm, .Views)
+	cpu.film_even(fm.views[:], fm.parts[0], fm.parts[1], fm.style.soft)
+	if fm.chosen >= 0 do fm.at = fm.views[fm.chosen].time
+}
+
+// The way dragged by a view, by its curve's handles, or anywhere: then a view
+// is made there. What is held stays under the mouse, as far off as it was, &
+// the camera there goes on looking at the same thing.
+film_pull :: proc(fm: ^Film_Maker, p: ui.Film_Pull) {
+	if p.begin {
+		if p.view >= len(fm.views) || len(fm.views) < 1 do return
+		film_remember(fm, .Views)
+		fm.playing, fm.glide, fm.parts, fm.picked = false, 1, -1, true
+		fm.grip, fm.held = p.grip, p.view
+		if p.grip == .Way {
+			fm.held = cpu.film_insert(&fm.views, p.time, fm.style.soft)
+			if fm.held < 0 { // hard by a view: that one
+				best := f32(1e9)
+				for v, i in fm.views do if d := abs(v.time - p.time); d < best do best, fm.held = d, i
+			}
+			fm.grip = .View
+		}
+		fm.chosen, fm.join, fm.at = fm.held, fm.held, fm.views[fm.held].time
+	}
+	k := fm.held
+	if k < 0 || k >= len(fm.views) || fm.win.x <= 0 do return
+	v := fm.views[k]
+	behind := fm.grip == .Behind
+	if fm.grip != .View {
+		ok: bool
+		if v, ok = cpu.film_handle(fm.views[:], k, behind, fm.style.soft); !ok do return
+	}
+	ndc := [2]f32{2 * p.at.x / fm.win.x - 1, 1 - 2 * p.at.y / fm.win.y}
+	eye := cpu.unproject_beside(fm.pcam.view, fm.pcam.proj, ndc, cpu.orbit_position(cpu.film_orbit(v, 0)))
+	if fm.grip == .View do fm.views[k] = cpu.film_from(v, eye)
+	else do cpu.film_bend(fm.views[:], k, behind, fm.style.soft, eye)
+	fm.last_edit, fm.unsaved = time.tick_now(), true
 }
 
 film_add_view :: proc(fm: ^Film_Maker, cam: cpu.Orbit) {
+	film_run_end(fm)
 	if len(fm.views) >= cpu.FILM_MOST {
 		film_say(fm, fmt.tprintf("%d views are the most.", cpu.FILM_MOST))
 		return
@@ -247,6 +438,7 @@ film_add_view :: proc(fm: ^Film_Maker, cam: cpu.Orbit) {
 	film_remember(fm, .Views)
 	fm.chosen = cpu.film_add(&fm.views, cam, fm.at)
 	fm.at, fm.playing = fm.views[fm.chosen].time, false
+	fm.join, fm.picked, fm.parts = fm.chosen, false, -1
 }
 
 film_replace_view :: proc(fm: ^Film_Maker, cam: cpu.Orbit) {
@@ -262,7 +454,7 @@ film_remove_view :: proc(fm: ^Film_Maker) {
 	if fm.chosen < 0 || fm.chosen >= len(fm.views) do return
 	film_remember(fm, .Views)
 	cpu.film_remove(&fm.views, fm.chosen)
-	fm.chosen, fm.playing = -1, false
+	fm.chosen, fm.playing, fm.join, fm.picked, fm.parts = -1, false, -1, false, -1
 	fm.at = min(fm.at, cpu.film_length(fm.views[:]))
 }
 
@@ -270,7 +462,7 @@ film_retime_view :: proc(fm: ^Film_Maker, i: int, t: f32) {
 	if i <= 0 || i >= len(fm.views) do return
 	film_remember(fm, .Time)
 	cpu.film_retime(fm.views[:], i, t)
-	fm.chosen, fm.playing = i, false
+	fm.chosen, fm.playing, fm.join = i, false, i
 	fm.at = fm.views[i].time
 }
 
@@ -287,11 +479,16 @@ film_restyle :: proc(fm: ^Film_Maker, s: cpu.Film_Style, length: f32) {
 
 film_choose_view :: proc(fm: ^Film_Maker, i: int, cam: cpu.Orbit) {
 	if i < 0 || i >= len(fm.views) do return
-	fm.chosen, fm.at, fm.playing = i, fm.views[i].time, false
+	fm.chosen, fm.at, fm.playing, fm.join = i, fm.views[i].time, false, i
 	fm.from, fm.glide = cam, 0
+	fm.picked, fm.parts = false, -1
 }
 
 film_play :: proc(fm: ^Film_Maker) {
+	if fm.run.on {
+		film_run_end(fm)
+		return
+	}
 	if len(fm.views) < 2 do return
 	fm.playing = !fm.playing
 	fm.glide = 1
@@ -313,7 +510,19 @@ film_seek :: proc(fm: ^Film_Maker, t: f32) -> cpu.Orbit {
 // The camera this frame: the film's while it plays, or glides to a view; the
 // user's own as soon as they touch it.
 film_drive :: proc(fm: ^Film_Maker, cam: cpu.Orbit, dt: f32, moved: bool) -> cpu.Orbit {
+	if !fm.on do film_run_end(fm)
 	if !fm.on || len(fm.views) == 0 do return cam
+	if fm.run.on {
+		step := min(dt, 0.1) // a frame that hung is no leap
+		fm.at += step
+		now, keep := cpu.film_advance(&fm.run, step, fm.at)
+		if keep do append(&fm.views, now)
+		if len(fm.views) >= cpu.FILM_MOST - 1 || fm.at >= cpu.FILM_MAX {
+			film_run_end(fm)
+			film_say(fm, "The film is as long as it can be.")
+		}
+		return cpu.film_orbit(now, cpu.DEFAULT_FOVY)
+	}
 	if moved {
 		fm.playing, fm.glide = false, 1
 		return cam
@@ -360,22 +569,48 @@ film_window_angle :: proc(fm: Film_Maker, win: [2]f32, frame: [4]f32) -> f32 {
 	return cpu.film_window_fovy(cpu.film_fovy(fm.style.fov, f32(px.x), f32(px.y)), win.y, frame.w)
 }
 
-// The way & the views as the window shows them, into the frame's memory.
-film_trace :: proc(fm: ^Film_Maker, pcam: cpu.Project_Camera, win: [2]f32) {
-	fm.path, fm.marks = nil, nil
-	if len(fm.views) == 0 do return
-	to_window :: proc(p: cpu.Project_Camera, win: [2]f32, at: cpu.Vec3) -> [2]f32 {
+// The way & the views as the window shows them, into the frame's memory. cam
+// & tour: for the way a move under the mouse would take.
+film_trace :: proc(fm: ^Film_Maker, pcam: cpu.Project_Camera, win: [2]f32, cam: cpu.Orbit, tour: cpu.Tour) {
+	fm.path, fm.marks, fm.ghost, fm.handles = nil, nil, nil, math.nan_f32()
+	fm.pcam, fm.win = pcam, win
+	to_window :: proc(p: cpu.Project_Camera, win: [2]f32, v: cpu.Film_View) -> [2]f32 {
+		at := cpu.orbit_position(cpu.film_orbit(v, 0))
 		c := p.proj * p.view * [4]f32{at.x, at.y, at.z, 1}
 		if c.w < 4 * p.near do return math.nan_f32() // behind, or where the camera itself is
 		return {(0.5 + 0.5 * c.x / c.w) * win.x, (0.5 - 0.5 * c.y / c.w) * win.y}
 	}
-	length := cpu.film_length(fm.views[:])
-	n := clamp(int(length * 12), 48, 480) if len(fm.views) > 1 else 0
-	path := make([][2]f32, n + 1 if n > 0 else 0, context.temp_allocator)
-	for &p, i in path do p = to_window(pcam, win, cpu.orbit_position(film_pose(fm^, length * f32(i) / f32(n))))
+	way :: proc(p: cpu.Project_Camera, win: [2]f32, v: []cpu.Film_View, from: f32, soft: bool) -> [][2]f32 {
+		if len(v) < 2 do return nil
+		length := cpu.film_length(v)
+		n := clamp(24 * (len(v) - 1), 160, 1200)
+		path := make([][2]f32, n + 1, context.temp_allocator)
+		for &q, i in path do q = to_window(p, win, cpu.film_at(v, math.lerp(from, length, f32(i) / f32(n)), soft))
+		return path
+	}
+	if move, ok := fm.hint.?; ok {
+		context.allocator = context.temp_allocator
+		v: [dynamic]cpu.Film_View
+		soft := fm.style.soft
+		from := f32(0)
+		if fm.join >= 0 && fm.join < len(fm.views) {
+			append(&v, ..fm.views[:])
+			from = v[fm.join].time
+			if !cpu.film_go_on(&v, fm.join, move, tour) do clear(&v)
+		} else {
+			v, soft = cpu.film_move(move, cam, tour)
+		}
+		fm.ghost = way(pcam, win, v[:], from, soft)
+	}
+	fm.hint = nil
+	if len(fm.views) == 0 do return
+	fm.path = way(pcam, win, fm.views[:], 0, fm.style.soft)
 	marks := make([][2]f32, len(fm.views), context.temp_allocator)
-	for &p, i in marks do p = to_window(pcam, win, cpu.orbit_position(cpu.film_orbit(fm.views[i], 0)))
-	fm.path, fm.marks = path, marks
+	for &p, i in marks do p = to_window(pcam, win, fm.views[i])
+	fm.marks = marks
+	if fm.picked && fm.parts[0] < 0 do for behind, i in ([2]bool{false, true}) {
+		if h, ok := cpu.film_handle(fm.views[:], fm.chosen, behind, fm.style.soft); ok do fm.handles[i] = to_window(pcam, win, h)
+	}
 }
 
 @(private = "file")
@@ -409,7 +644,7 @@ film_pictures :: proc(g: ^gpu.Device, vw: ^Viewer, fm: ^Film_Maker, look: Film_L
 		fw := fh * aspect
 		fovy := cpu.film_window_fovy(cpu.film_fovy(fm.style.fov, aspect, 1), h, fh)
 		view := fm.views[missing]
-		view.time = 0
+		view.time, view.bent, view.slope = 0, false, {}
 		pcam := film_camera(cpu.film_orbit(view, fovy), fovy, int(screen.x), int(screen.y), extent)
 		pcam.cut, pcam.clean = look.cut, look.clean
 		if draw_apart(g, vw, &fm.still, pcam, look.mode, opts) {
@@ -459,7 +694,7 @@ to_bytes :: proc(p: [][4]u8) -> []u8 {
 @(private = "file")
 picture_of :: proc(fm: Film_Maker, v: cpu.Film_View, look: Film_Look) -> int {
 	v := v
-	v.time = 0
+	v.time, v.bent, v.slope = 0, false, {}
 	for p, i in fm.pictures do if p.view == v && p.fov == fm.style.fov && p.shape == fm.style.shape && p.look == look do return i
 	return -1
 }
@@ -501,6 +736,7 @@ draw_apart :: proc(g: ^gpu.Device, vw: ^Viewer, t: ^render.Art_Target, pcam: cpu
 // ---- filming
 
 film_start :: proc(fm: ^Film_Maker, path: string) {
+	film_run_end(fm)
 	if film_busy(fm^) || len(fm.views) < 2 do return
 	fm.playing, fm.glide = false, 1
 	size := film_px(fm^)
@@ -600,7 +836,8 @@ film_shown :: proc(fm: Film_Maker, cam: cpu.Orbit, win: [2]f32) -> ui.Film {
 	}
 	px := film_px(fm)
 	return {
-		times = times, at = fm.at, length = cpu.film_length(fm.views[:]), playing = fm.playing, chosen = fm.chosen, moved = moved,
+		times = times, at = fm.at, length = max(cpu.film_length(fm.views[:]), fm.at if fm.run.on else 0), playing = film_moving(fm), chosen = fm.chosen, moved = moved,
+		from = fm.join if fm.join < len(fm.views) else -1, flying = fm.run.on, parts = fm.parts, picked = fm.picked, smooth = fm.smooth, handles = fm.handles, hint = fm.ghost,
 		style = {
 			length = cpu.film_length(fm.views[:]), fov = fm.style.fov, soft = fm.style.soft, shape = ui.Film_Shape(fm.style.shape), large = fm.style.lines > 1080, fast = fm.style.fps > 30,
 		},

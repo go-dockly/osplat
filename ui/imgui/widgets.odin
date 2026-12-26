@@ -5,6 +5,7 @@ package imgui_ui
 // rectangle it goes into, so a screen's layout is plain arithmetic.
 
 import "core:fmt"
+import "core:hash"
 import "core:math"
 import "core:strings"
 
@@ -292,7 +293,7 @@ notice :: proc(f: ^Flow, s: string, gap: f32 = 10) {
 
 @(private = "file")
 told: struct {
-	id:    string, // lasting: a literal or the features' own
+	id:    u64, // of the name: the name itself may be this frame's only
 	since: f64,
 	used:  int, // the last frame it was asked for
 }
@@ -306,10 +307,11 @@ explain :: proc(over: bool, at: Rect, side: Side, name, what, key: string, pictu
 	if !over || im.IsMouseDown(.Left) do return
 	now := im.GetTime()
 	n := int(im.GetFrameCount())
-	if told.id != name || told.used < n - 1 {
+	id := hash.fnv64a(transmute([]u8)name)
+	if told.id != id || told.used < n - 1 {
 		// from one to the next at once; the first one after a moment
 		told.since = now if told.used < n - 12 else now - 0.35
-		told.id = name
+		told.id = id
 	}
 	told.used = n
 	moving = true

@@ -73,6 +73,8 @@ struct U {
 	seg_count: u32,
 	top_on: u32,
 	segs: array<vec4<f32>, 4>,
+	size: vec2<f32>, // the picture's: it may be a corner of the texture
+	_pad: vec2<f32>,
 }
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> u: U;
@@ -108,7 +110,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 	let mt = cut_measure(u.t0 + pos.x * u.tx + pos.y * u.ty);
 	let wt = max(fwidth(mt), 1e-6);
 	let q = floor((pos.xy - u.offset) / u.scale);
-	let size = vec2<f32>(textureDimensions(image));
+	let size = u.size;
 	var col = u.background.rgb;
 	if (all(q >= vec2<f32>(0.0)) && all(q < size)) { col = textureLoad(image, vec2<i32>(q), 0).rgb; }
 	if (u.between != 0.0) {
@@ -147,8 +149,10 @@ Upscale_Params :: struct {
 	seg_count:  u32,
 	top_on:     u32,
 	segs:       [4][4]f32,
+	size:       [2]f32,
+	_pad:       [2]f32,
 }
-#assert(size_of(Upscale_Params) == 192)
+#assert(size_of(Upscale_Params) == 208)
 
 // What the upscale draws over the picture: the cut, on the ground plane, or
 // with heights as a box: its outline at the bottom and the top and the
@@ -245,7 +249,7 @@ upscale_init :: proc(g: ^gpu.Device) -> (u: Upscale, ok: bool) {
 	return u, true
 }
 
-// Lays `source` (w x h) over a window of `win` pixels for this frame: its
+// Lays w x h pixels of `source`, from its top left corner, over a window of `win` pixels for this frame: its
 // pixels as squares, the game's look, or `smooth`. It covers the window, or
 // lies where `place` says: its corner & the window pixels per pixel of it.
 upscale_set :: proc(g: ^gpu.Device, u: ^Upscale, source: wgpu.TextureView, w, h: u32, win: [2]f32, overlay: Cut_Overlay = {}, smooth := false, place: Maybe([3]f32) = nil) {
@@ -268,6 +272,7 @@ upscale_set :: proc(g: ^gpu.Device, u: ^Upscale, source: wgpu.TextureView, w, h:
 		cut_kind = u32(overlay.cut.kind), cut_look = overlay.look,
 		t0 = overlay.t0, tx = overlay.tx, ty = overlay.ty,
 		top_on = u32(overlay.top_on), seg_count = overlay.seg_count, segs = overlay.segs,
+		size = {f32(w), f32(h)},
 	}
 	params.cut_u, params.cut_v = cpu.cut_axes(overlay.cut.angle)
 	wgpu.QueueWriteBuffer(g.queue, u.params, 0, &params, size_of(params))

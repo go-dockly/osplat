@@ -45,10 +45,12 @@ Three rules hold it together: every feature is on the screen or one click away, 
 |---|---|---|
 | Haze | `F` | hides what is too faint, too big or too high to be a surface, live, with `make`'s limits to start from (5%, 2 m; less in a small scene) |
 | Remove | `E` | click a floater, `Backspace` deletes it, `Cmd+Z` brings it back. *Find what hangs in the sky* looks for open sky in the photos (`--sky`) |
-| Trim | `B` | from above: draw round what to keep |
+| Trim | `B` | from above: draw round what to keep; what goes turns pale at once. Hold `Cmd` (`Ctrl`) & drag to tilt & turn while you do: from the side it shows at what height the top & bottom cut |
 | Coverage | `W` | click a hole: how many photos show it, & those photos. Needs the folder of the videos, which is found by itself where `make` put the splat |
 | Film | `K` | a flight from view to view, written as a video ([below](#film)) |
 | Save | `X` | what is left to `NAME_cut.ply` & `.spz` beside the original, thinned to its most important share if asked |
+
+![Trimming, seen from the side: what goes is pale](gui_trim.png)
 
 **`Cmd+K` or `Ctrl+K` finds anything by name**, or by another word for it: "crop" finds Trim, "floaters" the haze. The arrows & `Enter` do the rest. `Esc` goes back a step & never quits; `F1` hides the interface, `--no-gui` leaves it out.
 
@@ -56,16 +58,21 @@ The result is written into the folder of videos (`home/home.ply`, & `home/home.g
 
 It still needs what `make` needs: ffmpeg & COLMAP.
 
+**A scene too large to move smoothly** gives way in detail while it moves, as much as it takes for 30 frames a second (`--steady-fps N`, 0: never), & is drawn in full a quarter of a second after it stops. Films are always written in full. [How](viewer.md).
+
 ## Film
 
-![Making a film: the picture as it will be, moves to start from, the views on their timeline](gui_film.png)
+![Making a film: the picture as it will be, moves to start from, a part of the camera's way taken hold of to smooth it, the views on their timeline](gui_film.png)
 
 The frame is the film: what is in it is in the video, what is dark is not. Left drag turns, the right button (or `Shift`) moves the scene, the wheel comes closer.
 
-1. **A move** makes a film with one click, from the view you have: *Circle* round what you look at, *Rise*, *Fly in* to it, *Wander* like a drone. Or turn the scene & *Add this view* (`N`), twice or more: the camera flies through them on a smooth way that never swings past a view.
-2. **The timeline** has the views as pictures. Click one to go there, drag it to change when, drag anywhere on the line to look at that moment. A view added at a moment inside the film goes in there. The three buttons put the present view in place of the chosen one, take it out (`Backspace`), & undo (`Cmd+Z`). `Space` plays.
-3. **The card**: how long, how wide a lens, 16:9, 9:16 or square, 1080 lines or 4K, 30 or 60 frames a second, & whether it starts & ends softly (off for a circle: it then runs round without a jolt).
-4. **Save the film** writes `NAME.mp4` beside the splat, never over one that is there (`NAME_2.mp4`). *Stop* leaves nothing behind.
+1. **A move** makes a film with one click, from the view you have; its way is shown dashed while the mouse is on it. *Circle* round what you look at, *Rise*, *Fly in* to it, *Advance* straight on, *Hook* (low & in, then up a slope until it looks straight down), *Pull back* from a detail, *Spiral* up, *Fly over*, *Slide* past it, *Wander* like a drone. The strip slides: swipe, drag it, or use the bar under it.
+2. **Moves join up.** Choose a view, on the timeline or in the picture, & the next move goes on just from there, in the place of what came after: from the last one it makes the film longer. The switch over the moves says which it will be, *New film* or *From view 5*.
+3. **Advance** flies until you pause it (`Space`). A drag steers it, softly, the wheel is for its speed. Where you pause, the next move goes on.
+4. **Your own views**: turn the scene & *Add this view* (`N`), twice or more. A view added at a moment inside the film goes in there. On the timeline click a view to go there, drag it to change when, drag anywhere on the line to look at that moment. The three buttons put the present view in place of the chosen one, take it out (`Backspace`), & undo (`Cmd+Z`). `Space` plays.
+5. **The way itself** can be taken hold of. Zoom out until you see it. Drag a numbered view, or the line anywhere: a view is made there. The camera goes on looking at what it looked at. A view clicked shows its curve's two handles. Click the line to smooth all of it, or a view & then, with `Shift`, another for the part between: *Smooth* lays it on the one Bezier curve nearest to your views, as far as you move the slider, & *Even pace* has the camera go as fast here as there.
+6. **The card**: how long, how wide a lens, 16:9, 9:16 or square, 1080 lines or 4K, 30 or 60 frames a second, & whether it starts & ends softly (off for a circle: it then runs round without a jolt).
+7. **Save the film** writes `NAME.mp4` beside the splat, never over one that is there (`NAME_2.mp4`). *Stop* leaves nothing behind.
 
 What is hidden, trimmed or removed is not in the film; what is drawn, splats, points or the mesh, is what is filmed. The views are kept in `NAME_film.json` beside the splat as you go & are there next time. The same film without the window: `./osplat --film NAME_film.json --video OUT.mp4 NAME.ply`.
 

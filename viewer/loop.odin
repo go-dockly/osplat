@@ -63,6 +63,13 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 
 	// the interface wants the surface sharp; the splats stay at the window's size
 	sharp := opts.hidpi || opts.gui
+	// & its picture is kept until something in it changes (Picture below)
+	steady: cpu.Steady
+	steady_fps := opts.steady_fps if opts.gui && opts.seconds == 0 && opts.sweep == 0 else 0
+	had: Seen           // what the picture that is there shows
+	had_level: cpu.Steady_Level
+	drew := false       // the last frame drew the scene
+	ghosting := false   // the sorted splats have those outside the cut with them
 	shown := false
 
 	was_left := false
@@ -107,6 +114,12 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		cx, cy := glfw.GetCursorPos(window)
 		dx, dy := f32(cx - last_cursor.x), f32(cy - last_cursor.y)
 		last_cursor = {cx, cy}
+		if opts.gui && opts.art == cpu.DEFAULT_ART {
+			// from above, too, as sharp as from the side: the small picture is
+			// for measuring against sandtable
+			pw, ph := glfw.GetWindowSize(window)
+			if to := ([2]f32{f32(max(pw, 1)), f32(max(ph, 1))}); to != art_px do art_px, sorted_view = to, {}
+		}
 		// on a panel the mouse is the interface's
 		scene_mouse := !app_has_mouse()
 		left := scene_mouse && glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
@@ -161,6 +174,11 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			panning := shift && turning && !er.on || scene_mouse && (glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_RIGHT) == glfw.PRESS || glfw.GetMouseButton(window, glfw.MOUSE_BUTTON_MIDDLE) == glfw.PRESS)
 			turning &&= !panning
 			if film_busy(film) do turning, panning, input.scroll_y = false, false, 0
+			if film.run.on {
+				// it flies: the mouse only steers
+				film_run_steer(&film, dx if left else 0, dy if left else 0, input.scroll_y)
+				turning, panning, input.scroll_y = false, false, 0
+			}
 			user_moved := ((turning || panning) && (dx != 0 || dy != 0)) || input.scroll_y != 0
 			if turning do cpu.orbit_drag(&cam, dx, dy)
 			if panning {
@@ -182,7 +200,7 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			}
 			cam = cpu.tour_update(&tour, cam, dt, user_moved)
 			cam = film_drive(&film, cam, dt, user_moved)
-			film.wide += ((1 if film.playing || film.phase != .Editing else 0) - film.wide) * (1 - math.exp(-9 * min(dt, 0.1)))
+			film.wide += ((1 if film_moving(film) || film.phase != .Editing else 0) - film.wide) * (1 - math.exp(-9 * min(dt, 0.1)))
 		case .Game:
 			// sandtable's iso_update: shift + left, right or middle drag pans,
 			// left drag turns (or, selecting, draws the cut); cursor moves are
@@ -192,7 +210,12 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			win_w, win_h := glfw.GetWindowSize(window)
 			if pan {
 				cpu.game_pan(&game, dx, dy, f32(win_h))
-			} else if ed.selecting && left {
+			} else if left && opts.gui && (!ed.selecting || app_tilting(window)) {
+				// a look from the side shows how high the cut is
+				cpu.game_drag_turn(&game, dx)
+				cpu.game_drag_tilt(&game, dy)
+				ed.dragging = false
+			} else if ed.selecting && left && (ed.dragging || !was_left) {
 				cut_editor_drag(&ed, game, {f32(cx), f32(cy)}, {f32(win_w), f32(win_h)}, art_px, scene.ground_y, pressed = !was_left)
 			} else if left {
 				cpu.game_drag_turn(&game, dx)
@@ -203,6 +226,9 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			if cut_editor_keys(&ed, opts, scene) do sorted_view = {} // the sorted splats were chosen with the other cut
 			if opts.turn != 0 do cpu.game_turn(&game, opts.turn * dt)
 		}
+		// while a cut is drawn, what it would take is shown faintly, not hidden
+		ghost := opts.gui && ed.selecting && ed.sel.kind != .None
+		if ghost != ghosting do ghosting, sorted_view = ghost, {}
 		if ed.changed {
 			ed.changed = false
 			sorted_view = {}
@@ -298,11 +324,11 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		pcam: cpu.Project_Camera
 		win_w, win_h := glfw.GetWindowSize(window)
 		points := [2]f32{f32(max(win_w, 1)), f32(max(win_h, 1))}
-		scaled := camera == .Orbit && opts.gui && !opts.hidpi && points != {w, h}
+		scaled := camera == .Orbit && opts.gui // the picture is kept, & text sharper than it
 		resort := true // game camera: project and sort; otherwise reproject what was sorted
 		switch camera {
 		case .Orbit:
-			if scaled do w, h = points.x, points.y
+			if scaled && !opts.hidpi do w, h = points.x, points.y
 			near, far := cpu.clip_planes(extent, false, 0)
 			proj := cpu.perspective(cam.fovy_deg, w / h, near, far)
 			if film.on {
@@ -320,7 +346,6 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			if scaled {
 				if vw.points.w != u32(w) || vw.points.h != u32(h) do vw.upscale.source = nil // a new texture may get the old one's address
 				render.art_ensure(g, &vw.points, u32(w), u32(h))
-				render.upscale_set(g, &vw.upscale, vw.points.color_view, vw.points.w, vw.points.h, {f32(g.config.width), f32(g.config.height)}, smooth = true) // as macOS stretches it
 			} else {
 				render.depth_ensure(g, &vw.depth, g.config.width, g.config.height)
 			}
@@ -329,22 +354,43 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			half := cpu.game_half_size(game, art_px, {w, h})
 			resort = cpu.game_needs_sort(sorted_view, game, half)
 			if resort do sorted_view = cpu.game_sorted_now(game, half)
+			if vw.art.w != u32(art_px.x) || vw.art.h != u32(art_px.y) do vw.upscale.source = nil
 			render.art_ensure(g, &vw.art, u32(art_px.x), u32(art_px.y))
 		}
 		// what is hidden live is hidden from both cameras
 		pcam.cut, pcam.clean = ed.applied, ed.clean
+		if ghost do pcam.cut, pcam.ghost = ed.sel, true
 		if click, clicked := input.click.?; clicked {
 			input.click = nil
 			if er.on && camera == .Orbit do eraser_click(&er, pcam, click.at * pcam.screen / points, click.shift, click.alt)
 			if spotter.on && camera == .Orbit do spotter_click(&spotter, cloud, er.marks, pcam, click.at * pcam.screen / points)
 		}
-		if vw.project.pipeline != nil && eraser_sync(g, &vw.project, &er) && camera == .Game {
-			sorted_view, resort = {}, true // what is deleted leaves the sorted splats
+		if vw.project.pipeline != nil && eraser_sync(g, &vw.project, &er) {
+			had = {}
+			if camera == .Game do sorted_view, resort = {}, true // what is deleted leaves the sorted splats
 		}
+		// ---- how much of it there is time for ------------------------------
+		// & whether anything is to be drawn at all: a picture that stands still
+		// is kept, so the interface over it answers at once, however large the
+		// scene
+		seen := Seen{pcam, mode, input.crisp, input.grid, vw.project.sh_on, camera, {g.config.width, g.config.height}, true}
+		level := cpu.STEADY[0]
+		held := false
+		if opts.gui {
+			changed := seen != had
+			level = cpu.steady_next(&steady, dt, drew, changed && had.valid, steady_fps)
+			if mode != .Tiles do level.scale = 1 // the hardware's draws take a whole target
+			if camera == .Game do level.lod = 0 // its sorted splats are kept for the next frames
+			held = !changed && level == had_level && opts.seconds == 0 && opts.sweep == 0
+		}
+		whole := pcam.screen
+		if level.scale < 1 do pcam.screen = {math.round(whole.x * level.scale), math.round(whole.y * level.scale)}
+		pcam.lod = level.lod
+		view := [2]u32{u32(pcam.screen.x), u32(pcam.screen.y)}
 		apart := film_busy(film)
 		if film.on && camera == .Orbit && !apart {
-			film_trace(&film, pcam, points)
-			if app.on && !film.playing do film_pictures(g, vw, &film, look, opts, extent, {u32(w), u32(h)})
+			film_trace(&film, pcam, points, cam, tour.tour)
+			if app.on && !film_moving(film) && steady.still > 0 do film_pictures(g, vw, &film, look, opts, extent, {u32(w), u32(h)})
 		}
 		if apart {
 			// the last frame of it, where the film's frame is
@@ -354,14 +400,18 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 			if film.target.color_view != nil && vw.upscale.source != film.target.color_view do vw.upscale.source = nil
 			render.upscale_set(g, &vw.upscale, film.target.color_view, u32(size.x), u32(size.y), {f32(g.config.width), f32(g.config.height)}, smooth = true, place = [3]f32{at.x * k, at.y * k, at.z * k / f32(size.x)})
 			sorted_view = {}
+			had = {}
+		} else if camera == .Orbit && scaled {
+			render.upscale_set(g, &vw.upscale, vw.points.color_view, view.x, view.y, {f32(g.config.width), f32(g.config.height)}, smooth = true) // as macOS stretches it
 		}
 		vw.timer.record = time.tick_diff(start, now) > WARM_UP
 		if camera == .Game && vw.timer.record {
 			fs.game_frames += 1
 			if resort do fs.game_resorts += 1
 		}
-		if !apart {
-			if !look_through(g, vw, pcam, mode, opts, write_src = camera == .Game, reset = resort) do os.exit(1)
+		if !apart && !held {
+			if !look_through(g, vw, pcam, mode, opts, write_src = camera == .Game, reset = resort, room = {u32(whole.x), u32(whole.y)}) do os.exit(1)
+			had, had_level = seen, level
 			if mode == .Tiles && vw.sorter.scatter != nil && sw.phase >= 0 do render.tiles_choose(&vw.tiles, sw.phases[sw.phase].variant, sw.phases[sw.phase].bin)
 		}
 		vw.timer.tag = sw.phase if sw.settled else -1
@@ -369,14 +419,17 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 		// draws, so the art target is always what goes over the window
 		if camera == .Game {
 			shown, look := cut_editor_overlay(ed, opts)
+			if ghost do look = 1 // what is pale says it
 			overlay := render.cut_overlay(shown, look, game, {w, h}, art_px, scene.ground_y)
-			render.upscale_set(g, &vw.upscale, vw.art.color_view, vw.art.w, vw.art.h, {w, h}, overlay)
+			render.upscale_set(g, &vw.upscale, vw.art.color_view, view.x, view.y, {w, h}, overlay, smooth = opts.gui && opts.art == cpu.DEFAULT_ART)
 		}
 		render.timer_begin_frame(&vw.timer)
 		wgpu.InstanceProcessEvents(g.instance) // fires the timing readbacks' callbacks
 		app_frame(g, vw, window, scene, opts, mode, camera, tour.on, ed, er, spotter, &film, cam, dt)
-		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, scaled = scaled, points = points, resort = resort, apart = apart}
+		frame := Frame{mode = mode, crisp = input.crisp, view_proj = pcam.proj * pcam.view, game = camera == .Game, scaled = scaled, points = points, resort = resort, apart = apart || held, view = view if level.scale < 1 else {}}
 		result := render_frame(g, vw, frame, window, sharp)
+		if result != .Presented do had = {}
+		drew = !frame.apart
 		frame_stats_record(&fs, result, start, &sw)
 		if result == .Presented && !shown {
 			shown = true
@@ -387,6 +440,17 @@ run :: proc(g: ^gpu.Device, vw: ^Viewer, window: glfw.WindowHandle, cloud: []cpu
 	if !film.quit do print_summary(g, vw, &fs, &sw, mode, camera, game, art_px, opts)
 	wgpu.DevicePoll(g.device, true) // let in-flight work finish before releasing
 	return !(film.quit && film.phase != .Done)
+}
+
+// Everything a picture of the scene depends on.
+@(private = "file")
+Seen :: struct {
+	pcam:    cpu.Project_Camera,
+	mode:    Draw_Mode,
+	crisp, grid, sh: bool,
+	camera:  Camera_Kind,
+	surface: [2]u32,
+	valid:   bool,
 }
 
 // What the tour flies round, said once when it starts.

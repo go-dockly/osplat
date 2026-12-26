@@ -33,7 +33,7 @@ scene :: proc(v: ^ui.View, out: ^Actions, size: [2]f32) {
 	s := &v.scene
 	// while a film runs the picture is what counts: nothing else is in the way
 	running := s.tool == .Film && (s.film.playing || s.film.state != .Editing)
-	if s.tool == .Film do film_frame(s.film)
+	if s.tool == .Film do film_frame(&s.film, out)
 	if !running {
 		title(v, out)
 		rail(v, out)
@@ -133,6 +133,9 @@ card :: proc(v: ^ui.View, out: ^Actions, size: [2]f32) {
 	at := im.Vec2{size.x - EDGE - W, 86} if right else im.Vec2{EDGE + RAIL_W + 10, 86}
 	im.SetNextWindowSizeConstraints({W, 0}, {W, max(size.y - 86 - (ui.FILM_ROOM.w if film else 100), 160)})
 	im.SetNextWindowPos(at)
+	// as wide as it is: a slider's ends reach over the column, & ImGui would
+	// let the whole card be pushed sideways for them
+	im.SetNextWindowContentSize({W - 40, 0})
 	flags := BAR - {.NoScrollbar, .NoScrollWithMouse}
 	im.PushStyleVarVec2(.WindowPadding, {20, 18})
 	// a card of its own for each tool, or one would open at another's height
@@ -152,7 +155,7 @@ card :: proc(v: ^ui.View, out: ^Actions, size: [2]f32) {
 		#partial switch s.tool {
 		case .Haze:     haze(s.haze, out, &f)
 		case .Remove:   remove(s.erase, out, &f)
-		case .Trim:     trim(s, out, &f)
+		case .Trim:     trim(s, v.mac, out, &f)
 		case .Coverage: coverage(s.spot, out, &f)
 		case .Film:     film_card(s, out, &f)
 		case .Save:     saving(s, out, &f)
@@ -216,7 +219,7 @@ remove :: proc(e: ui.Erase, out: ^Actions, f: ^Flow) {
 }
 
 @(private = "file")
-trim :: proc(s: ^ui.Scene, out: ^Actions, f: ^Flow) {
+trim :: proc(s: ^ui.Scene, mac: bool, out: ^Actions, f: ^Flow) {
 	c := s.cut
 	if c.applied && !c.drawing {
 		say(f, "What was outside is hidden, from every side.", body, 16, LILAC, 14)
@@ -231,7 +234,8 @@ trim :: proc(s: ^ui.Scene, out: ^Actions, f: ^Flow) {
 		say(f, "Drag on the ground, round what to keep. Then drag inside to move it, or its outline to resize it.", body, 16, LILAC, 4)
 		return
 	}
-	say(f, fmt.tprintf("%.1f x %.1f m", c.size.x, c.size.y), strong, 17, WHITE, 10)
+	say(f, fmt.tprintf("%.1f x %.1f m", c.size.x, c.size.y), strong, 17, WHITE, 4)
+	say(f, "What goes is pale. Hold Cmd and drag for a look from the side." if mac else "What goes is pale. Hold Ctrl and drag for a look from the side.", body, 15, LILAC, 10)
 	bottom, top := c.bottom, c.top
 	reach := max(c.size.x, c.size.y, 4)
 	a, _ := measured(f, "top", "Top", fmt.tprintf("%.2f m", top), &top, min(bottom, top), max(top, bottom + reach))
@@ -321,7 +325,7 @@ dock :: proc(v: ^ui.View, out: ^Actions, size: [2]f32) {
 		{.Tour, "Pause" if s.touring else "Fly", .Pause if s.touring else .Play, s.touring, false, fly},
 		{.Camera, "Above", .Map, s.above, false, above},
 		{.Colour, "Sheen", .Sparkles, s.colour && s.has_colour && s.show == .Splats && !s.above, !s.has_colour || s.above || s.show != .Splats, sheen},
-		{.Grid, "Grid", .Grid, s.grid, false, grid},
+		{.Grid, fmt.tprintf("%v m", s.grid_step) if s.grid else "Grid", .Grid, s.grid, false, grid},
 		{.Reset_View, "Reset", .Focus, false, false, reset},
 	}
 	VIEW_W :: 80
@@ -405,7 +409,7 @@ toast :: proc(v: ^ui.View, size: [2]f32) {
 	case .Remove:   words = "Click a floater. Dragging still turns the scene."
 	case .Coverage: words = "Click the spot in question. Dragging still turns the scene."
 	case .Film:     if len(s.film.times) == 0 do words = "Turn the scene to a view you like. The right button moves it."
-	case .Trim:     if s.cut.drawing do words = "Drag on the ground to draw. Drag with the right button to move the view."
+	case .Trim:     if s.cut.drawing do words = "Drag on the ground to draw. Hold Cmd and drag to tilt and turn." if v.mac else "Drag on the ground to draw. Hold Ctrl and drag to tilt and turn."
 	}
 	if words == "" do return
 	room := size.x - 2 * (EDGE + 360)

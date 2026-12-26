@@ -531,6 +531,7 @@ Tile_Params :: struct {
 
 Tiles :: struct {
 	w, h:             u32,
+	view:             [2]u32, // of them in use, from the top left corner (tiles_view)
 	tiles_x, tiles_y: u32,
 	capacity:         u32,
 	n_max:            u32,
@@ -583,12 +584,9 @@ tiles_init :: proc(g: ^gpu.Device, p: ^Project, depth_sorted: wgpu.Buffer, w, h:
 	n := u64(tl.n_max)
 	cap_ := u64(tl.capacity)
 
+	tl.view = {w, h}
 	tl.params = wgpu.DeviceCreateBuffer(g.device, &{label = "tile params", usage = {.Uniform, .CopyDst}, size = size_of(Tile_Params)})
-	bg := BACKGROUND
-	params := Tile_Params{
-		screen = {f32(w), f32(h)}, tiles_x = tl.tiles_x, tiles_y = tl.tiles_y, capacity = tl.capacity, n_max = tl.n_max,
-		background = {f32(bg.r) / 255, f32(bg.g) / 255, f32(bg.b) / 255, 1},
-	}
+	params := tiles_params(tl)
 	wgpu.QueueWriteBuffer(g.queue, tl.params, 0, &params, size_of(params))
 	tl.offsets = wgpu.DeviceCreateBuffer(g.device, &{label = "tile offsets", usage = {.Storage}, size = n * 4})
 	tl.pair_args = wgpu.DeviceCreateBuffer(g.device, &{label = "pair args", usage = {.Storage, .CopySrc}, size = 16})
@@ -724,6 +722,26 @@ tiles_ensure :: proc(g: ^gpu.Device, tl: ^Tiles, p: ^Project, depth_sorted: wgpu
 	return ok
 }
 
+// Draws only w x h pixels of the image from now on, for a frame that has to be
+// quick: nothing is made anew.
+tiles_view :: proc(g: ^gpu.Device, tl: ^Tiles, w, h: u32) {
+	to := [2]u32{min(w, tl.w), min(h, tl.h)}
+	if tl.view == to do return
+	tl.view = to
+	params := tiles_params(tl^)
+	wgpu.QueueWriteBuffer(g.queue, tl.params, 0, &params, size_of(params))
+}
+
+@(private = "file")
+tiles_params :: proc(tl: Tiles) -> Tile_Params {
+	bg := BACKGROUND
+	t := (tl.view + cpu.TILE - 1) / cpu.TILE
+	return {
+		screen = {f32(tl.view.x), f32(tl.view.y)}, tiles_x = t.x, tiles_y = t.y, capacity = tl.capacity, n_max = tl.n_max,
+		background = {f32(bg.r) / 255, f32(bg.g) / 255, f32(bg.b) / 255, 1},
+	}
+}
+
 // The raster and binning a frame uses; the raster must have been compiled.
 tiles_choose :: proc(tl: ^Tiles, variant: Raster_Variant, bin: Bin_Variant) {
 	assert(variant in tl.variants, "raster variant not compiled")
@@ -766,7 +784,7 @@ tiles_encode :: proc(tl: ^Tiles, enc: wgpu.CommandEncoder, timer: ^Gpu_Timer) {
 	wgpu.ComputePassEncoderSetPipeline(ra, tl.find_ranges)
 	wgpu.ComputePassEncoderDispatchWorkgroups(ra, px, py, 1)
 	wgpu.ComputePassEncoderSetPipeline(ra, tl.raster)
-	wgpu.ComputePassEncoderDispatchWorkgroups(ra, tl.tiles_x, tl.tiles_y, 1)
+	wgpu.ComputePassEncoderDispatchWorkgroups(ra, (tl.view.x + cpu.TILE - 1) / cpu.TILE, (tl.view.y + cpu.TILE - 1) / cpu.TILE, 1)
 	wgpu.ComputePassEncoderEnd(ra)
 	wgpu.ComputePassEncoderRelease(ra)
 }

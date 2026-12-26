@@ -1,10 +1,12 @@
 package render
 
-// A ground grid and the three axes: the smallest scene that proves the
-// pipeline, uniform buffer and camera maths are right before splats exist.
-// x is red, y (up) green, z blue, each 2 m; grid lines every metre over 20 m.
+// A ground grid and the three axes. Its lines are as far apart as suits the
+// scene (cpu.grid_step), a few of them stronger, & fade out round it; with no
+// scene, every metre over 20 m. x is red, y (up) green, z blue, two lines long.
 
 import "core:fmt"
+import "core:math"
+import "core:math/linalg"
 
 import "vendor:wgpu"
 
@@ -51,31 +53,54 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 `
 
-grid_lines :: proc(allocator := context.allocator) -> [dynamic]Line_Vertex {
-	HALF :: 10
+// Round `centre`, at the height ground, lines at whole multiples of step.
+grid_lines :: proc(centre: [2]f32, reach, ground, step: f32, allocator := context.allocator) -> [dynamic]Line_Vertex {
 	v := make([dynamic]Line_Vertex, allocator)
-	grey := [4]u8{70, 66, 80, 255}
-	for i in -HALF ..= HALF {
-		f := f32(i)
-		append(&v, Line_Vertex{{f, 0, -HALF}, grey}, Line_Vertex{{f, 0, HALF}, grey})
-		append(&v, Line_Vertex{{-HALF, 0, f}, grey}, Line_Vertex{{HALF, 0, f}, grey})
+	lo := [2]int{int(math.floor((centre.x - reach) / step)), int(math.floor((centre.y - reach) / step))}
+	n := int(math.ceil(2 * reach / step)) + 1
+	put :: proc(v: ^[dynamic]Line_Vertex, p, centre: [2]f32, reach, ground: f32, strong: bool) {
+		d := linalg.length(p - centre) / reach
+		alpha := (0.75 if strong else 0.38) * clamp(2.2 * (1 - d), 0, 1)
+		append(v, Line_Vertex{{p.x, ground, p.y}, {150, 144, 176, u8(255 * alpha)}})
 	}
+	for i in 0 ..= n do for j in 0 ..< n {
+		// a cell at a time, for the fading; what is out of reach is left out
+		for along_x in ([]bool{false, true}) {
+			line, from := (lo.y if along_x else lo.x) + i, (lo.x if along_x else lo.y) + j
+			a, b := [2]f32{f32(line), f32(from)} * step, [2]f32{f32(line), f32(from + 1)} * step
+			if along_x do a, b = a.yx, b.yx
+			if min(linalg.length(a - centre), linalg.length(b - centre)) > reach do continue
+			strong := line % 5 == 0
+			put(&v, a, centre, reach, ground, strong)
+			put(&v, b, centre, reach, ground, strong)
+		}
+	}
+	// the axes, at the zero of the scene's own measures if that is in it
+	zero := [3]f32{0, ground, 0}
+	if linalg.length(centre) > 0.7 * reach do zero = {math.round(centre.x / step) * step, ground, math.round(centre.y / step) * step}
 	axes := [3][4]u8{{230, 70, 60, 255}, {80, 210, 90, 255}, {70, 120, 240, 255}}
 	for c, k in axes {
 		tip: [3]f32
-		tip[k] = 2
-		append(&v, Line_Vertex{{0, 0.001, 0}, c}, Line_Vertex{tip + {0, 0.001, 0}, c})
+		tip[k] = 2 * step
+		append(&v, Line_Vertex{zero, c}, Line_Vertex{zero + tip, c})
 	}
 	return v
 }
 
-grid_init :: proc(g: ^gpu.Device) -> (s: Grid, ok: bool) {
-	lines := grid_lines(context.temp_allocator)
+// Lays the grid out for a scene `extent` across. Its step, metres.
+grid_place :: proc(g: ^gpu.Device, s: ^Grid, centre: cpu.Vec3, extent, ground: f32) -> f32 {
+	step := cpu.grid_step(extent)
+	lines := grid_lines(centre.xz, max(0.75 * extent, 5 * step), ground, step, context.temp_allocator)
+	gpu.release_buffer(s.vertices)
 	s.count = u32(len(lines))
 	size := u64(len(lines) * size_of(Line_Vertex))
 	s.vertices = wgpu.DeviceCreateBuffer(g.device, &{label = "grid vertices", usage = {.Vertex, .CopyDst}, size = size})
 	wgpu.QueueWriteBuffer(g.queue, s.vertices, 0, raw_data(lines), uint(size))
+	return step
+}
 
+grid_init :: proc(g: ^gpu.Device) -> (s: Grid, ok: bool) {
+	grid_place(g, &s, {}, 20, 0)
 	s.uniforms = wgpu.DeviceCreateBuffer(g.device, &{label = "frame uniforms", usage = {.Uniform, .CopyDst}, size = size_of(cpu.Mat4)})
 
 	s.module = wgpu.DeviceCreateShaderModule(g.device, &{
@@ -101,7 +126,10 @@ grid_init :: proc(g: ^gpu.Device) -> (s: Grid, ok: bool) {
 			module = s.module,
 			entryPoint = "fs_main",
 			targetCount = 1,
-			targets = &wgpu.ColorTargetState{format = g.config.format, writeMask = wgpu.ColorWriteMaskFlags_All},
+			targets = &wgpu.ColorTargetState{format = g.config.format, writeMask = wgpu.ColorWriteMaskFlags_All, blend = &{
+				color = {operation = .Add, srcFactor = .SrcAlpha, dstFactor = .OneMinusSrcAlpha},
+				alpha = {operation = .Add, srcFactor = .One, dstFactor = .One},
+			}},
 		},
 		primitive = {topology = .LineList},
 		// the render pass has a depth target (crisp splats); this ignores it

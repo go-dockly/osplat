@@ -74,6 +74,7 @@ Options :: struct {
 	video:         string,         // --video: the film written there, then quit
 	video_size:    [2]int,         // --video-size; 0: the film's own
 	video_fps:     int,            // --video-fps; 0: the film's own
+	steady_fps:    f32,            // --steady-fps: with the interface, detail gives way to this while something moves; 0: never
 	check_tiles:   bool,           // --check compares the tile raster: compile every variant and its counting build
 }
 
@@ -247,6 +248,7 @@ Viewer :: struct {
 	timer:         render.Gpu_Timer,
 	want_variants: bit_set[render.Raster_Variant], // the raster variants to compile
 	want_stats:    bool,                           // and their counting builds
+	grid_step:     f32,                            // metres from line to line
 }
 
 // The game camera's art target in pixels: art pixels times the supersampling.
@@ -289,6 +291,8 @@ init :: proc(g: ^gpu.Device, vw: ^Viewer, cloud: []cpu.Packed_Splat, scene: Scen
 	input.crisp = opts.crisp
 	// with a cloud the grid starts hidden: in tiles mode it is drawn over the image
 	input.grid = vw.splats.count == 0 && vw.mesh.tris == 0
+	vw.grid_step = 1
+	if vw.splats.count > 0 || vw.mesh.tris > 0 do vw.grid_step = render.grid_place(g, &vw.scene, scene.info.center, scene.info.extent, scene.ground_y)
 	render.timer_init(g, &vw.timer)
 	return true
 }
@@ -346,16 +350,19 @@ Frame :: struct {
 	scaled:    bool, // the orbit camera into vw.points, then the same
 	points:    [2]f32, // the window's size, for the interface
 	resort:    bool, // game camera: project and sort; otherwise reproject the cached splats
-	apart:     bool, // the picture is drawn already (a film's frame) & only laid over the window
+	apart:     bool, // the picture is there already (a film's frame, or nothing has changed) & only laid over the window
+	view:      [2]u32, // pixels drawn, from the target's corner; 0: all of it
 }
 
 // Points the passes at what `cam` sees, its screen's size included. false: the
-// tiles cannot be had at that size.
-look_through :: proc(g: ^gpu.Device, vw: ^Viewer, cam: cpu.Project_Camera, mode: Draw_Mode, opts: Options, write_src := false, reset := true) -> bool {
+// tiles cannot be had at that size. room: the tiles are kept for that many
+// pixels, of which the camera's screen is a part.
+look_through :: proc(g: ^gpu.Device, vw: ^Viewer, cam: cpu.Project_Camera, mode: Draw_Mode, opts: Options, write_src := false, reset := true, room: [2]u32 = {}) -> bool {
 	if vw.project.pipeline != nil do render.project_set_camera(g, &vw.project, cam, write_src = write_src, reset = reset)
 	if vw.draw.soft != nil do render.draw_set_frame(g, &vw.draw, cam.screen)
 	if mode == .Tiles && vw.sorter.scatter != nil {
-		if !render.tiles_ensure(g, &vw.tiles, &vw.project, vw.sorter.out_vals, u32(cam.screen.x), u32(cam.screen.y), vw.want_variants, vw.want_stats) do return false
+		if !render.tiles_ensure(g, &vw.tiles, &vw.project, vw.sorter.out_vals, room.x if room.x > 0 else u32(cam.screen.x), room.y if room.y > 0 else u32(cam.screen.y), vw.want_variants, vw.want_stats) do return false
+		render.tiles_view(g, &vw.tiles, u32(cam.screen.x), u32(cam.screen.y))
 		render.tiles_choose(&vw.tiles, opts.raster, opts.bin)
 	}
 	return true
@@ -397,6 +404,7 @@ encode_scene :: proc(g: ^gpu.Device, vw: ^Viewer, enc: wgpu.CommandEncoder, f: F
 			clearValue = {f64(bg.r) / 255, f64(bg.g) / 255, f64(bg.b) / 255, 1},
 		},
 	})
+	if f.view.x > 0 do wgpu.RenderPassEncoderSetViewport(pass, 0, 0, f32(f.view.x), f32(f.view.y), 0, 1)
 	// the tiles' image first, then the grid over it
 	if mode == .Tiles && tiles.blit != nil do render.tiles_blit(tiles, pass)
 	if input.grid do render.grid_draw(scene, pass)

@@ -129,3 +129,17 @@ clip_planes :: proc(extent: f32, is_ortho: bool, iso_distance: f32) -> (near, fa
 	}
 	return max(extent * 0.005, 0.01), max(extent * 40, 100)
 }
+
+// The point that shows at `ndc` (-1 to 1, y up) as deep in the picture as
+// `like` is: what is under the mouse, for something carried along with it.
+unproject_beside :: proc(view, proj: Mat4, ndc: [2]f32, like: Vec3) -> Vec3 {
+	c := view * [4]f32{like.x, like.y, like.z, 1}
+	w := -c.z
+	p := [4]f32{(ndc.x * w - proj[0, 2] * c.z) / proj[0, 0], (ndc.y * w - proj[1, 2] * c.z) / proj[1, 1], c.z, 1}
+	d := p.xyz - {view[0, 3], view[1, 3], view[2, 3]}
+	return {
+		view[0, 0] * d.x + view[1, 0] * d.y + view[2, 0] * d.z,
+		view[0, 1] * d.x + view[1, 1] * d.y + view[2, 1] * d.z,
+		view[0, 2] * d.x + view[1, 2] * d.y + view[2, 2] * d.z,
+	}
+}

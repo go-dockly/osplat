@@ -42,6 +42,11 @@ Scenery :: struct {
 	way_from: [2]f32, // where it starts, height & distance
 	way_to:   [2]f32, // where it ends
 	way_at:   f32, //   how far along it is, 0 to 1
+	way_ahead: f32, //  & from the front to the back by this, over or beside it
+	way_aside: f32, //  or from the left to the right
+	way_off:  f32,  //  to the right of it all the way
+	way_dip:  f32,  //  lower in the middle
+	way_look: f32,  //  1: straight ahead or level, not at the mountain
 }
 
 @(private)
@@ -387,7 +392,7 @@ camera_way :: proc(d: ^im.DrawList, w: View, s: Scenery, alpha, thin: f32, back:
 	at :: proc(s: Scenery, t: f32) -> V3 {
 		a := -0.55 + s.way_turn * t
 		p := s.way_from + (s.way_to - s.way_from) * smooth(t)
-		return {math.sin(a) * p.y, p.x, math.cos(a) * p.y}
+		return {math.sin(a) * p.y + s.way_aside * (2 * t - 1) + s.way_off, p.x - s.way_dip * math.sin(math.PI * t), math.cos(a) * p.y - s.way_ahead * (2 * t - 1)}
 	}
 	N :: 72
 	last: im.Vec2
@@ -406,7 +411,10 @@ camera_way :: proc(d: ^im.DrawList, w: View, s: Scenery, alpha, thin: f32, back:
 	if (eye.z < 0) != back do return
 	// what it sees, as a cone of light, & the camera
 	c := on(w, eye)
-	to := on(w, turn(w, {0.02, -0.05, 0}))
+	here := at(s, clamp01(s.way_at))
+	look := V3{0.02, -0.05, 0}
+	look += (V3{here.x, here.y - 0.05, here.z - 0.8} - look) * s.way_look
+	to := on(w, turn(w, look))
 	dir := linalg.normalize([2]f32{to.x - c.x, to.y - c.y} + 1e-4)
 	side := [2]f32{-dir.y, dir.x}
 	ink := s.way * alpha * (0.4 if back else 1)

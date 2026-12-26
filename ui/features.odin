@@ -38,7 +38,7 @@ FEATURES := []Feature{
 	{Command.Camera, "Look from above", "Or back to turning round it", "V", "camera top map game iso orthographic", {.Scene}},
 	{Command.Reset_View, "Reset the view", "All of the scene in the picture", "R", "home frame fit center camera", {.Scene}},
 	{Command.Colour, "Sheen and reflections", "Colours that change with the angle, as in the video", "H", "sh spherical harmonics view dependent colour color", {.Scene}},
-	{Command.Grid, "Grid", "A line every metre", "G", "metres scale floor ground axes", {.Scene}},
+	{Command.Grid, "Grid", "As wide as the scene, its step on the button", "G", "metres scale floor ground axes", {.Scene}},
 	{Set_Show.Splats, "Show the splat", "", "", "gaussians view mode", {.Scene}},
 	{Set_Show.Points, "Show points", "Every splat in the file as a dot, hidden ones too", "", "dots centres view mode", {.Scene}},
 	{Set_Show.Mesh, "Show the mesh", "The triangles a game engine draws", "M", "glb triangles wireframe view mode", {.Scene}},
@@ -47,17 +47,26 @@ FEATURES := []Feature{
 	{Set_Tool.Remove, "Remove by clicking", "Click on what floats and delete it", "E", "eraser delete select floaters", {.Scene}},
 	{Command.Find_Sky, "Find what hangs in the sky", "Looks at the photos for open sky, and lights up every splat before it", "", "floaters clouds automatic", {.Scene}},
 	{Command.Erase_Undo, "Undo the last deletion", "", "Cmd+Z", "back restore", {.Scene}},
-	{Set_Tool.Trim, "Trim the edges", "From above, draw round what to keep", "B", "crop cut box rectangle ellipse bounds", {.Scene}},
+	{Set_Tool.Trim, "Trim the edges", "From above, draw round what to keep; look from the side for its height", "B", "crop cut box rectangle ellipse bounds", {.Scene}},
 	{Set_Tool.Coverage, "Check the coverage", "Click a hole: how many photos show it, and what to film", "W", "who shows this spot photos missing hole refly quality", {.Scene}},
 	// ---- to show
 	{Set_Tool.Film, "Make a film", "Fly the camera from view to view and save it as a video", "K", "video mp4 render movie camera path animation keyframe timeline flythrough trailer clip record", {.Scene}},
-	{Use_Move.Circle, "Film a full circle", "Once round what you look at; it can run on for ever", "", "video orbit turntable loop move camera path", {.Scene}},
+	{Use_Move.Circle, "Film a full circle", "Once round what you look at. It can run on for ever", "", "video orbit turntable loop move camera path", {.Scene}},
 	{Use_Move.Rise, "Film a rise", "From low and near up to over it all", "", "video reveal crane up move camera path", {.Scene}},
 	{Use_Move.Fly_In, "Film a flight in", "From afar and high to close by", "", "video approach dolly zoom move camera path", {.Scene}},
+	{Use_Move.Advance, "Film straight on", "The camera goes ahead until you pause it. Drag to steer, the wheel for its speed", "", "video advance forward dolly rail steer drive curve move camera path", {.Scene}},
+	{Use_Move.Hook, "Film a hook", "Low and in, then up a slope until it looks straight down", "", "video swoop climb crane slope top down reveal move camera path", {.Scene}},
+	{Use_Move.Pull_Back, "Film a pull back", "From a detail back and up until all of it shows", "", "video reveal dronie zoom out away move camera path", {.Scene}},
+	{Use_Move.Spiral, "Film a spiral", "One and a half turns, higher and wider all the way", "", "video helix corkscrew orbit climb move camera path", {.Scene}},
+	{Use_Move.Fly_Over, "Film a flight over", "Straight across it, at one height", "", "video flyover pass cross birds eye move camera path", {.Scene}},
+	{Use_Move.Slide, "Film a slide", "Sideways past it, looking straight at it", "", "video truck track lateral facade parallax move camera path", {.Scene}},
 	{Use_Move.Wander, "Film a slow wander", "Round the place like a drone, a little nearer and higher in turn", "", "video tour drift move camera path", {.Scene}},
 	{Command.Film_Add, "Add this view to the film", "At the playhead, or behind the last", "N", "keyframe key new camera video", {.Scene}},
 	{Command.Film_Play, "Play the film", "Or pause it", "Space", "preview pause video", {.Scene}},
 	{Command.Film_Save, "Save the film", "An .mp4 beside the splat, of just what the frame shows", "", "render video mp4 write", {.Scene}},
+	{Command.Film_From, "Go on from here", "The next move starts at the chosen view, or where the film stands", "", "connect chain extend append join continue video", {.Scene}},
+	{Command.Film_All, "Smooth the camera's way", "Lays it on one curve, as far as you like", "", "bezier curve spline smooth ease path video", {.Scene}},
+	{Command.Film_Even, "One pace all the way", "The camera is as fast here as there", "", "constant speed even velocity retime path video", {.Scene}},
 	{Command.Film_Undo, "Undo the last change to the film", "", "Cmd+Z", "back restore", {.Scene}},
 	// ---- to keep
 	{Set_Tool.Save, "Save a copy", "What is left, to a new file; thinner if you like", "X", "export ply spz prune keep share compress smaller", {.Scene}},
@@ -101,11 +110,12 @@ available :: proc(v: View, f: Feature) -> bool {
 		case .Erase_Undo:                           return s.erase.undo && s.tool != .Film
 		case .Tour:                                 return s.tool != .Film
 		case .Film_Add:                             return filming
-		case .Film_Play, .Film_Save:                return filming && len(s.film.times) > 1
+		case .Film_Play, .Film_Save, .Film_From:    return filming && len(s.film.times) > 1
+		case .Film_All, .Film_Even:                 return filming && len(s.film.times) > 2
 		case .Film_Undo:                            return filming && s.film.undo
 		case .Start_Over:                           return !running && v.work.state != .Stopping
 		}
-	case Setup, Set_Keep, Set_More, Open_Recent, Set_Cut_Heights, Set_Haze, Set_Erase, Set_Film, Film_Seek, Film_Choose, Film_Retime:
+	case Setup, Set_Keep, Set_More, Open_Recent, Set_Cut_Heights, Set_Haze, Set_Erase, Set_Film, Film_Seek, Film_Choose, Film_Retime, Film_Hint, Film_Pick, Film_Pull, Film_Smooth:
 	}
 	return true
 }

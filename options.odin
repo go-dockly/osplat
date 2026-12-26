@@ -102,6 +102,8 @@ usage :: proc() {
                  the splat); without --video it is played, or gone on with in the interface
   --video-size WxH  pixels, both even; default the film's own, 1920x1080
   --video-fps N  frames a second, default the film's own, 30
+  --steady-fps N with the interface: while something moves, detail gives way so that it keeps N frames a second, default
+                 30; what stands still, & every film, has all of it. 0: always all of it
   --tour-radius M  fly M metres from the middle instead of round the cut: a drone's own radius shows a place best
   --cut "KIND,CX,CZ,A,B,ANGLE"  keep the splats inside this rect or ellipse on the ground (B in the game camera draws one and prints this)
   --export OUT     with --cut, --crop, --min-opacity, --max-size, --below, --attached or --keep: write what they keep to OUT.ply (the source's records byte for byte) or OUT.spz (and OUT.ply beside it) and quit
@@ -221,7 +223,7 @@ parse_size :: proc(v: string) -> (w, h: int, ok: bool) {
 }
 
 parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
-	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1, bin = .Folded, train = -1}
+	o = {width = 1280, height = 720, art = cpu.DEFAULT_ART, ss = cpu.DEFAULT_SS, keep = 1, bin = .Folded, train = -1, steady_fps = cpu.STEADY_FPS}
 	o.mcmc_opacity_reg, o.mcmc_noise_lr = -1, -1 // the defaults: cpu.mcmc_default's
 	o.min_scale = -1 // 0067: Brush's 0.1 with --recipe brush
 	// A refusal names the flag and the value it took: the usage alone did
@@ -357,6 +359,10 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 			// even, as video wants it
 			if w < 16 || h < 16 || w > 8192 || h > 8192 || w % 2 != 0 || h % 2 != 0 do return o, false
 			o.video_size = {w, h}
+		case "--steady-fps":
+			v := next(args, &i) or_return
+			o.steady_fps = strconv.parse_f32(v) or_return
+			if !(o.steady_fps >= 0 && o.steady_fps <= 240) do return o, false
 		case "--video-fps":
 			v := next(args, &i) or_return
 			o.video_fps = strconv.parse_int(v) or_return
@@ -634,8 +640,8 @@ resolve_options :: proc(o: ^Options) -> bool {
 		}
 		if o.mesh_samples == 0 do o.mesh_samples = 4
 	}
-	if (o.tour_lap > 0 || o.tour_radius > 0) && !o.tour {
-		fmt.eprintln("tour: --tour-lap and --tour-radius go with --tour")
+	if (o.tour_lap > 0 || o.tour_radius > 0) && !o.tour && (o.video == "" || o.film != "") {
+		fmt.eprintln("tour: --tour-lap and --tour-radius go with --tour, or with --video for a round of it")
 		return false
 	}
 	if o.tour {

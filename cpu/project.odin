@@ -35,6 +35,10 @@ Project_Camera :: struct {
 	// Applied live (Enter in the game camera, for both cameras): the splats
 	// outside it are dropped before anything else. kind None: no cut.
 	cut:    Cut,
+	// For the eye alone, on the GPU: what is outside the cut is shown faintly, &
+	// splats narrower than `lod` pixels (one sigma) are thinned out (cpu/steady.odin).
+	ghost:  bool,
+	lod:    f32,
 	clean:  Clean, // the floaters, live too: --min-opacity's, --max-size's and --below's test
 }
 
